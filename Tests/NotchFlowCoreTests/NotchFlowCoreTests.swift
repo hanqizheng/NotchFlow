@@ -375,6 +375,37 @@ final class WorkflowEngineTests: XCTestCase {
         XCTAssertEqual(finished?.status, .succeeded)
         XCTAssertNil(finished?.attentionKind)
         XCTAssertEqual(engine.selectedWorkflowId, "grok-1")
+
+        // If Claude declines AskUserQuestion and goes idle without firing Stop, hostIdleAt reconciles waitingForInput -> cancelled
+        _ = engine.start(WorkflowDefinition(id: "claude-1", title: "Task B", brand: .claude, mode: .activity), now: t0.addingTimeInterval(11))
+        _ = engine.recordActivity(
+            workflowId: "claude-1",
+            entryId: "ask-2",
+            action: "AskUserQuestion",
+            detail: "Pick option",
+            status: .waitingForInput,
+            attentionKind: .question,
+            now: t0.addingTimeInterval(12)
+        )
+        let idleTab = DiscoveredTerminalTab(
+            workflowId: "claude-1",
+            tty: "ttys008",
+            shellPid: 60880,
+            pid: 61635,
+            brand: .claude,
+            title: "Task B",
+            subtitle: nil,
+            currentAction: "Task B",
+            currentDetail: nil,
+            isActivelyExecuting: false,
+            hostIdleAt: t0.addingTimeInterval(13),
+            startedAt: t0.addingTimeInterval(11),
+            finishedAt: t0.addingTimeInterval(13)
+        )
+        _ = engine.reconcileDiscoveredTabs([idleTab], enabledBrand: { _ in true }, now: t0.addingTimeInterval(14))
+        let settled = engine.activeWorkflows.first(where: { $0.id == "claude-1" })
+        XCTAssertEqual(settled?.status, .cancelled)
+        XCTAssertNil(settled?.attentionKind)
     }
 }
 

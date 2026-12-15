@@ -31,9 +31,9 @@ public final class ITermTabSyncMonitor {
         // Immediate sync on start
         triggerReconcile(forceApply: true)
 
-        // Low-frequency background timer (3.5s) using a zero-IO kernel fingerprint fast path
+        // Low-frequency background timer (1.5s) using a zero-disk-read kernel + mtime fingerprint fast path
         let t = DispatchSource.makeTimerSource(queue: scanQueue)
-        t.schedule(deadline: .now() + .milliseconds(3500), repeating: .milliseconds(3500), leeway: .milliseconds(600))
+        t.schedule(deadline: .now() + .milliseconds(1500), repeating: .milliseconds(1500), leeway: .milliseconds(300))
         t.setEventHandler { [weak self] in
             self?.performBackgroundScan(forceApply: false)
         }
@@ -102,7 +102,10 @@ public final class ITermTabSyncMonitor {
         fingerprintBox.set(fp)
 
         let tabs = ITermSessionDiscovery.discoverExistingTabs()
-        let signature = tabs.map { "\($0.workflowId)|\($0.brand.rawValue)|\($0.title)|\($0.pid)|\($0.shellPid)|\($0.isActivelyExecuting)" }
+        let signature = tabs.map {
+            let idleStamp = $0.hostIdleAt.map { Int($0.timeIntervalSince1970) } ?? 0
+            return "\($0.workflowId)|\($0.brand.rawValue)|\($0.title)|\($0.pid)|\($0.shellPid)|\($0.isActivelyExecuting)|\(idleStamp)"
+        }
 
         Task { @MainActor [weak self] in
             guard let self, self.isRunning else { return }

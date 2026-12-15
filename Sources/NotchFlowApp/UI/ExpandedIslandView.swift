@@ -349,61 +349,42 @@ struct ExpandedIslandView: View {
         }()
 
         return VStack(alignment: .leading, spacing: 6) {
-            VStack(alignment: .leading, spacing: isWaiting ? 6 : 0) {
-                if isWaiting {
-                    HStack(spacing: 6) {
-                        Image(systemName: workflow.attentionKind == .permission ? "lock.shield.fill" : "questionmark.bubble.fill")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(Color.black)
-                        Text(L10n.attentionExpandedBanner(workflow.attentionKind, lang: language))
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(Color.black)
-                            .lineLimit(1)
+            HStack(spacing: 10) {
+                AnimatedStepLogo(
+                    status: currentStepStatus,
+                    accentColor: neonColor,
+                    size: 18
+                )
+                .fixedSize()
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(workflow.liveActionTitle)
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundStyle(isWaiting ? NeonPalette.waitingAmber : .white)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if let detail = workflow.liveActionDetail,
+                       !detail.isEmpty,
+                       detail != workflow.liveActionTitle,
+                       detail != workflow.tabDisplayTitle,
+                       !detail.hasPrefix("ttys") {
+                        Text(detail)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(
+                                workflow.status == .failed
+                                    ? NeonPalette.failedCoral
+                                    : (isWaiting ? .white.opacity(0.84) : .white.opacity(0.56))
+                            )
+                            .lineLimit(2)
+                            .truncationMode(.middle)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(
-                        Capsule().fill(NeonPalette.waitingAmber)
-                    )
                 }
 
-                HStack(spacing: 10) {
-                    AnimatedStepLogo(
-                        status: currentStepStatus,
-                        accentColor: neonColor,
-                        size: 18
-                    )
-                    .fixedSize()
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(workflow.liveActionTitle)
-                            .font(.system(size: 13.5, weight: .bold))
-                            .foregroundStyle(isWaiting ? NeonPalette.waitingAmber : .white)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-
-                        if let detail = workflow.liveActionDetail,
-                           !detail.isEmpty,
-                           detail != workflow.liveActionTitle,
-                           detail != workflow.tabDisplayTitle,
-                           !detail.hasPrefix("ttys") {
-                            Text(detail)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(
-                                    workflow.status == .failed
-                                        ? NeonPalette.failedCoral
-                                        : (isWaiting ? .white.opacity(0.84) : .white.opacity(0.56))
-                                )
-                                .lineLimit(2)
-                                .truncationMode(.middle)
-                        }
-                    }
-
-                    Spacer(minLength: 4)
-                }
+                Spacer(minLength: 4)
             }
             .padding(.horizontal, 11)
-            .padding(.vertical, isWaiting ? 10 : 9)
+            .padding(.vertical, 9)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(isWaiting ? NeonPalette.waitingAmber.opacity(0.16) : .white.opacity(0.075))

@@ -13,6 +13,9 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
     public let currentAction: String
     public let currentDetail: String?
     public let isActivelyExecuting: Bool
+    /// When the CLI host itself publishes authoritative session liveness (e.g. Claude `sessions/<pid>.json` `status: "idle"`),
+    /// this timestamp records when the host reported the session settled to idle.
+    public let hostIdleAt: Date?
     /// Start timestamp of the current/last task (not terminal tab open time).
     public let startedAt: Date
     /// End timestamp of the last completed task (nil while actively running).
@@ -29,6 +32,7 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
         currentAction: String,
         currentDetail: String?,
         isActivelyExecuting: Bool,
+        hostIdleAt: Date? = nil,
         startedAt: Date,
         finishedAt: Date? = nil
     ) {
@@ -42,6 +46,7 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
         self.currentAction = currentAction
         self.currentDetail = currentDetail
         self.isActivelyExecuting = isActivelyExecuting
+        self.hostIdleAt = hostIdleAt
         self.startedAt = startedAt
         self.finishedAt = finishedAt
     }
@@ -78,6 +83,8 @@ public enum ITermSessionDiscovery {
         let startedAt: Double?
         let name: String?
         let status: String?
+        let statusUpdatedAt: Double?
+        let updatedAt: Double?
     }
 
     private struct HookBridgeSessionState: Decodable {
@@ -114,7 +121,28 @@ public enum ITermSessionDiscovery {
                 .sorted()
                 .joined(separator: ",")
             return "\(dev)|\(group.count)|\(fgPids)"
+        } + claudeSessionStateFingerprint()
+    }
+
+    /// Lightweight mtime-based fingerprint of `~/.claude/sessions/*.json` so Claude's live status
+    /// transitions (e.g. declining `AskUserQuestion` -> `status: "idle"` without firing Stop)
+    /// trigger reconciliation promptly with negligible I/O (stat-only).
+    private static func claudeSessionStateFingerprint() -> [String] {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/sessions")
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
         }
+        return urls
+            .filter { $0.pathExtension == "json" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            .map { url in
+                let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970) ?? 0
+                return "cs:\(url.lastPathComponent):\(Int(mtime * 10))"
+            }
     }
 
     public static func discoverExistingTabs() -> [DiscoveredTerminalTab] {
@@ -190,6 +218,7 @@ public enum ITermSessionDiscovery {
             let now = Date()
             var workflowId = "iterm-tty-\(ttyName)"
             var isExecuting = false
+            var hostIdleAt: Date? = nil
             var taskStartedAt = now
             var taskFinishedAt: Date? = now
             var sessionTitle: String? = nil
@@ -215,6 +244,13 @@ public enum ITermSessionDiscovery {
                 if let name = session.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
                     sessionTitle = name
                 }
+                let claudeStatus = session.status?.lowercased()
+                let claudeStatusDate: Date? = (session.statusUpdatedAt ?? session.updatedAt).map {
+                    Date(timeIntervalSince1970: $0 > 10_000_000_000 ? $0 / 1000.0 : $0)
+                }
+                if claudeStatus == "idle" {
+                    hostIdleAt = claudeStatusDate ?? now
+                }
                 if let hookState = loadHookSessionState(brand: .claude, sessionId: session.sessionId) {
                     isExecuting = hookState.started
                     if sessionTitle == nil {
@@ -223,6 +259,12 @@ public enum ITermSessionDiscovery {
                     if let s = hookState.lastTurnStartedAt {
                         taskStartedAt = Date(timeIntervalSince1970: s)
                         taskFinishedAt = hookState.started ? nil : hookState.lastTurnFinishedAt.map { Date(timeIntervalSince1970: $0) } ?? now
+                    }
+                    // If Claude itself reports status == "idle" *after* the last hook turn started
+                    // (e.g. user declined AskUserQuestion / pressed Esc so Stop hook didn't fire), trust Claude's idle status.
+                    if isExecuting, let idleAt = hostIdleAt, idleAt >= taskStartedAt {
+                        isExecuting = false
+                        taskFinishedAt = idleAt
                     }
                 }
             } else if brand == .pi {
@@ -289,6 +331,7 @@ public enum ITermSessionDiscovery {
                 currentAction: actionText,
                 currentDetail: detailText,
                 isActivelyExecuting: isExecuting,
+                hostIdleAt: hostIdleAt,
                 startedAt: taskStartedAt,
                 finishedAt: taskFinishedAt
             ))

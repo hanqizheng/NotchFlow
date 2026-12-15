@@ -245,6 +245,23 @@ public struct WorkflowEngine: Sendable, Equatable {
                 if isGenericCurrent && tab.title != currentTitle && tab.title != brandName {
                     activeWorkflows[existingIdx].title = tab.title
                 }
+
+                // If the host CLI itself transitioned to authoritative idle AFTER our latest update
+                // (e.g. user declined AskUserQuestion or pressed Esc in Claude Code where Stop hook does not fire),
+                // settle the stuck waiting/running card automatically so UI stays in sync.
+                if let idleAt = tab.hostIdleAt,
+                   !activeWorkflows[existingIdx].status.isTerminal,
+                   idleAt >= activeWorkflows[existingIdx].updatedAt.addingTimeInterval(-0.5) {
+                    let wasWaiting = activeWorkflows[existingIdx].status == .waitingForInput
+                    activeWorkflows[existingIdx].complete(
+                        status: wasWaiting ? .cancelled : .succeeded,
+                        message: nil,
+                        now: idleAt
+                    )
+                    if selectedWorkflowId == tab.workflowId {
+                        focusNextRunningIfCurrentTerminal()
+                    }
+                }
             } else if seedDiscoveredTab(tab, now: now) {
                 added += 1
             }

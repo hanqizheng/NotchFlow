@@ -289,13 +289,29 @@ enum HookBridge {
                 ?? (event["tool_name"] as? String)
                 ?? "tool"
             let err = (event["error"] as? String).map { shortText($0, limit: 64) }
-            push(.activity(
-                workflowId: state.workflowId,
-                entryId: toolUseId,
-                action: shortText(toolName, limit: 24),
-                detail: err,
-                status: .failed
-            ))
+            let isInterrupt = (event["is_interrupt"] as? Bool) ?? (event["isInterrupt"] as? Bool) ?? false
+            let lowerErr = (err ?? "").lowercased()
+            let lowerTool = toolName.lowercased()
+            let isDeclinedInteractive = isInterrupt
+                || lowerErr.contains("declined")
+                || lowerErr.contains("rejected")
+                || lowerErr.contains("cancelled")
+                || lowerErr.contains("canceled")
+                || lowerErr.contains("user doesn't want")
+            if isDeclinedInteractive && (lowerTool.contains("ask") || lowerTool.contains("question") || lowerTool.contains("mode") || isInterrupt) {
+                push(.cancel(workflowId: state.workflowId, message: err))
+                state.started = false
+                state.lastTurnFinishedAt = Date().timeIntervalSince1970
+                saveState(state, for: stateKey)
+            } else {
+                push(.activity(
+                    workflowId: state.workflowId,
+                    entryId: toolUseId,
+                    action: shortText(toolName, limit: 24),
+                    detail: err,
+                    status: .failed
+                ))
+            }
 
         case "stop":
             guard state.started else { return }
