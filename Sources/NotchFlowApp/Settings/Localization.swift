@@ -232,6 +232,14 @@ enum L10n {
     }
 
     // MARK: - Terminal Section
+    static func terminalTrackingTitle(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "启用终端与 AI CLI 联动" : "Enable Terminal & AI CLI Tracking"
+    }
+
+    static func terminalTrackingDesc(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "关闭后将暂停接收 iTerm2 与原生 Agent Hook 任务更新" : "Pause syncing live tasks from iTerm2 and native AI CLI hooks when off"
+    }
+
     static func terminalBannerTitle(_ lang: AppLanguage) -> String {
         lang == .zhHans ? "iTerm2 实时终端与 AI CLI 联动" : "iTerm2 Live Terminal & AI CLI Sync"
     }

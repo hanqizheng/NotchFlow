@@ -12,9 +12,18 @@ VERSION="${NOTCHFLOW_VERSION:-0.1.0}"
 BUILD_NUMBER="${NOTCHFLOW_BUILD_NUMBER:-1}"
 SIGN_IDENTITY="${NOTCHFLOW_SIGN_IDENTITY:--}"
 
-echo "Building NotchFlow v${VERSION} (release)..."
+SDK_VERSION="$(xcrun --show-sdk-version 2>/dev/null || echo 14.0)"
+SDK_PATH="$(xcrun --show-sdk-path 2>/dev/null || true)"
+
+echo "Building NotchFlow v${VERSION} (release, macOS SDK ${SDK_VERSION})..."
 cd "$ROOT_DIR"
-swift build -c release
+if [ -n "$SDK_PATH" ]; then
+  swift build -c release \
+    -Xswiftc -sdk -Xswiftc "$SDK_PATH" \
+    -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker "$SDK_VERSION"
+else
+  swift build -c release
+fi
 
 BIN_DIR="$(swift build -c release --show-bin-path)"
 

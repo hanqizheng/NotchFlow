@@ -32,11 +32,11 @@ public final class ITermTabSyncMonitor {
         triggerReconcile(forceApply: true)
 
         // Low-frequency background timer (1.5s) using a zero-disk-read kernel + mtime fingerprint fast path
-        let t = DispatchSource.makeTimerSource(queue: scanQueue)
+        let queue = scanQueue
+        let fpBox = fingerprintBox
+        let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + .milliseconds(1500), repeating: .milliseconds(1500), leeway: .milliseconds(300))
-        t.setEventHandler { [weak self] in
-            self?.performBackgroundScan(forceApply: false)
-        }
+        t.setEventHandler(handler: Self.makeBackgroundScanBlock(monitor: self, fingerprintBox: fpBox, forceApply: false))
         t.resume()
         self.timer = t
 
@@ -88,12 +88,26 @@ public final class ITermTabSyncMonitor {
     }
 
     public func triggerReconcile(forceApply: Bool = true) {
-        scanQueue.async { [weak self] in
-            self?.performBackgroundScan(forceApply: forceApply)
+        let fpBox = fingerprintBox
+        scanQueue.async(execute: Self.makeBackgroundScanBlock(monitor: self, fingerprintBox: fpBox, forceApply: forceApply))
+    }
+
+    private nonisolated static func makeBackgroundScanBlock(
+        monitor: ITermTabSyncMonitor,
+        fingerprintBox: FingerprintBox,
+        forceApply: Bool
+    ) -> @Sendable () -> Void {
+        { [weak monitor] in
+            guard let monitor else { return }
+            Self.performBackgroundScan(monitor: monitor, fingerprintBox: fingerprintBox, forceApply: forceApply)
         }
     }
 
-    private nonisolated func performBackgroundScan(forceApply: Bool) {
+    private nonisolated static func performBackgroundScan(
+        monitor: ITermTabSyncMonitor,
+        fingerprintBox: FingerprintBox,
+        forceApply: Bool
+    ) {
         // Fast path: single-sysctl TTY + foreground PID fingerprint (zero file I/O, zero argv/cwd lookups)
         let fp = ITermSessionDiscovery.quickTabFingerprint()
         if !forceApply && fingerprintBox.isSame(as: fp) {
@@ -107,17 +121,17 @@ public final class ITermTabSyncMonitor {
             return "\($0.workflowId)|\($0.brand.rawValue)|\($0.title)|\($0.pid)|\($0.shellPid)|\($0.isActivelyExecuting)|\(idleStamp)"
         }
 
-        Task { @MainActor [weak self] in
-            guard let self, self.isRunning else { return }
-            guard self.store.settingsStore.terminalTrackingEnabled,
-                  self.store.settingsStore.syncExistingTerminalTabsOnLaunch else {
+        Task { @MainActor [weak monitor] in
+            guard let monitor, monitor.isRunning else { return }
+            guard monitor.store.settingsStore.terminalTrackingEnabled,
+                  monitor.store.settingsStore.syncExistingTerminalTabsOnLaunch else {
                 return
             }
 
-            if forceApply || signature != self.lastSnapshotSignature {
-                self.lastSnapshotSignature = signature
-                self.store.reconcileITermTabs(tabs)
-                self.syncProcessExitWatchers(for: tabs)
+            if forceApply || signature != monitor.lastSnapshotSignature {
+                monitor.lastSnapshotSignature = signature
+                monitor.store.reconcileITermTabs(tabs)
+                monitor.syncProcessExitWatchers(for: tabs)
             }
         }
     }
@@ -136,20 +150,36 @@ public final class ITermTabSyncMonitor {
         }
 
         // Attach zero-CPU kernel exit watchers for newly discovered PIDs
+        let queue = scanQueue
+        let fpBox = fingerprintBox
         for pid in desiredPids where processWatchers[pid] == nil {
             let source = DispatchSource.makeProcessSource(
                 identifier: pid,
                 eventMask: .exit,
-                queue: scanQueue
+                queue: queue
             )
-            source.setEventHandler { [weak self] in
-                // Brief 120ms debounce so child + shell exits settle together when closing a tab
-                self?.scanQueue.asyncAfter(deadline: .now() + .milliseconds(120)) { [weak self] in
-                    self?.performBackgroundScan(forceApply: true)
-                }
-            }
+            source.setEventHandler(handler: Self.makeExitDebounceBlock(
+                monitor: self,
+                queue: queue,
+                fingerprintBox: fpBox
+            ))
             source.resume()
             processWatchers[pid] = source
+        }
+    }
+
+    private nonisolated static func makeExitDebounceBlock(
+        monitor: ITermTabSyncMonitor,
+        queue: DispatchQueue,
+        fingerprintBox: FingerprintBox
+    ) -> @Sendable () -> Void {
+        { [weak monitor] in
+            guard let monitor else { return }
+            // Brief 120ms debounce so child + shell exits settle together when closing a tab
+            queue.asyncAfter(
+                deadline: .now() + .milliseconds(120),
+                execute: Self.makeBackgroundScanBlock(monitor: monitor, fingerprintBox: fingerprintBox, forceApply: true)
+            )
         }
     }
 }

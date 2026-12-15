@@ -72,7 +72,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = true
         win.appearance = NSAppearance(named: .darkAqua)
-        win.backgroundColor = NSColor(red: 0.09, green: 0.095, blue: 0.105, alpha: 1.0)
+        win.isOpaque = false
+        win.backgroundColor = .clear
         win.contentView = hosting
         win.center()
         win.isReleasedWhenClosed = false
@@ -116,39 +117,58 @@ struct SettingsRootView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar
-                .frame(width: 224)
-                .background(Color(red: 0.11, green: 0.115, blue: 0.128))
+        ZStack {
+            // Translucent frosted-glass window backdrop spanning the entire settings window
+            SettingsWindowBackdropView()
+                .ignoresSafeArea()
 
-            Rectangle()
-                .fill(Color.white.opacity(0.06))
-                .frame(width: 1)
+            HStack(spacing: 0) {
+                sidebarContainer
+                    .frame(width: 244)
 
-            detailPane
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(red: 0.085, green: 0.09, blue: 0.10))
+                detailPane
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(
+                        Color.black.opacity(0.46)
+                            .ignoresSafeArea()
+                    )
+                    .overlay(alignment: .leading) {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.065))
+                            .frame(width: 1)
+                            .ignoresSafeArea()
+                    }
+            }
         }
+        .ignoresSafeArea(.all, edges: .top)
         .preferredColorScheme(.dark)
-        .frame(minWidth: 780, minHeight: 560)
+        .frame(minWidth: 800, minHeight: 580)
         .onAppear {
             scanAndAutoConnectIfNeeded()
         }
+    }
+
+    private var sidebarContainer: some View {
+        sidebar
+            .background(
+                Color.black.opacity(0.18)
+                    .ignoresSafeArea()
+            )
     }
 
     // MARK: - Sidebar
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 14) {
-            // Space for macOS traffic lights
+            // Space for macOS traffic lights (window extends under transparent titlebar)
             Spacer()
-                .frame(height: 22)
+                .frame(height: 36)
 
-            // Raycast-style search input
+            // Search input
             HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.42))
+                    .foregroundStyle(.white.opacity(0.48))
 
                 TextField(L10n.searchPlaceholder(lang), text: $searchText)
                     .textFieldStyle(.plain)
@@ -157,40 +177,17 @@ struct SettingsRootView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
-            .background(
-                Capsule()
-                    .fill(Color.white.opacity(0.08))
-            )
-            .padding(.horizontal, 14)
+            .modifier(LiquidGlassCapsuleModifier(fallbackOpacity: 0.08))
+            .padding(.horizontal, 12)
 
-            // Brand / App Identity Row (like Raycast profile header)
+            // Brand / App Identity Row (renders true system Liquid Glass AppIcon from Assets.car)
             HStack(spacing: 10) {
-                if let appIcon = Bundle.main.resourceURL
-                    .map({ $0.appendingPathComponent("AppIcon.png") })
-                    .flatMap({ NSImage(contentsOf: $0) })
-                    ?? NSApp.applicationIconImage {
-                    Image(nsImage: appIcon)
-                        .resizable()
-                        .interpolation(.high)
-                        .aspectRatio(contentMode: .fit)
-                        .frame(width: 34, height: 34)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                } else {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: [Color(red: 0.16, green: 0.72, blue: 0.92), Color(red: 0.36, green: 0.44, blue: 0.96)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                            .frame(width: 32, height: 32)
-                        Image(systemName: "rectangle.topthird.inset.filled")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(.white)
-                    }
-                }
+                let appIcon = NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
+                Image(nsImage: appIcon)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 40, height: 40)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("NotchFlow")
@@ -202,7 +199,7 @@ struct SettingsRootView: View {
                         .lineLimit(1)
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 14)
             .padding(.top, 2)
 
             VStack(alignment: .leading, spacing: 4) {
@@ -214,33 +211,30 @@ struct SettingsRootView: View {
 
             Spacer()
 
-            // Quick language switcher pill at sidebar bottom
-            HStack(spacing: 6) {
+            // Quick language switcher pill at sidebar bottom (full-pill hit area)
+            HStack(spacing: 4) {
                 ForEach(AppLanguage.allCases, id: \.self) { option in
                     let active = settingsStore.language == option
                     Button {
                         settingsStore.language = option
                     } label: {
                         Text(option == .zhHans ? "中文" : "EN")
-                            .font(.system(size: 11, weight: active ? .semibold : .medium))
-                            .foregroundStyle(active ? .white : .white.opacity(0.5))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 5)
+                            .font(.system(size: 12, weight: active ? .semibold : .medium))
+                            .foregroundStyle(active ? .white : .white.opacity(0.58))
+                            .frame(maxWidth: .infinity, minHeight: 30)
                             .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(active ? Color.white.opacity(0.14) : Color.clear)
+                                Capsule()
+                                    .fill(active ? Color.white.opacity(0.16) : Color.clear)
                             )
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(3)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.white.opacity(0.05))
-            )
-            .padding(.horizontal, 14)
-            .padding(.bottom, 14)
+            .modifier(LiquidGlassCapsuleModifier(fallbackOpacity: 0.06))
+            .padding(.horizontal, 12)
+            .padding(.bottom, 12)
         }
     }
 
@@ -262,6 +256,8 @@ struct SettingsRootView: View {
                 Text(section.title(lang: lang))
                     .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
                     .foregroundStyle(isSelected ? .white : .white.opacity(0.82))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
                 Spacer()
 
@@ -311,29 +307,10 @@ struct SettingsRootView: View {
                 }
 
                 Spacer()
-
-                // Master quick toggle matching Raycast's top-right switch
-                Toggle("", isOn: Binding(
-                    get: {
-                        switch selectedSection {
-                        case .general, .workflow: return settingsStore.islandEnabled
-                        case .terminal: return settingsStore.terminalTrackingEnabled
-                        }
-                    },
-                    set: { newVal in
-                        switch selectedSection {
-                        case .general, .workflow: settingsStore.islandEnabled = newVal
-                        case .terminal: settingsStore.terminalTrackingEnabled = newVal
-                        }
-                    }
-                ))
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .labelsHidden()
             }
             .padding(.horizontal, 22)
-            .padding(.top, 16)
-            .padding(.bottom, 12)
+            .padding(.top, 24)
+            .padding(.bottom, 14)
 
             Rectangle()
                 .fill(Color.white.opacity(0.06))
@@ -628,16 +605,24 @@ struct SettingsRootView: View {
             .padding(15)
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color(red: 0.13, green: 0.18, blue: 0.25), Color(red: 0.11, green: 0.13, blue: 0.17)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
+                    .fill(Color.white.opacity(0.055))
             )
 
             SettingsCardGroup {
+                SettingsRow(
+                    icon: "terminal.fill",
+                    iconBg: Color(red: 0.92, green: 0.34, blue: 0.32),
+                    title: L10n.terminalTrackingTitle(lang),
+                    subtitle: L10n.terminalTrackingDesc(lang)
+                ) {
+                    Toggle("", isOn: $settingsStore.terminalTrackingEnabled)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                }
+
+                SettingsRowDivider()
+
                 SettingsRow(
                     icon: "wand.and.stars",
                     iconBg: Color(red: 0.36, green: 0.56, blue: 0.98),
@@ -898,7 +883,41 @@ struct SettingsRootView: View {
     }
 }
 
-// MARK: - Raycast-Style Reusable Components
+// MARK: - Native Liquid Glass (macOS 26+) & Translucent Backdrop Components
+
+private struct SettingsWindowBackdropView: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .sidebar
+        view.blendingMode = .behindWindow
+        view.state = .active
+        view.autoresizingMask = [.width, .height]
+        view.appearance = NSAppearance(named: .darkAqua)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
+private struct LiquidGlassCapsuleModifier: ViewModifier {
+    var fallbackOpacity: Double = 0.08
+    var interactive: Bool = false
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            if interactive {
+                content.glassEffect(.regular.interactive(), in: .capsule)
+            } else {
+                content.glassEffect(.regular, in: .capsule)
+            }
+        } else {
+            content.background(
+                Capsule()
+                    .fill(Color.white.opacity(fallbackOpacity))
+            )
+        }
+    }
+}
 
 private struct SettingsSectionLabel: View {
     let title: String
@@ -922,7 +941,7 @@ private struct SettingsCardGroup<Content: View>: View {
         }
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.white.opacity(0.055))
+                .fill(Color.white.opacity(0.045))
         )
     }
 }
@@ -994,19 +1013,31 @@ private struct RaycastPillButtonStyle: ButtonStyle {
     var emphasized: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
+        let label = configuration.label
             .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(.white.opacity(configuration.isPressed ? 0.7 : 0.92))
+            .foregroundStyle(.white.opacity(configuration.isPressed ? 0.72 : 0.94))
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(
-                        emphasized
-                            ? Color.white.opacity(configuration.isPressed ? 0.22 : 0.16)
-                            : Color.white.opacity(configuration.isPressed ? 0.16 : 0.10)
-                    )
-            )
+
+        if #available(macOS 26.0, *) {
+            label
+                .glassEffect(
+                    emphasized
+                        ? .regular.tint(Color.white.opacity(0.14)).interactive()
+                        : .regular.interactive(),
+                    in: .capsule
+                )
+        } else {
+            label
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(
+                            emphasized
+                                ? Color.white.opacity(configuration.isPressed ? 0.22 : 0.16)
+                                : Color.white.opacity(configuration.isPressed ? 0.16 : 0.10)
+                        )
+                )
+        }
     }
 }
 
