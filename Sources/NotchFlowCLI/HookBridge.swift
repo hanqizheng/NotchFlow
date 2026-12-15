@@ -1,0 +1,324 @@
+import Foundation
+import NotchFlowCore
+
+enum HookBridge {
+    private struct SessionState: Codable {
+        var turn: Int
+        var workflowId: String
+        var started: Bool
+        var stepSeq: Int
+        var initialTitle: String?
+        var lastTurnStartedAt: Double?
+        var lastTurnFinishedAt: Double?
+    }
+
+    private static var stateDir: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches/NotchFlow/agent-sessions")
+    }
+
+    static func handle(brand: BrandKind, socketPath: String) {
+        let stdinData = FileHandle.standardInput.readDataToEndOfFile()
+        guard !stdinData.isEmpty,
+              let event = (try? JSONSerialization.jsonObject(with: stdinData)) as? [String: Any] else {
+            return
+        }
+
+        // Grok Build loads Claude's ~/.claude/settings.json hooks via harness compatibility.
+        // Skip the Claude-tagged hook when invoked inside a Grok session so only the Grok brand card fires.
+        let env = ProcessInfo.processInfo.environment
+        let isGrokRuntime = env["GROK_SESSION_ID"] != nil
+            || env["GROK_HOME"] != nil
+            || event["workspaceRoot"] != nil
+            || event["hookEventName"] != nil
+        if brand == .claude && isGrokRuntime {
+            return
+        }
+
+        let rawEvent = ((event["hook_event_name"] as? String)
+            ?? (event["hookEventName"] as? String)
+            ?? "").lowercased()
+        let sessionId = (event["sessionId"] as? String)
+            ?? (event["session_id"] as? String)
+            ?? env["GROK_SESSION_ID"]
+            ?? "default"
+
+        let stateKey = "\(brand.rawValue)-\(sessionId)"
+        var state = loadState(for: stateKey, brand: brand, sessionId: sessionId)
+
+        let workspaceRoot = (event["workspaceRoot"] as? String)
+            ?? (event["cwd"] as? String)
+            ?? FileManager.default.currentDirectoryPath
+        let homePath = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        let normalizedRoot = URL(fileURLWithPath: workspaceRoot).standardizedFileURL.path
+        let projectDirName: String? = (normalizedRoot == homePath) ? nil : URL(fileURLWithPath: normalizedRoot).lastPathComponent
+
+        func push(_ req: IPCRequest) {
+            _ = try? UnixSocketClient.sendOnce(req, socketPath: socketPath, awaitReply: true)
+        }
+
+        func ensureStarted(prompt: String? = nil) -> String {
+            if state.started {
+                return state.workflowId
+            }
+            let trimmedPrompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            // Resolve the stable session task name:
+            // 1. Native CLI session title (Grok meta.json title / Claude session name) if already generated
+            // 2. Previously captured initial prompt title for this session (keeps tab recognizable across turns)
+            // 3. First non-empty user prompt for a brand-new session
+            // 4. Project directory name or brand name as last resort
+            let nativeTitle = resolveNativeSessionTitle(brand: brand, sessionId: sessionId)
+            if state.initialTitle == nil || state.initialTitle == brand.displayName {
+                if let nativeTitle, !nativeTitle.isEmpty {
+                    state.initialTitle = nativeTitle
+                } else if let trimmedPrompt, !trimmedPrompt.isEmpty {
+                    state.initialTitle = shortText(trimmedPrompt, limit: 36)
+                }
+            } else if let nativeTitle, !nativeTitle.isEmpty {
+                // Upgrade from fallback directory/brand title once CLI auto-names the session
+                if state.initialTitle == projectDirName {
+                    state.initialTitle = nativeTitle
+                }
+            }
+
+            let title = state.initialTitle
+                ?? nativeTitle
+                ?? (trimmedPrompt?.isEmpty == false ? shortText(trimmedPrompt!, limit: 36) : nil)
+                ?? projectDirName
+                ?? brand.displayName
+
+            let currentActionText = (trimmedPrompt?.isEmpty == false)
+                ? shortText(trimmedPrompt!, limit: 36)
+                : title
+            let def = WorkflowDefinition(
+                id: state.workflowId,
+                title: title,
+                subtitle: (projectDirName != nil && projectDirName != title) ? projectDirName : nil,
+                icon: "terminal.fill",
+                brand: brand,
+                mode: .activity,
+                accentColor: brand.defaultAccentHex,
+                autoDismissSeconds: nil,
+                currentAction: currentActionText,
+                currentDetail: (trimmedPrompt != nil && trimmedPrompt != currentActionText) ? shortText(trimmedPrompt!, limit: 64) : nil,
+                steps: []
+            )
+            push(.start(workflow: def))
+            state.started = true
+            state.lastTurnStartedAt = Date().timeIntervalSince1970
+            state.lastTurnFinishedAt = nil
+            return state.workflowId
+        }
+
+        switch rawEvent {
+        case "userpromptsubmit", "user_prompt_submit":
+            state.turn += 1
+            // Reuse one stable workflowId per CLI session so multi-turn conversations update in place
+            // instead of spawning a brand-new tab on every turn.
+            state.workflowId = "\(brand.rawValue)-\(String(sessionId.prefix(16)))"
+            state.started = false
+            state.stepSeq = 0
+            let prompt = (event["prompt"] as? String)
+                ?? (event["userPrompt"] as? String)
+                ?? (event["user_prompt"] as? String)
+            _ = ensureStarted(prompt: prompt)
+            saveState(state, for: stateKey)
+
+        case "pretooluse", "pre_tool_use":
+            let wid = ensureStarted()
+            state.stepSeq += 1
+            let toolUseId = (event["toolUseId"] as? String)
+                ?? (event["tool_use_id"] as? String)
+                ?? "tool-\(state.stepSeq)"
+            let toolName = (event["toolName"] as? String)
+                ?? (event["tool_name"] as? String)
+                ?? "tool"
+            let toolInput = (event["toolInput"] as? [String: Any])
+                ?? (event["tool_input"] as? [String: Any])
+                ?? [:]
+            let (action, detail) = extractRawToolInfo(name: toolName, input: toolInput)
+            push(.activity(
+                workflowId: wid,
+                entryId: toolUseId,
+                action: action,
+                detail: detail,
+                status: .running
+            ))
+            saveState(state, for: stateKey)
+
+        case "posttooluse", "post_tool_use":
+            guard state.started else { return }
+            let toolUseId = (event["toolUseId"] as? String)
+                ?? (event["tool_use_id"] as? String)
+                ?? "tool-\(state.stepSeq)"
+            let toolName = (event["toolName"] as? String)
+                ?? (event["tool_name"] as? String)
+                ?? "tool"
+            let toolInput = (event["toolInput"] as? [String: Any])
+                ?? (event["tool_input"] as? [String: Any])
+                ?? [:]
+            let (action, detail) = extractRawToolInfo(name: toolName, input: toolInput)
+
+            var failedExit: Int?
+            if let result = (event["toolResult"] as? [String: Any]) ?? (event["tool_response"] as? [String: Any]) {
+                if let code = (result["exit_code"] as? Int) ?? (result["exitCode"] as? Int), code != 0 {
+                    failedExit = code
+                }
+            }
+            if let code = failedExit {
+                push(.activity(
+                    workflowId: state.workflowId,
+                    entryId: toolUseId,
+                    action: action,
+                    detail: "exit \(code)",
+                    status: .failed
+                ))
+            } else {
+                push(.activity(
+                    workflowId: state.workflowId,
+                    entryId: toolUseId,
+                    action: action,
+                    detail: detail,
+                    status: .succeeded
+                ))
+            }
+
+        case "posttoolusefailure", "post_tool_use_failure":
+            guard state.started else { return }
+            let toolUseId = (event["toolUseId"] as? String)
+                ?? (event["tool_use_id"] as? String)
+                ?? "tool-\(state.stepSeq)"
+            let toolName = (event["toolName"] as? String)
+                ?? (event["tool_name"] as? String)
+                ?? "tool"
+            let err = (event["error"] as? String).map { shortText($0, limit: 64) }
+            push(.activity(
+                workflowId: state.workflowId,
+                entryId: toolUseId,
+                action: shortText(toolName, limit: 24),
+                detail: err,
+                status: .failed
+            ))
+
+        case "stop":
+            guard state.started else { return }
+            push(.finish(workflowId: state.workflowId, message: nil))
+            state.started = false
+            state.lastTurnFinishedAt = Date().timeIntervalSince1970
+            saveState(state, for: stateKey)
+
+        case "stopfailure", "stop_failure":
+            guard state.started else { return }
+            let reason = (event["error"] as? String) ?? (event["reason"] as? String)
+            push(.fail(workflowId: state.workflowId, message: reason.map { shortText($0, limit: 64) }))
+            state.started = false
+            state.lastTurnFinishedAt = Date().timeIntervalSince1970
+            saveState(state, for: stateKey)
+
+        case "stopcancelled", "stop_cancelled":
+            guard state.started else { return }
+            let reason = event["reason"] as? String
+            push(.cancel(workflowId: state.workflowId, message: reason.map { shortText($0, limit: 64) }))
+            state.started = false
+            state.lastTurnFinishedAt = Date().timeIntervalSince1970
+            saveState(state, for: stateKey)
+
+        default:
+            break
+        }
+    }
+
+    /// Pass through the exact tool name and primary raw argument from the CLI payload
+    /// without fabricating synthetic Chinese labels.
+    private static func extractRawToolInfo(name: String, input: [String: Any]) -> (String, String?) {
+        let action = shortText(name, limit: 22)
+        let primaryKeys = [
+            "command", "path", "file_path", "target_notebook",
+            "pattern", "glob_pattern", "query", "url", "description", "prompt"
+        ]
+        for key in primaryKeys {
+            if let val = input[key] as? String {
+                let cleaned = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty {
+                    if key == "path" || key == "file_path" || key == "target_notebook" {
+                        return (action, shortText(URL(fileURLWithPath: cleaned).lastPathComponent, limit: 56))
+                    }
+                    return (action, shortText(cleaned, limit: 56))
+                }
+            }
+        }
+        return (action, nil)
+    }
+
+    private static func shortText(_ text: String, limit: Int) -> String {
+        let collapsed = text
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard collapsed.count > limit else { return collapsed }
+        return String(collapsed.prefix(max(1, limit - 1))) + "…"
+    }
+
+    private static func stateURL(for key: String) -> URL {
+        let safe = key.map { ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") ? $0 : "_" }
+        return stateDir.appendingPathComponent("\(String(safe.prefix(56))).json")
+    }
+
+    private static func resolveNativeSessionTitle(brand: BrandKind, sessionId: String) -> String? {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        switch brand {
+        case .grok:
+            let metaURL = home.appendingPathComponent(".grok/agent-host/sessions/\(sessionId)/meta.json")
+            guard let data = try? Data(contentsOf: metaURL),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let raw = obj["title"] as? String else {
+                return nil
+            }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        case .claude:
+            let sessionsDir = home.appendingPathComponent(".claude/sessions")
+            guard let files = try? FileManager.default.contentsOfDirectory(at: sessionsDir, includingPropertiesForKeys: nil) else {
+                return nil
+            }
+            for file in files where file.pathExtension == "json" {
+                guard let data = try? Data(contentsOf: file),
+                      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      (obj["sessionId"] as? String) == sessionId,
+                      let name = obj["name"] as? String else {
+                    continue
+                }
+                let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    private static func loadState(for key: String, brand: BrandKind, sessionId: String) -> SessionState {
+        let url = stateURL(for: key)
+        if let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode(SessionState.self, from: data) {
+            return decoded
+        }
+        return SessionState(
+            turn: 0,
+            workflowId: "\(brand.rawValue)-\(String(sessionId.prefix(16)))",
+            started: false,
+            stepSeq: 0,
+            initialTitle: nil,
+            lastTurnStartedAt: nil,
+            lastTurnFinishedAt: nil
+        )
+    }
+
+    private static func saveState(_ state: SessionState, for key: String) {
+        try? FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(state) {
+            try? data.write(to: stateURL(for: key), options: .atomic)
+        }
+    }
+}

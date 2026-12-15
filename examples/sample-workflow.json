@@ -1,0 +1,24 @@
+{
+  "title": "NotchFlow 本地验证流水线",
+  "subtitle": "swift test + release build",
+  "icon": "hammer.fill",
+  "accentColor": "#00D2FF",
+  "steps": [
+    {
+      "id": "env",
+      "title": "检查 Swift 工具链",
+      "command": "swift --version"
+    },
+    {
+      "id": "test",
+      "title": "运行单元测试",
+      "command": "swift test",
+      "weight": 2.0
+    },
+    {
+      "id": "verify",
+      "title": "检查产物目录",
+      "command": "ls -lh dist/notchflow"
+    }
+  ]
+}

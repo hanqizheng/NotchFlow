@@ -1,0 +1,175 @@
+import AppKit
+import Darwin
+import Foundation
+import NotchFlowCore
+
+/// Ultra-low-overhead continuous iTerm2 tab lifecycle monitor:
+/// 1. Uses kernel `DispatchSource.makeProcessSource(..., eventMask: .exit)` on each open tab's shell
+///    and foreground PIDs so closing an iTerm2 tab or exiting an AI CLI reconciles instantaneously (0% CPU).
+/// 2. Runs a gentle background `.utility` timer (every 3.5s) with a zero-disk-IO kernel fingerprint fast path
+///    and reacts to app focus changes to detect newly opened iTerm2 tabs or newly launched CLI brands,
+///    dispatching to the main actor ONLY when the tab snapshot actually changes.
+@MainActor
+public final class ITermTabSyncMonitor {
+    private let store: WorkflowStore
+    private let scanQueue = DispatchQueue(label: "com.notchflow.iterm.tabsync", qos: .utility)
+    private let fingerprintBox = FingerprintBox()
+    private var timer: DispatchSourceTimer?
+    private var processWatchers: [pid_t: DispatchSourceProcess] = [:]
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var lastSnapshotSignature: [String] = []
+    private var isRunning = false
+
+    public init(store: WorkflowStore) {
+        self.store = store
+    }
+
+    public func start() {
+        guard !isRunning else { return }
+        isRunning = true
+
+        // Immediate sync on start
+        triggerReconcile(forceApply: true)
+
+        // Low-frequency background timer (3.5s) using a zero-IO kernel fingerprint fast path
+        let t = DispatchSource.makeTimerSource(queue: scanQueue)
+        t.schedule(deadline: .now() + .milliseconds(3500), repeating: .milliseconds(3500), leeway: .milliseconds(600))
+        t.setEventHandler { [weak self] in
+            self?.performBackgroundScan(forceApply: false)
+        }
+        t.resume()
+        self.timer = t
+
+        // Reconcile immediately when switching to iTerm2 or when iTerm2 terminates
+        let nc = NSWorkspace.shared.notificationCenter
+        let actObs = nc.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let bundleId = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+            if bundleId == "com.googlecode.iterm2" {
+                Task { @MainActor [weak self] in
+                    self?.triggerReconcile(forceApply: false)
+                }
+            }
+        }
+        let termObs = nc.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let bundleId = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+            if bundleId == "com.googlecode.iterm2" {
+                Task { @MainActor [weak self] in
+                    self?.triggerReconcile(forceApply: true)
+                }
+            }
+        }
+        workspaceObservers = [actObs, termObs]
+    }
+
+    public func stop() {
+        guard isRunning else { return }
+        isRunning = false
+        timer?.cancel()
+        timer = nil
+        for source in processWatchers.values {
+            source.cancel()
+        }
+        processWatchers.removeAll()
+        let nc = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers {
+            nc.removeObserver(obs)
+        }
+        workspaceObservers.removeAll()
+        fingerprintBox.clear()
+        lastSnapshotSignature.removeAll()
+    }
+
+    public func triggerReconcile(forceApply: Bool = true) {
+        scanQueue.async { [weak self] in
+            self?.performBackgroundScan(forceApply: forceApply)
+        }
+    }
+
+    private nonisolated func performBackgroundScan(forceApply: Bool) {
+        // Fast path: single-sysctl TTY + foreground PID fingerprint (zero file I/O, zero argv/cwd lookups)
+        let fp = ITermSessionDiscovery.quickTabFingerprint()
+        if !forceApply && fingerprintBox.isSame(as: fp) {
+            return
+        }
+        fingerprintBox.set(fp)
+
+        let tabs = ITermSessionDiscovery.discoverExistingTabs()
+        let signature = tabs.map { "\($0.workflowId)|\($0.brand.rawValue)|\($0.title)|\($0.pid)|\($0.shellPid)|\($0.isActivelyExecuting)" }
+
+        Task { @MainActor [weak self] in
+            guard let self, self.isRunning else { return }
+            guard self.store.settingsStore.terminalTrackingEnabled,
+                  self.store.settingsStore.syncExistingTerminalTabsOnLaunch else {
+                return
+            }
+
+            if forceApply || signature != self.lastSnapshotSignature {
+                self.lastSnapshotSignature = signature
+                self.store.reconcileITermTabs(tabs)
+                self.syncProcessExitWatchers(for: tabs)
+            }
+        }
+    }
+
+    private func syncProcessExitWatchers(for tabs: [DiscoveredTerminalTab]) {
+        var desiredPids = Set<pid_t>()
+        for tab in tabs {
+            if tab.shellPid > 1 { desiredPids.insert(tab.shellPid) }
+            if tab.pid > 1 { desiredPids.insert(tab.pid) }
+        }
+
+        // Cancel watchers for PIDs no longer present
+        for (pid, source) in processWatchers where !desiredPids.contains(pid) {
+            source.cancel()
+            processWatchers.removeValue(forKey: pid)
+        }
+
+        // Attach zero-CPU kernel exit watchers for newly discovered PIDs
+        for pid in desiredPids where processWatchers[pid] == nil {
+            let source = DispatchSource.makeProcessSource(
+                identifier: pid,
+                eventMask: .exit,
+                queue: scanQueue
+            )
+            source.setEventHandler { [weak self] in
+                // Brief 120ms debounce so child + shell exits settle together when closing a tab
+                self?.scanQueue.asyncAfter(deadline: .now() + .milliseconds(120)) { [weak self] in
+                    self?.performBackgroundScan(forceApply: true)
+                }
+            }
+            source.resume()
+            processWatchers[pid] = source
+        }
+    }
+}
+
+private final class FingerprintBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: [String] = []
+
+    func isSame(as candidate: [String]) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value == candidate
+    }
+
+    func set(_ newValue: [String]) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+
+    func clear() {
+        lock.lock()
+        value.removeAll()
+        lock.unlock()
+    }
+}

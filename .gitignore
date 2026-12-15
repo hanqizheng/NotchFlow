@@ -1,0 +1,8 @@
+.build/
+.swiftpm/
+dist/
+*.xcuserdata
+*.xcworkspace/xcuserdata/
+.DS_Store
+*.dmg
+*.dmg.sha256

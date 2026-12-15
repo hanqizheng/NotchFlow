@@ -1,0 +1,696 @@
+import Foundation
+
+public enum BrandKind: String, Codable, Sendable, Equatable, CaseIterable {
+    case claude
+    case grok
+    case codex
+    case antigravity
+    case pi
+    case deepseek
+    case node
+    case go
+    case rust
+    case terminal
+
+    public var displayName: String {
+        switch self {
+        case .claude: return "Claude Code"
+        case .grok: return "Grok Build"
+        case .codex: return "Codex"
+        case .antigravity: return "Antigravity"
+        case .pi: return "Pi"
+        case .deepseek: return "DeepSeek"
+        case .node: return "Node.js"
+        case .go: return "Go"
+        case .rust: return "Rust"
+        case .terminal: return "iTerm2"
+        }
+    }
+
+    public var svgFileName: String {
+        switch self {
+        case .claude: return "claude-code"
+        case .grok: return "grok-build"
+        case .codex: return "codex"
+        case .antigravity: return "antigravity"
+        case .pi: return "pi"
+        case .deepseek: return "deepseek"
+        case .node: return "node"
+        case .go: return "go"
+        case .rust: return "rust"
+        case .terminal: return "terminal"
+        }
+    }
+
+    public var defaultAccentHex: String {
+        switch self {
+        case .claude: return "#D97757"
+        case .grok: return "#F5F5F7"
+        case .codex: return "#34D399"
+        case .antigravity: return "#3186FF"
+        case .pi: return "#F09082"
+        case .deepseek: return "#4D6BFE"
+        case .node: return "#5FA04E"
+        case .go: return "#00ADD8"
+        case .rust: return "#F5A623"
+        case .terminal: return "#38BDF8"
+        }
+    }
+
+    public static func detect(fromCommand command: String) -> BrandKind? {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // Strip leading env assignments like FOO=bar BAR=baz
+        let tokens = trimmed.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        var idx = 0
+        while idx < tokens.count && tokens[idx].contains("=") && !tokens[idx].hasPrefix("-") {
+            idx += 1
+        }
+        guard idx < tokens.count else { return nil }
+        let executable = URL(fileURLWithPath: tokens[idx]).lastPathComponent.lowercased()
+        let lowerFull = trimmed.lowercased()
+
+        if executable == "claude" || executable == "claude-code" {
+            return .claude
+        }
+        if executable == "grok" || executable == "grok-build" {
+            return .grok
+        }
+        if executable == "codex" || executable == "codex-cli" {
+            return .codex
+        }
+        if executable == "antigravity" || executable == "agy" || lowerFull.contains("antigravity") {
+            return .antigravity
+        }
+        if executable == "pi" || executable == "pi-agent" {
+            return .pi
+        }
+        if executable == "deepseek" || executable == "deepseek-cli" {
+            return .deepseek
+        }
+        if ["node", "npm", "pnpm", "yarn", "npx", "tsx", "ts-node", "bun", "vite", "next", "nuxt", "vitest", "jest"].contains(executable) {
+            return .node
+        }
+        if ["go", "gofmt", "golangci-lint", "dlv"].contains(executable) {
+            return .go
+        }
+        if ["cargo", "rustc", "rustup", "rustfmt", "clippy-driver"].contains(executable) {
+            return .rust
+        }
+        return nil
+    }
+}
+
+public enum TaskMode: String, Codable, Sendable, Equatable {
+    case structured
+    case activity
+}
+
+public enum StepStatus: String, Codable, Sendable, Equatable {
+    case pending
+    case running
+    case succeeded
+    case failed
+    case skipped
+
+    public var isTerminal: Bool {
+        switch self {
+        case .succeeded, .failed, .skipped:
+            return true
+        case .pending, .running:
+            return false
+        }
+    }
+}
+
+public enum WorkflowStatus: String, Codable, Sendable, Equatable {
+    case running
+    case succeeded
+    case failed
+    case cancelled
+
+    public var isTerminal: Bool {
+        self != .running
+    }
+}
+
+public struct ActivityEntry: Identifiable, Codable, Sendable, Equatable {
+    public let id: String
+    public var label: String
+    public var detail: String?
+    public var status: StepStatus
+    public var timestamp: Date
+
+    public init(
+        id: String = UUID().uuidString,
+        label: String,
+        detail: String? = nil,
+        status: StepStatus = .running,
+        timestamp: Date = Date()
+    ) {
+        self.id = id
+        self.label = label
+        self.detail = detail
+        self.status = status
+        self.timestamp = timestamp
+    }
+}
+
+public struct WorkflowStepDefinition: Codable, Sendable, Equatable {
+    public var id: String
+    public var title: String
+    public var detail: String?
+    public var icon: String?
+    public var weight: Double?
+    public var status: StepStatus?
+    public var progress: Double?
+
+    public init(
+        id: String,
+        title: String,
+        detail: String? = nil,
+        icon: String? = nil,
+        weight: Double? = nil,
+        status: StepStatus? = nil,
+        progress: Double? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.detail = detail
+        self.icon = icon
+        self.weight = weight
+        self.status = status
+        self.progress = progress
+    }
+}
+
+public struct WorkflowDefinition: Codable, Sendable, Equatable {
+    public var id: String
+    public var title: String
+    public var subtitle: String?
+    public var icon: String?
+    public var brand: BrandKind?
+    public var mode: TaskMode?
+    public var accentColor: String?
+    public var autoDismissSeconds: Double?
+    public var currentAction: String?
+    public var currentDetail: String?
+    public var steps: [WorkflowStepDefinition]
+
+    public init(
+        id: String,
+        title: String,
+        subtitle: String? = nil,
+        icon: String? = nil,
+        brand: BrandKind? = nil,
+        mode: TaskMode? = nil,
+        accentColor: String? = nil,
+        autoDismissSeconds: Double? = nil,
+        currentAction: String? = nil,
+        currentDetail: String? = nil,
+        steps: [WorkflowStepDefinition] = []
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.icon = icon
+        self.brand = brand
+        self.mode = mode
+        self.accentColor = accentColor
+        self.autoDismissSeconds = autoDismissSeconds
+        self.currentAction = currentAction
+        self.currentDetail = currentDetail
+        self.steps = steps
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, subtitle, icon, brand, mode, accentColor, autoDismissSeconds
+        case currentAction, currentDetail, steps
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.subtitle = try c.decodeIfPresent(String.self, forKey: .subtitle)
+        self.icon = try c.decodeIfPresent(String.self, forKey: .icon)
+        self.brand = try c.decodeIfPresent(BrandKind.self, forKey: .brand)
+        self.mode = try c.decodeIfPresent(TaskMode.self, forKey: .mode)
+        self.accentColor = try c.decodeIfPresent(String.self, forKey: .accentColor)
+        self.autoDismissSeconds = try c.decodeIfPresent(Double.self, forKey: .autoDismissSeconds)
+        self.currentAction = try c.decodeIfPresent(String.self, forKey: .currentAction)
+        self.currentDetail = try c.decodeIfPresent(String.self, forKey: .currentDetail)
+        self.steps = try c.decodeIfPresent([WorkflowStepDefinition].self, forKey: .steps) ?? []
+    }
+}
+
+public struct WorkflowStepState: Identifiable, Codable, Sendable, Equatable {
+    public let id: String
+    public var title: String
+    public var detail: String?
+    public var icon: String?
+    public var weight: Double
+    public var status: StepStatus
+    public var progress: Double?
+    public var startedAt: Date?
+    public var finishedAt: Date?
+
+    public init(
+        id: String,
+        title: String,
+        detail: String? = nil,
+        icon: String? = nil,
+        weight: Double = 1.0,
+        status: StepStatus = .pending,
+        progress: Double? = nil,
+        startedAt: Date? = nil,
+        finishedAt: Date? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.detail = detail
+        self.icon = icon
+        self.weight = max(0.01, weight)
+        self.status = status
+        self.progress = progress.map { Self.clampProgress($0) }
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+    }
+
+    public init(from definition: WorkflowStepDefinition, now: Date) {
+        let initialStatus = definition.status ?? .pending
+        let clampedProgress = definition.progress.map { Self.clampProgress($0) }
+        self.id = definition.id
+        self.title = definition.title
+        self.detail = definition.detail
+        self.icon = definition.icon
+        self.weight = max(0.01, definition.weight ?? 1.0)
+        self.status = initialStatus
+        self.progress = clampedProgress
+        self.startedAt = initialStatus == .pending ? nil : now
+        self.finishedAt = initialStatus.isTerminal ? now : nil
+    }
+
+    public var effectiveProgress: Double {
+        switch status {
+        case .pending:
+            return 0.0
+        case .running:
+            return progress ?? 0.2
+        case .succeeded, .skipped:
+            return 1.0
+        case .failed:
+            return progress ?? 1.0
+        }
+    }
+
+    public func duration(at now: Date) -> TimeInterval? {
+        guard let startedAt else { return nil }
+        let end = finishedAt ?? now
+        return max(0, end.timeIntervalSince(startedAt))
+    }
+
+    public static func clampProgress(_ value: Double) -> Double {
+        min(1.0, max(0.0, value))
+    }
+}
+
+public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
+    public static let maxActivityLogEntries = 8
+
+    public let id: String
+    public var title: String
+    public var subtitle: String?
+    public var icon: String
+    public var brand: BrandKind?
+    public var mode: TaskMode
+    public var accentColorHex: String?
+    public var autoDismissSeconds: Double?
+    public var status: WorkflowStatus
+    public var statusMessage: String?
+    public var currentAction: String?
+    public var currentDetail: String?
+    public var activityLog: [ActivityEntry]
+    public var steps: [WorkflowStepState]
+    public var startedAt: Date
+    public var updatedAt: Date
+    public var finishedAt: Date?
+
+    public init(from definition: WorkflowDefinition, now: Date = Date()) {
+        let inferredMode: TaskMode = definition.mode ?? (definition.steps.isEmpty ? .activity : .structured)
+        self.id = definition.id
+        self.title = definition.title
+        self.subtitle = definition.subtitle
+        self.icon = definition.icon ?? "bolt.horizontal.circle.fill"
+        self.brand = definition.brand
+        self.mode = inferredMode
+        self.accentColorHex = definition.accentColor ?? definition.brand?.defaultAccentHex
+        self.autoDismissSeconds = definition.autoDismissSeconds.flatMap { $0 > 0 ? $0 : nil }
+        self.status = .running
+        self.statusMessage = nil
+        self.currentAction = definition.currentAction
+        self.currentDetail = definition.currentDetail
+        if let action = definition.currentAction, !action.isEmpty {
+            self.activityLog = [
+                ActivityEntry(
+                    id: "init-\(Int(now.timeIntervalSince1970 * 1000))",
+                    label: action,
+                    detail: definition.currentDetail,
+                    status: .running,
+                    timestamp: now
+                )
+            ]
+        } else {
+            self.activityLog = []
+        }
+        self.steps = definition.steps.map { WorkflowStepState(from: $0, now: now) }
+        self.startedAt = now
+        self.updatedAt = now
+        self.finishedAt = nil
+    }
+
+    public var isActivityMode: Bool {
+        mode == .activity || steps.isEmpty
+    }
+
+    public var overallProgress: Double {
+        if status == .succeeded {
+            return 1.0
+        }
+        guard !steps.isEmpty else {
+            return status.isTerminal ? 1.0 : 0.0
+        }
+        let totalWeight = steps.reduce(0.0) { $0 + $1.weight }
+        guard totalWeight > 0 else { return 0.0 }
+        let completedWeight = steps.reduce(0.0) { $0 + ($1.weight * $1.effectiveProgress) }
+        return min(1.0, max(0.0, completedWeight / totalWeight))
+    }
+
+    public var completedStepCount: Int {
+        steps.filter { $0.status == .succeeded || $0.status == .skipped }.count
+    }
+
+    public var currentStep: WorkflowStepState? {
+        if let running = steps.first(where: { $0.status == .running }) {
+            return running
+        }
+        if let failed = steps.last(where: { $0.status == .failed }) {
+            return failed
+        }
+        if let pending = steps.first(where: { $0.status == .pending }) {
+            return pending
+        }
+        return steps.last
+    }
+
+    public var currentStepIndexDisplay: String {
+        guard !steps.isEmpty else { return "0/0" }
+        if status == .succeeded {
+            return "\(steps.count)/\(steps.count)"
+        }
+        if let idx = steps.firstIndex(where: { $0.status == .running }) {
+            return "\(idx + 1)/\(steps.count)"
+        }
+        return "\(completedStepCount)/\(steps.count)"
+    }
+
+    public var tabDisplayTitle: String {
+        guard let brand else { return title }
+        let prefix = "\(brand.displayName) · "
+        if title.hasPrefix(prefix) {
+            let stripped = String(title.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !stripped.isEmpty {
+                return stripped
+            }
+        }
+        return title
+    }
+
+    public var liveActionTitle: String {
+        if let currentAction, !currentAction.isEmpty {
+            return currentAction
+        }
+        if let step = currentStep {
+            return step.title
+        }
+        return title
+    }
+
+    public var liveActionDetail: String? {
+        if let currentDetail, !currentDetail.isEmpty {
+            return currentDetail
+        }
+        return currentStep?.detail ?? statusMessage ?? subtitle
+    }
+
+    public func elapsedDuration(at now: Date) -> TimeInterval {
+        let end = finishedAt ?? now
+        return max(0, end.timeIntervalSince(startedAt))
+    }
+
+    public mutating func applyDefinitionUpdate(_ definition: WorkflowDefinition, now: Date) {
+        self.title = definition.title
+        self.subtitle = definition.subtitle
+        if let icon = definition.icon {
+            self.icon = icon
+        }
+        if let brand = definition.brand {
+            self.brand = brand
+        }
+        if let mode = definition.mode {
+            self.mode = mode
+        }
+        if let accent = definition.accentColor {
+            self.accentColorHex = accent
+        }
+        if let dismiss = definition.autoDismissSeconds {
+            self.autoDismissSeconds = dismiss > 0 ? dismiss : nil
+        }
+        // Reset turn timer for the new execution round on the same workflow/session tab
+        self.startedAt = now
+        self.status = .running
+        self.statusMessage = nil
+        self.finishedAt = nil
+        self.updatedAt = now
+        if let action = definition.currentAction {
+            self.currentAction = action
+            self.currentDetail = definition.currentDetail
+            // Mark any leftover running entries from the prior round as succeeded and append the new round's entry
+            for idx in activityLog.indices where activityLog[idx].status == .running {
+                activityLog[idx].status = .succeeded
+            }
+            activityLog.append(
+                ActivityEntry(
+                    id: "round-\(Int(now.timeIntervalSince1970 * 1000))-\(activityLog.count)",
+                    label: action,
+                    detail: definition.currentDetail,
+                    status: .running,
+                    timestamp: now
+                )
+            )
+            if activityLog.count > Self.maxActivityLogEntries {
+                activityLog.removeFirst(activityLog.count - Self.maxActivityLogEntries)
+            }
+        }
+        self.steps = definition.steps.map { WorkflowStepState(from: $0, now: now) }
+    }
+
+    public mutating func recordActivity(
+        entryId: String?,
+        action: String,
+        detail: String?,
+        status: StepStatus = .running,
+        now: Date
+    ) {
+        self.currentAction = action
+        self.currentDetail = detail
+
+        // Complete any previously running anonymous entry when a new running action arrives.
+        if status == .running {
+            for idx in activityLog.indices where activityLog[idx].status == .running && activityLog[idx].id != entryId {
+                activityLog[idx].status = .succeeded
+            }
+        }
+
+        if let entryId, let existingIdx = activityLog.firstIndex(where: { $0.id == entryId }) {
+            activityLog[existingIdx].label = action
+            if let detail {
+                activityLog[existingIdx].detail = detail
+            }
+            activityLog[existingIdx].status = status
+            activityLog[existingIdx].timestamp = now
+        } else {
+            let entry = ActivityEntry(
+                id: entryId ?? "act-\(Int(now.timeIntervalSince1970 * 1000))-\(activityLog.count)",
+                label: action,
+                detail: detail,
+                status: status,
+                timestamp: now
+            )
+            activityLog.append(entry)
+            if activityLog.count > Self.maxActivityLogEntries {
+                activityLog.removeFirst(activityLog.count - Self.maxActivityLogEntries)
+            }
+        }
+        updatedAt = now
+    }
+
+    @discardableResult
+    public mutating func updateStep(
+        stepId: String,
+        status: StepStatus?,
+        progress: Double?,
+        detail: String?,
+        title: String?,
+        now: Date
+    ) -> Bool {
+        guard let index = steps.firstIndex(where: { $0.id == stepId }) else {
+            return false
+        }
+
+        if let title {
+            steps[index].title = title
+        }
+        if let detail {
+            steps[index].detail = detail
+        }
+        if let progress {
+            steps[index].progress = WorkflowStepState.clampProgress(progress)
+        }
+        if let status {
+            steps[index].status = status
+            switch status {
+            case .pending:
+                steps[index].startedAt = nil
+                steps[index].finishedAt = nil
+                if progress == nil {
+                    steps[index].progress = nil
+                }
+            case .running:
+                if steps[index].startedAt == nil {
+                    steps[index].startedAt = now
+                }
+                steps[index].finishedAt = nil
+            case .succeeded, .skipped:
+                if steps[index].startedAt == nil {
+                    steps[index].startedAt = now
+                }
+                steps[index].finishedAt = now
+                steps[index].progress = 1.0
+            case .failed:
+                if steps[index].startedAt == nil {
+                    steps[index].startedAt = now
+                }
+                steps[index].finishedAt = now
+            }
+        } else if progress != nil && steps[index].status == .pending {
+            steps[index].status = .running
+            steps[index].startedAt = now
+        }
+
+        updatedAt = now
+        return true
+    }
+
+    public mutating func upsertSteps(_ definitions: [WorkflowStepDefinition], now: Date) {
+        for def in definitions {
+            if let idx = steps.firstIndex(where: { $0.id == def.id }) {
+                steps[idx].title = def.title
+                if let detail = def.detail {
+                    steps[idx].detail = detail
+                }
+                if let icon = def.icon {
+                    steps[idx].icon = icon
+                }
+                if let weight = def.weight {
+                    steps[idx].weight = max(0.01, weight)
+                }
+                if let status = def.status {
+                    _ = updateStep(
+                        stepId: def.id,
+                        status: status,
+                        progress: def.progress,
+                        detail: nil,
+                        title: nil,
+                        now: now
+                    )
+                } else if let progress = def.progress {
+                    steps[idx].progress = WorkflowStepState.clampProgress(progress)
+                }
+            } else {
+                steps.append(WorkflowStepState(from: def, now: now))
+            }
+        }
+        updatedAt = now
+    }
+
+    public mutating func complete(status terminalStatus: WorkflowStatus, message: String?, now: Date) {
+        self.status = terminalStatus
+        if let message {
+            self.statusMessage = message
+        }
+        self.finishedAt = now
+        self.updatedAt = now
+
+        switch terminalStatus {
+        case .succeeded:
+            for idx in steps.indices where steps[idx].status == .running || steps[idx].status == .pending {
+                if steps[idx].startedAt == nil {
+                    steps[idx].startedAt = now
+                }
+                steps[idx].status = .succeeded
+                steps[idx].progress = 1.0
+                steps[idx].finishedAt = now
+            }
+            for idx in activityLog.indices where activityLog[idx].status == .running {
+                activityLog[idx].status = .succeeded
+            }
+        case .failed:
+            if let runningIdx = steps.firstIndex(where: { $0.status == .running }) {
+                steps[runningIdx].status = .failed
+                steps[runningIdx].finishedAt = now
+                if let message {
+                    steps[runningIdx].detail = message
+                }
+            }
+            if let runningAct = activityLog.lastIndex(where: { $0.status == .running }) {
+                activityLog[runningAct].status = .failed
+                if let message {
+                    activityLog[runningAct].detail = message
+                }
+            }
+        case .cancelled:
+            for idx in steps.indices where steps[idx].status == .running {
+                steps[idx].status = .skipped
+                steps[idx].finishedAt = now
+            }
+            for idx in activityLog.indices where activityLog[idx].status == .running {
+                activityLog[idx].status = .skipped
+            }
+        case .running:
+            break
+        }
+    }
+}
+
+public enum DurationFormatter {
+    public static func compact(_ seconds: TimeInterval) -> String {
+        let total = Int(max(0, seconds).rounded(.down))
+        let days = total / 86400
+        let hours = (total % 86400) / 3600
+        let minutes = (total % 3600) / 60
+        let secs = total % 60
+
+        if days > 0 {
+            return hours > 0 ? "\(days)d\(hours)h" : "\(days)d"
+        }
+        if hours > 0 {
+            return minutes > 0 ? "\(hours)h\(minutes)m" : "\(hours)h"
+        }
+        if minutes > 0 {
+            return String(format: "%d:%02d", minutes, secs)
+        }
+        return "\(secs)s"
+    }
+}
