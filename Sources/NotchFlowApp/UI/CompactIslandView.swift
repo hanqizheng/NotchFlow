@@ -85,15 +85,10 @@ struct CompactIslandView: View {
         VStack(alignment: .trailing, spacing: 2.5) {
             if workflow.status == .waitingForInput {
                 Text(L10n.attentionCompactBadge(workflow.attentionKind, lang: language))
-                    .font(.system(size: 11, weight: .heavy, design: .rounded))
-                    .foregroundStyle(Color.black)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundStyle(statusColor)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        Capsule().fill(NeonPalette.waitingAmber)
-                    )
             } else {
                 Text(rightCompactLabel(now: now))
                     .font(.system(

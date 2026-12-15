@@ -104,7 +104,6 @@ struct NotchFlowAppMain: App {
         } label: {
             MenuBarIconLabel(
                 islandEnabled: appDelegate.coordinator.settingsStore.islandEnabled,
-                hasAttention: appDelegate.coordinator.store.attentionCount > 0,
                 isRunning: appDelegate.coordinator.store.runningCount > 0
             )
         }
@@ -114,14 +113,10 @@ struct NotchFlowAppMain: App {
 
 private struct MenuBarIconLabel: View {
     let islandEnabled: Bool
-    let hasAttention: Bool
     let isRunning: Bool
 
     var body: some View {
-        if hasAttention && islandEnabled {
-            Image(systemName: "exclamationmark.bubble.fill")
-                .accessibilityLabel("NotchFlow")
-        } else if let icon = MenuBarIconLoader.image(hidden: !islandEnabled) {
+        if let icon = MenuBarIconLoader.image(hidden: !islandEnabled) {
             Image(nsImage: icon)
                 .renderingMode(.template)
                 .accessibilityLabel("NotchFlow")

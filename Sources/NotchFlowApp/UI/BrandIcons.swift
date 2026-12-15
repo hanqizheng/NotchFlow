@@ -49,19 +49,13 @@ struct BrandIconBadge: View {
 
         ZStack(alignment: .bottomTrailing) {
             ZStack {
-                if status == .waitingForInput {
-                    HardwareAttentionPulseView(
-                        color: statusColor,
-                        size: size * 1.32,
-                        isAnimating: true
-                    )
-                    .frame(width: size * 1.32, height: size * 1.32)
-                } else if enableNeon {
+                if enableNeon {
+                    let glowColor = status == .waitingForInput ? statusColor : brandColor
                     Circle()
                         .fill(
                             RadialGradient(
                                 colors: [
-                                    brandColor.opacity(status == .running ? 0.18 : 0.12),
+                                    glowColor.opacity(status == .running || status == .waitingForInput ? 0.18 : 0.12),
                                     Color.clear
                                 ],
                                 center: .center,
@@ -73,7 +67,7 @@ struct BrandIconBadge: View {
                 }
 
                 RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
-                    .fill(status == .waitingForInput ? statusColor.opacity(0.24) : tileBackground(for: brand))
+                    .fill(tileBackground(for: brand))
                     .frame(width: size, height: size)
 
                 brandGlyphView(size: size * 0.90)
@@ -203,10 +197,10 @@ private struct SubduedCornerStatusDot: View {
 
             case .waitingForInput:
                 Circle()
-                    .fill(color)
-                    .frame(width: size * 1.1, height: size * 1.1)
+                    .fill(color.opacity(0.92))
+                    .frame(width: size, height: size)
                 Image(systemName: "exclamationmark")
-                    .font(.system(size: size * 0.66, weight: .black))
+                    .font(.system(size: size * 0.58, weight: .heavy))
                     .foregroundStyle(.black)
 
             case .succeeded:

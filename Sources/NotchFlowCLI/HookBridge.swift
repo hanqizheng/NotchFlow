@@ -8,6 +8,7 @@ enum HookBridge {
         var started: Bool
         var stepSeq: Int
         var initialTitle: String?
+        var lastPromptId: String?
         var lastTurnStartedAt: Double?
         var lastTurnFinishedAt: Double?
     }
@@ -42,6 +43,11 @@ enum HookBridge {
             ?? (event["session_id"] as? String)
             ?? env["GROK_SESSION_ID"]
             ?? "default"
+        let promptId = (event["promptId"] as? String)
+            ?? (event["prompt_id"] as? String)
+        let subagentType = (event["subagentType"] as? String)
+            ?? (event["subagent_type"] as? String)
+        let isSubagentEvent = (subagentType?.isEmpty == false)
 
         let stateKey = "\(brand.rawValue)-\(sessionId)"
         var state = loadState(for: stateKey, brand: brand, sessionId: sessionId)
@@ -113,12 +119,14 @@ enum HookBridge {
 
         switch rawEvent {
         case "userpromptsubmit", "user_prompt_submit":
+            guard !isSubagentEvent else { return }
             state.turn += 1
             // Reuse one stable workflowId per CLI session so multi-turn conversations update in place
             // instead of spawning a brand-new tab on every turn.
             state.workflowId = "\(brand.rawValue)-\(String(sessionId.prefix(16)))"
             state.started = false
             state.stepSeq = 0
+            state.lastPromptId = promptId
             let prompt = (event["prompt"] as? String)
                 ?? (event["userPrompt"] as? String)
                 ?? (event["user_prompt"] as? String)
@@ -183,7 +191,58 @@ enum HookBridge {
             ))
             saveState(state, for: stateKey)
 
+        case "uipromptstart", "ui_prompt_start":
+            let wid = ensureStarted()
+            state.stepSeq += 1
+            let rawKind = ((event["kind"] as? String) ?? "custom").lowercased()
+            let attentionKind: AttentionKind
+            switch rawKind {
+            case "confirm":
+                attentionKind = .permission
+            case "select", "input", "editor":
+                attentionKind = .question
+            default:
+                attentionKind = .confirmation
+            }
+            let title = (event["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let action: String
+            switch rawKind {
+            case "confirm": action = "Confirm"
+            case "select": action = "Select"
+            case "input", "editor": action = "Input"
+            default: action = "Prompt"
+            }
+            push(.activity(
+                workflowId: wid,
+                entryId: "ui-prompt-\(state.stepSeq)",
+                action: action,
+                detail: (title?.isEmpty == false) ? shortText(title!, limit: 64) : nil,
+                status: .waitingForInput,
+                attentionKind: attentionKind
+            ))
+            saveState(state, for: stateKey)
+
+        case "uipromptend", "ui_prompt_end":
+            guard state.started else { return }
+            let isIdle = (event["is_idle"] as? Bool) ?? (event["isIdle"] as? Bool) ?? false
+            if isIdle {
+                push(.finish(workflowId: state.workflowId, message: nil))
+                state.started = false
+                state.lastTurnFinishedAt = Date().timeIntervalSince1970
+                saveState(state, for: stateKey)
+            } else {
+                let title = (event["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                push(.activity(
+                    workflowId: state.workflowId,
+                    entryId: "ui-prompt-\(state.stepSeq)",
+                    action: "Prompt",
+                    detail: (title?.isEmpty == false) ? shortText(title!, limit: 64) : nil,
+                    status: .succeeded
+                ))
+            }
+
         case "notification":
+            guard !isSubagentEvent else { return }
             let notifType = ((event["notification_type"] as? String)
                 ?? (event["notificationType"] as? String)
                 ?? (event["type"] as? String)
@@ -297,8 +356,17 @@ enum HookBridge {
                 || lowerErr.contains("rejected")
                 || lowerErr.contains("cancelled")
                 || lowerErr.contains("canceled")
+                || lowerErr.contains("interrupted")
                 || lowerErr.contains("user doesn't want")
-            if isDeclinedInteractive && (lowerTool.contains("ask") || lowerTool.contains("question") || lowerTool.contains("mode") || isInterrupt) {
+                || lowerErr.contains("denied by user")
+            let isUserAbortError = isInterrupt
+                || lowerErr.contains("user doesn't want")
+                || lowerErr.contains("denied by user")
+                || lowerTool.contains("ask")
+                || lowerTool.contains("question")
+                || lowerTool.contains("mode")
+                || lowerTool.contains("plan")
+            if isDeclinedInteractive && isUserAbortError {
                 push(.cancel(workflowId: state.workflowId, message: err))
                 state.started = false
                 state.lastTurnFinishedAt = Date().timeIntervalSince1970
@@ -314,14 +382,20 @@ enum HookBridge {
             }
 
         case "stop":
-            guard state.started else { return }
+            guard !isSubagentEvent, state.started else { return }
+            if let pid = promptId, let last = state.lastPromptId, !pid.isEmpty, !last.isEmpty, pid != last {
+                return
+            }
             push(.finish(workflowId: state.workflowId, message: nil))
             state.started = false
             state.lastTurnFinishedAt = Date().timeIntervalSince1970
             saveState(state, for: stateKey)
 
         case "stopfailure", "stop_failure":
-            guard state.started else { return }
+            guard !isSubagentEvent, state.started else { return }
+            if let pid = promptId, let last = state.lastPromptId, !pid.isEmpty, !last.isEmpty, pid != last {
+                return
+            }
             let reason = (event["error"] as? String) ?? (event["reason"] as? String)
             push(.fail(workflowId: state.workflowId, message: reason.map { shortText($0, limit: 64) }))
             state.started = false
@@ -329,7 +403,10 @@ enum HookBridge {
             saveState(state, for: stateKey)
 
         case "stopcancelled", "stop_cancelled":
-            guard state.started else { return }
+            guard !isSubagentEvent, state.started else { return }
+            if let pid = promptId, let last = state.lastPromptId, !pid.isEmpty, !last.isEmpty, pid != last {
+                return
+            }
             let reason = event["reason"] as? String
             push(.cancel(workflowId: state.workflowId, message: reason.map { shortText($0, limit: 64) }))
             state.started = false
@@ -356,6 +433,8 @@ enum HookBridge {
             || lower == "switch_mode"
             || lower == "exitplanmode"
             || lower == "exit_plan_mode"
+            || lower == "enterplanmode"
+            || lower == "enter_plan_mode"
             || lower == "request_user_input"
 
         guard isQuestionTool || isConfirmationTool else {
@@ -468,6 +547,7 @@ enum HookBridge {
             started: false,
             stepSeq: 0,
             initialTitle: nil,
+            lastPromptId: nil,
             lastTurnStartedAt: nil,
             lastTurnFinishedAt: nil
         )

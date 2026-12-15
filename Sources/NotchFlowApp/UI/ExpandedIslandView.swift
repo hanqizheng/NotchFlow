@@ -337,7 +337,6 @@ struct ExpandedIslandView: View {
     // MARK: - Activity Mode (Clean Live Stream without Indeterminate Bar)
 
     private func activityStreamSection(now: Date) -> some View {
-        let isWaiting = workflow.status == .waitingForInput
         let currentStepStatus: StepStatus = {
             switch workflow.status {
             case .running: return .running
@@ -360,7 +359,7 @@ struct ExpandedIslandView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(workflow.liveActionTitle)
                         .font(.system(size: 13.5, weight: .bold))
-                        .foregroundStyle(isWaiting ? NeonPalette.waitingAmber : .white)
+                        .foregroundStyle(.white)
                         .lineLimit(1)
                         .truncationMode(.tail)
 
@@ -374,7 +373,7 @@ struct ExpandedIslandView: View {
                             .foregroundStyle(
                                 workflow.status == .failed
                                     ? NeonPalette.failedCoral
-                                    : (isWaiting ? .white.opacity(0.84) : .white.opacity(0.56))
+                                    : .white.opacity(0.56)
                             )
                             .lineLimit(2)
                             .truncationMode(.middle)
@@ -387,7 +386,7 @@ struct ExpandedIslandView: View {
             .padding(.vertical, 9)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isWaiting ? NeonPalette.waitingAmber.opacity(0.16) : .white.opacity(0.075))
+                    .fill(.white.opacity(0.075))
             )
 
             let historyEntries = Array(workflow.activityLog.suffix(5).reversed())
@@ -554,11 +553,7 @@ private struct WorkflowTabButton: View {
         .frame(height: 30)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(
-                    item.status == .waitingForInput
-                        ? NeonPalette.waitingAmber.opacity(isSelected ? 0.24 : 0.14)
-                        : (isSelected ? .white.opacity(0.15) : .white.opacity(hovered ? 0.09 : 0.055))
-                )
+                .fill(isSelected ? .white.opacity(0.15) : .white.opacity(hovered ? 0.09 : 0.055))
         )
         .onHover { isHovering in
             hovered = isHovering
@@ -685,10 +680,8 @@ private struct StepRowView: View {
 
     private func titleColor(stepNeon: Color) -> Color {
         switch step.status {
-        case .running:
+        case .running, .waitingForInput:
             return .white
-        case .waitingForInput:
-            return NeonPalette.waitingAmber
         case .succeeded:
             return .white.opacity(0.88)
         case .failed:

@@ -106,17 +106,10 @@ struct AnimatedStatusLogo: View {
                     .shadow(color: enableNeon ? neonColor.opacity(0.42) : .clear, radius: enableNeon ? 2.5 : 0)
 
             case .waitingForInput:
-                HardwareAttentionPulseView(
-                    color: neonColor,
-                    size: size * 1.15,
-                    isAnimating: true
-                )
-                .frame(width: size * 1.15, height: size * 1.15)
-
-                Image(systemName: "hand.raised.fill")
-                    .font(.system(size: size * 0.56, weight: .bold))
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.system(size: size * 0.72, weight: .semibold))
                     .foregroundStyle(neonColor)
-                    .shadow(color: enableNeon ? neonColor.opacity(0.55) : .clear, radius: enableNeon ? 3.2 : 0)
+                    .shadow(color: enableNeon ? neonColor.opacity(0.42) : .clear, radius: enableNeon ? 2.6 : 0)
 
             case .succeeded:
                 Image(systemName: "checkmark.seal.fill")
@@ -199,17 +192,10 @@ struct AnimatedStepLogo: View {
                 .frame(width: size * 0.92, height: size * 0.92)
 
             case .waitingForInput:
-                HardwareAttentionPulseView(
-                    color: neon,
-                    size: size * 1.05,
-                    isAnimating: true
-                )
-                .frame(width: size * 1.05, height: size * 1.05)
-
                 Image(systemName: "exclamationmark.circle.fill")
-                    .font(.system(size: size * 0.86, weight: .bold))
+                    .font(.system(size: size * 0.86, weight: .semibold))
                     .foregroundStyle(neon)
-                    .shadow(color: neon.opacity(0.55), radius: 3.0)
+                    .shadow(color: neon.opacity(0.38), radius: 2.4)
 
             case .succeeded:
                 Image(systemName: "checkmark.circle.fill")
