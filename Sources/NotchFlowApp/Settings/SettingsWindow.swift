@@ -165,19 +165,31 @@ struct SettingsRootView: View {
 
             // Brand / App Identity Row (like Raycast profile header)
             HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [Color(red: 0.16, green: 0.72, blue: 0.92), Color(red: 0.36, green: 0.44, blue: 0.96)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
+                if let appIcon = Bundle.main.resourceURL
+                    .map({ $0.appendingPathComponent("AppIcon.png") })
+                    .flatMap({ NSImage(contentsOf: $0) })
+                    ?? NSApp.applicationIconImage {
+                    Image(nsImage: appIcon)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 34, height: 34)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                } else {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color(red: 0.16, green: 0.72, blue: 0.92), Color(red: 0.36, green: 0.44, blue: 0.96)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
                             )
-                        )
-                        .frame(width: 32, height: 32)
-                    Image(systemName: "rectangle.topthird.inset.filled")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(.white)
+                            .frame(width: 32, height: 32)
+                        Image(systemName: "rectangle.topthird.inset.filled")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 2) {

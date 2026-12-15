@@ -30,14 +30,40 @@ if [ -d "$BIN_DIR/NotchFlow_NotchFlowApp.bundle" ]; then
   cp -R "$BIN_DIR/NotchFlow_NotchFlowApp.bundle" "$RESOURCES_DIR/"
 fi
 
-mkdir -p "$RESOURCES_DIR/Brands"
+mkdir -p "$RESOURCES_DIR/Brands" "$RESOURCES_DIR/MenuBar"
 cp "$ROOT_DIR/Sources/NotchFlowApp/Resources/Brands/"*.svg "$RESOURCES_DIR/Brands/"
+if [ -d "$ROOT_DIR/Sources/NotchFlowApp/Resources/MenuBar" ]; then
+  cp "$ROOT_DIR/Sources/NotchFlowApp/Resources/MenuBar/"*.png "$RESOURCES_DIR/MenuBar/"
+fi
+if [ -f "$ASSETS_DIR/AppIcon.png" ]; then
+  cp "$ASSETS_DIR/AppIcon.png" "$RESOURCES_DIR/AppIcon.png"
+fi
 
-# Resolve AppIcon.icns:
-# 1. If assets/AppIcon.icns exists, copy directly.
-# 2. Else if assets/AppIcon.png (1024x1024 recommended) exists, compile to AppIcon.icns via iconutil.
+# Compile App Icon:
+# 1. Prefer Icon Composer `assets/AppIcon.icon` compiled via `actool` (produces Liquid Glass `Assets.car` + `AppIcon.icns`).
+# 2. Fallback to `assets/AppIcon.icns` or `assets/AppIcon.png` via `sips` + `iconutil`.
 ICON_PLIST_ENTRY=""
-if [ -f "$ASSETS_DIR/AppIcon.icns" ]; then
+if [ -d "$ASSETS_DIR/AppIcon.icon" ] && command -v actool >/dev/null 2>&1; then
+  TMP_ACT="$(mktemp -d)"
+  actool "$ASSETS_DIR/AppIcon.icon" \
+    --compile "$TMP_ACT" \
+    --output-format human-readable-text \
+    --output-partial-info-plist "$TMP_ACT/partial.plist" \
+    --app-icon AppIcon \
+    --include-all-app-icons \
+    --enable-on-demand-resources NO \
+    --development-region en \
+    --target-device mac \
+    --minimum-deployment-target 14.0 \
+    --platform macosx >/dev/null
+  [ -f "$TMP_ACT/Assets.car" ] && cp "$TMP_ACT/Assets.car" "$RESOURCES_DIR/Assets.car"
+  [ -f "$TMP_ACT/AppIcon.icns" ] && cp "$TMP_ACT/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
+  rm -rf "$TMP_ACT"
+  ICON_PLIST_ENTRY="    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>"
+elif [ -f "$ASSETS_DIR/AppIcon.icns" ]; then
   cp "$ASSETS_DIR/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
   ICON_PLIST_ENTRY="    <key>CFBundleIconFile</key>
     <string>AppIcon</string>"

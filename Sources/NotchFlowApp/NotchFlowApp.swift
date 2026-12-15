@@ -102,24 +102,78 @@ struct NotchFlowAppMain: App {
                 onOpenSettings: { appDelegate.coordinator.openSettings() }
             )
         } label: {
-            Label(
-                "NotchFlow",
-                systemImage: menuBarSymbolName
+            MenuBarIconLabel(
+                islandEnabled: appDelegate.coordinator.settingsStore.islandEnabled,
+                hasAttention: appDelegate.coordinator.store.attentionCount > 0,
+                isRunning: appDelegate.coordinator.store.runningCount > 0
             )
         }
         .menuBarExtraStyle(.menu)
     }
+}
 
-    private var menuBarSymbolName: String {
-        if !appDelegate.coordinator.settingsStore.islandEnabled {
-            return "eye.slash"
+private struct MenuBarIconLabel: View {
+    let islandEnabled: Bool
+    let hasAttention: Bool
+    let isRunning: Bool
+
+    var body: some View {
+        if hasAttention && islandEnabled {
+            Image(systemName: "exclamationmark.bubble.fill")
+                .accessibilityLabel("NotchFlow")
+        } else if let icon = MenuBarIconLoader.image(hidden: !islandEnabled) {
+            Image(nsImage: icon)
+                .renderingMode(.template)
+                .accessibilityLabel("NotchFlow")
+        } else {
+            Image(systemName: !islandEnabled ? "eye.slash" : (isRunning ? "dot.radiowaves.left.and.right" : "rectangle.topthird.inset.filled"))
+                .accessibilityLabel("NotchFlow")
         }
-        if appDelegate.coordinator.store.attentionCount > 0 {
-            return "exclamationmark.bubble.fill"
+    }
+}
+
+private enum MenuBarIconLoader {
+    @MainActor
+    private static var cache: [Bool: NSImage] = [:]
+
+    @MainActor
+    static func image(hidden: Bool) -> NSImage? {
+        if let cached = cache[hidden] {
+            return cached
         }
-        return appDelegate.coordinator.store.runningCount > 0
-            ? "dot.radiowaves.left.and.right"
-            : "rectangle.topthird.inset.filled"
+        let baseName = hidden ? "MenuBarHiddenTemplate" : "MenuBarTemplate"
+        guard let url1x = resolveURL(name: baseName) ?? resolveURL(name: "\(baseName)@2x") else {
+            return nil
+        }
+
+        let image = NSImage(size: NSSize(width: 18, height: 18))
+        if let rep1x = NSImageRep(contentsOf: url1x) {
+            rep1x.size = NSSize(width: 18, height: 18)
+            image.addRepresentation(rep1x)
+        }
+        if let url2x = resolveURL(name: "\(baseName)@2x"), url2x != url1x,
+           let rep2x = NSImageRep(contentsOf: url2x) {
+            rep2x.size = NSSize(width: 18, height: 18)
+            image.addRepresentation(rep2x)
+        }
+        guard !image.representations.isEmpty else { return nil }
+        image.isTemplate = true
+        cache[hidden] = image
+        return image
+    }
+
+    private static func resolveURL(name: String) -> URL? {
+        let candidates: [URL?] = [
+            Bundle.main.resourceURL?.appendingPathComponent("MenuBar/\(name).png"),
+            Bundle.module.url(forResource: name, withExtension: "png", subdirectory: "MenuBar"),
+            Bundle.main.resourceURL?.appendingPathComponent("NotchFlow_NotchFlowApp.bundle/MenuBar/\(name).png")
+        ]
+        for candidate in candidates {
+            if let url = candidate, FileManager.default.fileExists(atPath: url.path) {
+                return url
+            }
+        }
+        return nil
     }
 }
 

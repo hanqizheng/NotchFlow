@@ -30,7 +30,8 @@ let package = Package(
             dependencies: ["NotchFlowCore"],
             path: "Sources/NotchFlowApp",
             resources: [
-                .copy("Resources/Brands")
+                .copy("Resources/Brands"),
+                .copy("Resources/MenuBar")
             ]
         ),
         .executableTarget(
