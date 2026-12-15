@@ -5,7 +5,7 @@ This document defines architectural invariants, design guardrails, and review ch
 ## Repository Map
 - `Sources/NotchFlowCore/`: Pure Swift models (`WorkflowSchema.swift`, `WorkflowEngine.swift`), Unix Socket NDJSON IPC (`IPCProtocol.swift`, `UnixSocketServer.swift`, `UnixSocketClient.swift`), kernel iTerm2 process discovery (`ITermSessionDiscovery.swift`), and non-destructive hook installers (`IntegrationManager.swift`).
 - `Sources/NotchFlowApp/`: macOS `NSPanel` Dynamic Island (`NotchGeometry.swift`, `NotchPanelController.swift`), SwiftUI/Core Animation UI (`CompactIslandView.swift`, `ExpandedIslandView.swift`, `BrandIcons.swift`, `HardwareSpinnerView.swift`, `NeonStyle.swift`), tab lifecycle monitor (`ITermTabSyncMonitor.swift`), and Settings UI (`SettingsWindow.swift`).
-- `Sources/NotchFlowCLI/`: `notchflow` CLI (`main.swift`), workflow runner (`WorkflowRunner.swift`), Zsh hook generator (`ZshHookGenerator.swift`), and native hook bridge (`HookBridge.swift`).
+- `Sources/NotchFlowCLI/`: `notchflow` CLI (`NotchFlowCLI.swift`), workflow runner (`WorkflowRunner.swift`), Zsh hook generator (`ZshHookGenerator.swift`), and native hook bridge (`HookBridge.swift`).
 - `Tests/NotchFlowCoreTests/`: Unit & IPC concurrency tests (`swift test`).
 - `scripts/`: `install.sh` (one-line installer), `bundle-app.sh` (app + `actool` icon compiler), `create-dmg.sh` (custom DMG), `generate-mode-gifs.swift` (README GIF renderer).
 
