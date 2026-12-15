@@ -109,8 +109,8 @@ echo "Compressing final UDZO DMG..."
 rm -f "$FINAL_DMG"
 hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -o "$FINAL_DMG" >/dev/null
 
-# Generate SHA256 checksum for GitHub Release verification
-shasum -a 256 "$FINAL_DMG" > "$FINAL_DMG.sha256"
+# Generate SHA256 checksum for GitHub Release verification (using basename so `shasum -a 256 -c` works anywhere)
+(cd "$DIST_DIR" && shasum -a 256 "$DMG_NAME" > "$DMG_NAME.sha256")
 
 echo ""
 echo "Created DMG: $FINAL_DMG"
