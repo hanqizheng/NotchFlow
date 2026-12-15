@@ -97,10 +97,6 @@ enum L10n {
         lang == .zhHans ? "立即同步" : "Sync Now"
     }
 
-    static func menuRunDemo(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "运行演示" : "Run Demo"
-    }
-
     static func menuQuit(_ lang: AppLanguage) -> String {
         lang == .zhHans ? "退出 NotchFlow" : "Quit NotchFlow"
     }

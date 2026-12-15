@@ -1,0 +1,84 @@
+# NotchFlow — Agent & CLI Quick Install Guide (llms.txt)
+
+> NotchFlow is a native macOS Dynamic Island anchored to the MacBook Pro notch for live AI Coding CLI tracking (Grok Build, Claude Code, Pi Agent, iTerm2) and structured multi-step workflow progress via local Unix Domain Socket IPC.
+
+## Requirements
+- macOS 14.0+ (Apple Silicon `arm64` for prebuilt DMG; source build requires Xcode 16+ / Swift 6)
+
+## 1. One-Line Install & Auto-Connect (Recommended for Humans & AI Agents)
+Run this single command to download the latest signed-checksum DMG, install `/Applications/NotchFlow.app`, clear Gatekeeper quarantine, symlink `~/.local/bin/notchflow`, auto-connect all detected native hooks (Grok Build, Claude Code, Pi Agent, iTerm2 Zsh), and launch the app:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hanqizheng/NotchFlow/main/scripts/install.sh | bash
+```
+
+## 2. Verify Installation
+```bash
+~/.local/bin/notchflow doctor
+```
+Expected output shows:
+- `[OK] App IPC socket reachable` (`~/Library/Caches/NotchFlow/ipc.sock`)
+- `[OK] CLI symlink ready` (`~/.local/bin/notchflow`)
+- `[ON]` for each detected host (`grok`, `claude`, `pi`, `iterm2-zsh`)
+
+If `~/.local/bin` is not in `PATH`, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc`.
+
+## 3. Manage Native Hooks via CLI
+```bash
+notchflow setup                              # Symlink CLI + auto-connect all detected hosts
+notchflow integrate status                   # Inspect detected vs connected hooks
+notchflow integrate install <target>         # target: all | grok | claude | pi | iterm2-zsh
+notchflow integrate uninstall <target>       # Cleanly remove hook without touching other config
+```
+
+### What `notchflow setup` configures (non-destructively)
+- **Grok Build CLI**: `~/.grok/hooks/notchflow.json` (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Notification`, `PermissionDenied`, `Stop`, `StopFailure`, `StopCancelled`)
+- **Claude Code**: merges hook entries into `~/.claude/settings.json` (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionRequest`, `Notification`, `Stop`)
+- **Pi Agent**: writes `~/.pi/agent/extensions/notchflow.ts` (`input`, `tool_execution_start`, `tool_execution_end`, `ui_prompt_start`, `ui_prompt_end`, `agent_settled`, `session_shutdown`)
+- **iTerm2 Zsh**: appends a guarded `if [[ "$TERM_PROGRAM" == "iTerm.app" ]]` block to `~/.zshrc`
+
+## 4. Push Structured Workflows from Any Script or Agent
+Socket path: `~/Library/Caches/NotchFlow/ipc.sock` (override via `NOTCHFLOW_SOCKET` or `--socket`).
+
+### Option A: Wrap commands directly
+```bash
+notchflow run --title "Release Pipeline" \
+  --step "Build:swift build -c release" \
+  --step "Test:swift test"
+```
+
+### Option B: Push granular step states & progress (`0.0` .. `1.0`)
+```bash
+notchflow start --id deploy-1 --title "Production Deploy" --subtitle "v1.2.0" \
+  --step build:"Build Artifacts":1.0 \
+  --step test:"Run Test Suite":2.0 \
+  --step rollout:"Rollout Cluster":1.0
+
+notchflow step --id deploy-1 --step build --status running --progress 0.5 --detail "Compiling arm64..."
+notchflow step --id deploy-1 --step build --status succeeded --progress 1.0
+notchflow step --id deploy-1 --step test --status running --progress 0.4 --detail "26/64 passed"
+notchflow finish --id deploy-1 --message "v1.2.0 live"
+```
+
+### Option C: Push live activity / waiting-for-user-input states
+```bash
+notchflow start --id job-1 --title "Refactor API" --mode activity --brand claude --action "Editing router.ts"
+notchflow activity --id job-1 --action "Permission" --detail "Run db migration?" --status waitingForInput --attention permission
+notchflow activity --id job-1 --action "Applying migration" --status running
+notchflow finish --id job-1
+```
+
+## 5. Build from Source (Fallback / Intel / Custom)
+```bash
+git clone https://github.com/hanqizheng/NotchFlow.git
+cd NotchFlow
+./scripts/bundle-app.sh
+cp -R dist/NotchFlow.app /Applications/
+/Applications/NotchFlow.app/Contents/MacOS/notchflow setup
+open /Applications/NotchFlow.app
+```
+
+## Repository Links
+- Repo: https://github.com/hanqizheng/NotchFlow
+- Releases: https://github.com/hanqizheng/NotchFlow/releases
+- License: CC BY-NC-SA 4.0

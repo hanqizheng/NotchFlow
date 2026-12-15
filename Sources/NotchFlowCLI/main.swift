@@ -218,14 +218,52 @@ struct NotchFlowCLI {
         case "integrate":
             try handleIntegrate(args: parsed.positionals)
 
+        case "setup":
+            try handleSetup()
+
+        case "doctor":
+            try handleDoctor(socketPath: socketPath)
+
         case "raw":
             try forwardRawStdin(socketPath: socketPath)
 
-        case "demo":
-            try runDemo(socketPath: socketPath)
-
         default:
             throw CLIError.invalidArgument("Unknown command '\(command)'. Run 'notchflow help'.")
+        }
+    }
+
+    private static func handleSetup() throws {
+        let currentBinary = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().path
+        try IntegrationManager.ensureCLISymlink(targetBinaryPath: currentBinary)
+        print("✓ Linked CLI at \(IntegrationManager.cliLinkPath)")
+        let logs = try IntegrationManager.installDetectedAll(cliBinaryPath: currentBinary)
+        if logs.isEmpty {
+            print("No supported terminal or AI CLI detected (iTerm2 / Grok Build / Claude Code / Pi).")
+        } else {
+            for line in logs {
+                print("✓ \(line)")
+            }
+        }
+    }
+
+    private static func handleDoctor(socketPath: String) throws {
+        print("NotchFlow Doctor:")
+        if let resp = try? UnixSocketClient.sendOnce(.ping, socketPath: socketPath) {
+            let version = resp.protocolVersion ?? NotchFlowIPC.protocolVersion
+            let active = resp.activeCount ?? 0
+            print("  [OK]   App IPC socket reachable (\(socketPath), v\(version), active: \(active))")
+        } else {
+            print("  [WARN] NotchFlow.app is not running or IPC socket is unreachable (\(socketPath))")
+        }
+        let fm = FileManager.default
+        if fm.isExecutableFile(atPath: IntegrationManager.cliLinkPath) {
+            print("  [OK]   CLI symlink ready (\(IntegrationManager.cliLinkPath))")
+        } else {
+            print("  [WARN] CLI symlink missing at \(IntegrationManager.cliLinkPath) — run `notchflow setup`")
+        }
+        for item in IntegrationManager.statusAll() {
+            let state = item.installed ? "ON" : (item.detected ? "OFF (detected)" : "not found")
+            print("  [\(state.padding(toLength: 14, withPad: " ", startingAt: 0))] \(item.target.rawValue): \(item.detail)")
         }
     }
 
@@ -269,72 +307,6 @@ struct NotchFlowCLI {
         default:
             throw CLIError.invalidArgument("Usage: notchflow integrate <status|install|uninstall> [all|iterm2-zsh|grok|claude|pi]")
         }
-    }
-
-    private static func runDemo(socketPath: String) throws {
-        let client = UnixSocketClient(socketPath: socketPath)
-        try client.connect()
-        defer { client.disconnect() }
-
-        let deployId = "cli-deploy-\(Int.random(in: 100...999))"
-        let trainId = "cli-sync-\(Int.random(in: 100...999))"
-
-        print("Streaming concurrent demo workflows to \(socketPath)...")
-
-        _ = try client.send(.start(workflow: WorkflowDefinition(
-            id: deployId,
-            title: "发布生产环境",
-            subtitle: "release/v2.4.0",
-            icon: "shippingbox.fill",
-            accentColor: "#00D2FF",
-            autoDismissSeconds: nil,
-            steps: [
-                WorkflowStepDefinition(id: "build", title: "构建产物", detail: "Swift Release", weight: 1.0),
-                WorkflowStepDefinition(id: "test", title: "运行测试", detail: "64 个用例", weight: 1.8),
-                WorkflowStepDefinition(id: "upload", title: "推送镜像", detail: "registry.local", weight: 1.5),
-                WorkflowStepDefinition(id: "rollout", title: "滚动发布", detail: "10 Pods", weight: 1.0)
-            ]
-        )))
-
-        usleep(450_000)
-        _ = try client.send(.step(workflowId: deployId, stepId: "build", status: .running, progress: 0.4, detail: "编译核心模块...", title: nil))
-        usleep(700_000)
-        _ = try client.send(.step(workflowId: deployId, stepId: "build", status: .succeeded, progress: 1.0, detail: "产物 14.2 MB", title: nil))
-        _ = try client.send(.step(workflowId: deployId, stepId: "test", status: .running, progress: 0.3, detail: "通过 20/64", title: nil))
-
-        _ = try client.send(.start(workflow: WorkflowDefinition(
-            id: trainId,
-            title: "数据管道同步",
-            subtitle: "warehouse -> analytics",
-            icon: "arrow.triangle.2.circlepath.circle.fill",
-            accentColor: "#7D7AFF",
-            autoDismissSeconds: nil,
-            steps: [
-                WorkflowStepDefinition(id: "extract", title: "增量拉取", detail: "48,200 行", weight: 1.0, status: .running, progress: 0.5),
-                WorkflowStepDefinition(id: "transform", title: "清洗转换", weight: 1.5),
-                WorkflowStepDefinition(id: "load", title: "写入分析库", weight: 1.0)
-            ]
-        )))
-
-        usleep(800_000)
-        _ = try client.send(.step(workflowId: deployId, stepId: "test", status: .running, progress: 0.85, detail: "通过 55/64", title: nil))
-        _ = try client.send(.step(workflowId: trainId, stepId: "extract", status: .succeeded, progress: 1.0, detail: "48,200 行完成", title: nil))
-        _ = try client.send(.step(workflowId: trainId, stepId: "transform", status: .running, progress: 0.5, detail: "parquet 分区中", title: nil))
-
-        usleep(850_000)
-        _ = try client.send(.step(workflowId: deployId, stepId: "test", status: .succeeded, progress: 1.0, detail: "64/64 全部通过", title: nil))
-        _ = try client.send(.step(workflowId: deployId, stepId: "upload", status: .running, progress: 0.55, detail: "上传层 3/5", title: nil))
-        _ = try client.send(.step(workflowId: trainId, stepId: "transform", status: .succeeded, progress: 1.0, detail: "校验通过", title: nil))
-        _ = try client.send(.step(workflowId: trainId, stepId: "load", status: .running, progress: 0.6, detail: "批量提交中", title: nil))
-
-        usleep(900_000)
-        _ = try client.send(.step(workflowId: deployId, stepId: "upload", status: .succeeded, progress: 1.0, detail: "digest 已确认", title: nil))
-        _ = try client.send(.step(workflowId: deployId, stepId: "rollout", status: .running, progress: 0.7, detail: "7/10 Pod 就绪", title: nil))
-        _ = try client.send(.finish(workflowId: trainId, message: "数据同步完成"))
-
-        usleep(900_000)
-        _ = try client.send(.finish(workflowId: deployId, message: "v2.4.0 发布成功"))
-        print("Demo finished.")
     }
 
     private static func forwardRawStdin(socketPath: String) throws {
@@ -399,14 +371,17 @@ struct NotchFlowCLI {
         notchflow — Lightweight IPC CLI & Terminal Runner for NotchFlow Dynamic Island
 
         USAGE:
+          notchflow setup
+          notchflow doctor
           notchflow ping
-          notchflow demo
+          notchflow integrate <status|install|uninstall> [all|iterm2-zsh|grok|claude|pi]
           notchflow run --file <workflow.json>
-          notchflow run --title <title> --step "编译:swift build" --step "测试:swift test"
+          notchflow run --title <title> --step "Build:swift build" --step "Test:swift test"
           notchflow run [--title <title>] -- <any shell command>
           notchflow shell-hook zsh [--threshold <seconds>]
           notchflow start --id <id> --title <title> [--subtitle <text>] [--icon <sf-symbol>] [--accent <#RRGGBB>] [--dismiss <sec>] (--step <id:title[:weight]> ... | --steps-json <json> | --file <workflow.json>)
           notchflow step --id <workflowId> --step <stepId> [--status pending|running|succeeded|failed|skipped] [--progress 0..1] [--detail <text>] [--title <text>]
+          notchflow activity --id <workflowId> --action <text> [--detail <text>] [--status running|waitingForInput|succeeded|failed] [--attention permission|question|confirmation]
           notchflow upsert-steps --id <workflowId> (--step <id:title[:weight]> ... | --steps-json <json>)
           notchflow finish --id <workflowId> [--message <text>]
           notchflow fail --id <workflowId> [--message <text>]

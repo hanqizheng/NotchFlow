@@ -234,11 +234,6 @@ private struct MenuBarContentView: View {
                 _ = store.syncExistingITermTabs()
             }
 
-            Button(L10n.menuRunDemo(lang)) {
-                settingsStore.islandEnabled = true
-                store.runBuiltInDemo()
-            }
-
             Divider()
 
             Button(L10n.menuSettings(lang)) {

@@ -1,0 +1,46 @@
+name: Native Hook / Integration Request
+description: Request or report a native hook lifecycle issue for an AI coding CLI (Grok, Claude Code, Pi, Codex, etc.).
+title: "[Hook]: "
+labels: ["integration", "triage"]
+body:
+  - type: input
+    id: tool
+    attributes:
+      label: CLI / Host Tool Name & Version
+      placeholder: "e.g., Claude Code 2.1.x / Grok Build / Pi Agent 1.9.1 / Codex CLI"
+    validations:
+      required: true
+
+  - type: textarea
+    id: events
+    attributes:
+      label: Available Lifecycle Events / Hook Docs
+      description: List the events for turn start, tool use, user-input/permission prompt, cancel/decline, and turn end (or link to docs).
+    validations:
+      required: true
+
+  - type: textarea
+    id: sample_payload
+    attributes:
+      label: Sample Hook Payload(s)
+      render: json
+      placeholder: |
+        {
+          "hook_event_name": "...",
+          "session_id": "..."
+        }
+    validations:
+      required: false
+
+  - type: textarea
+    id: expected_state
+    attributes:
+      label: Expected NotchFlow State Transitions
+      placeholder: |
+        - Start prompt -> running
+        - Permission/question prompt -> waitingForInput
+        - User answers -> running
+        - User cancels/Esc -> cancelled
+        - Turn finishes -> succeeded
+    validations:
+      required: true

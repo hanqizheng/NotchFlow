@@ -1,0 +1,66 @@
+name: Bug Report
+description: Report a bug, UI glitch, or hook sync issue in NotchFlow (structured for fast human & AI triage).
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug! Structured details below let both maintainers and AI triage agents reproduce and fix it quickly.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - Dynamic Island UI (Compact / Expanded)
+        - Native AI CLI Hook (Grok / Claude Code / Pi)
+        - iTerm2 Tab Sync / Process Discovery
+        - Structured Workflow IPC / notchflow CLI
+        - Installation / DMG / Permissions
+        - Performance (CPU / Memory)
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the actual vs. expected behavior.
+      placeholder: |
+        Actual: ...
+        Expected: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal numbered steps.
+      placeholder: |
+        1. Open iTerm2 and run `claude`
+        2. Trigger ...
+        3. Observe NotchFlow ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Environment & `notchflow doctor` Output
+      description: Please paste the output of `sw_vers`, `uname -m`, and `notchflow doctor`.
+      render: shell
+      placeholder: |
+        macOS: 15.x (arm64)
+        NotchFlow version: v0.1.0
+        $ notchflow doctor
+        ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: attachments
+    attributes:
+      label: Screenshots / Logs / Hook Payload (Optional)
+      description: Drag & drop screenshots or paste relevant hook JSON / error lines.

@@ -1,0 +1,41 @@
+name: Feature Request
+description: Propose a new capability, CLI integration, or UX improvement.
+title: "[Feature]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - New AI CLI / Native Hook Integration
+        - Dynamic Island UI / Interaction
+        - Structured Workflow IPC / CLI
+        - Settings & Packaging
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem & Motivation
+      description: What workflow friction does this solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Behavior / Design
+      description: Describe the expected UX, CLI flags, or hook events. Keep NotchFlow's calm, zero-clutter design in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      description: Concrete verifiable conditions for completion (helps AI & human reviewers).
+      placeholder: |
+        - [ ] ...
+        - [ ] ...
