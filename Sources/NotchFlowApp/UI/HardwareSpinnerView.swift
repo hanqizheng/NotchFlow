@@ -38,6 +38,121 @@ struct HardwareSpinnerView: NSViewRepresentable {
     }
 }
 
+/// GPU-composited pulsing radar ring rendered on standalone CAShapeLayers.
+/// Runs inside WindowServer's Core Animation render server with ~0.0% main-thread CPU
+/// to deliver an unmistakable high-priority attention cue when an AI CLI waits for user approval or selection.
+struct HardwareAttentionPulseView: NSViewRepresentable {
+    let color: Color
+    let size: CGFloat
+    var isAnimating: Bool = true
+
+    func makeNSView(context: Context) -> AttentionPulseLayerView {
+        let view = AttentionPulseLayerView(frame: NSRect(x: 0, y: 0, width: size, height: size))
+        view.configure(color: NSColor(color), size: size, isAnimating: isAnimating)
+        return view
+    }
+
+    func updateNSView(_ nsView: AttentionPulseLayerView, context: Context) {
+        nsView.configure(color: NSColor(color), size: size, isAnimating: isAnimating)
+    }
+}
+
+final class AttentionPulseLayerView: NSView {
+    private let ringLayer = CAShapeLayer()
+    private let glowLayer = CAShapeLayer()
+    private var currentSize: CGFloat = 0
+    private var currentColor: NSColor?
+    private var currentAnimating = false
+
+    private static let pulseKey = "notchflow.hw.attention.pulse"
+    private static let glowKey = "notchflow.hw.attention.glow"
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.masksToBounds = false
+
+        glowLayer.fillColor = NSColor.clear.cgColor
+        layer?.addSublayer(glowLayer)
+
+        ringLayer.fillColor = NSColor.clear.cgColor
+        ringLayer.lineWidth = 1.8
+        layer?.addSublayer(ringLayer)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isFlipped: Bool { true }
+
+    func configure(color: NSColor, size: CGFloat, isAnimating: Bool) {
+        if size != currentSize {
+            currentSize = size
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let bounds = CGRect(x: 0, y: 0, width: size, height: size)
+            glowLayer.frame = bounds
+            ringLayer.frame = bounds
+            let inset = max(1.0, size * 0.08)
+            let circle = CGPath(ellipseIn: bounds.insetBy(dx: inset, dy: inset), transform: nil)
+            glowLayer.path = circle
+            ringLayer.path = circle
+            ringLayer.lineWidth = max(1.4, size * 0.085)
+            CATransaction.commit()
+        }
+
+        if currentColor != color {
+            currentColor = color
+            let cg = color.cgColor
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            ringLayer.strokeColor = cg
+            glowLayer.fillColor = color.withAlphaComponent(0.26).cgColor
+            CATransaction.commit()
+        }
+
+        if isAnimating != currentAnimating {
+            currentAnimating = isAnimating
+            if isAnimating {
+                if ringLayer.animation(forKey: Self.pulseKey) == nil {
+                    let scale = CABasicAnimation(keyPath: "transform.scale")
+                    scale.fromValue = 0.88
+                    scale.toValue = 1.48
+
+                    let opacity = CABasicAnimation(keyPath: "opacity")
+                    opacity.fromValue = 0.95
+                    opacity.toValue = 0.0
+
+                    let group = CAAnimationGroup()
+                    group.animations = [scale, opacity]
+                    group.duration = 1.35
+                    group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    group.repeatCount = .infinity
+                    group.isRemovedOnCompletion = false
+                    ringLayer.add(group, forKey: Self.pulseKey)
+                }
+                if glowLayer.animation(forKey: Self.glowKey) == nil {
+                    let breathe = CABasicAnimation(keyPath: "opacity")
+                    breathe.fromValue = 0.35
+                    breathe.toValue = 0.95
+                    breathe.duration = 0.72
+                    breathe.autoreverses = true
+                    breathe.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    breathe.repeatCount = .infinity
+                    breathe.isRemovedOnCompletion = false
+                    glowLayer.add(breathe, forKey: Self.glowKey)
+                }
+            } else {
+                ringLayer.removeAnimation(forKey: Self.pulseKey)
+                glowLayer.removeAnimation(forKey: Self.glowKey)
+            }
+        }
+    }
+}
+
 final class SpinnerLayerView: NSView {
     private let arcLayer = CAShapeLayer()
     private let dotLayer = CAShapeLayer()

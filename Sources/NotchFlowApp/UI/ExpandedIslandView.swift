@@ -16,7 +16,7 @@ struct ExpandedIslandView: View {
     @State private var showOverflowList = false
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: workflow.status == .running ? 1.0 : 3600.0)) { context in
+        TimelineView(.periodic(from: .now, by: !workflow.status.isTerminal ? 1.0 : 3600.0)) { context in
             let now = context.date
             VStack(alignment: .leading, spacing: 0) {
                 Spacer()
@@ -196,6 +196,9 @@ struct ExpandedIslandView: View {
     }
 
     private func tabRightMeta(for item: WorkflowState, now: Date) -> String {
+        if item.status == .waitingForInput {
+            return L10n.attentionCompactBadge(item.attentionKind, lang: language)
+        }
         if item.isActivityMode {
             return DurationFormatter.compact(item.elapsedDuration(at: now))
         }
@@ -334,42 +337,76 @@ struct ExpandedIslandView: View {
     // MARK: - Activity Mode (Clean Live Stream without Indeterminate Bar)
 
     private func activityStreamSection(now: Date) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                AnimatedStepLogo(
-                    status: workflow.status == .running ? .running : (workflow.status == .succeeded ? .succeeded : (workflow.status == .failed ? .failed : .skipped)),
-                    accentColor: neonColor,
-                    size: 18
-                )
-                .fixedSize()
+        let isWaiting = workflow.status == .waitingForInput
+        let currentStepStatus: StepStatus = {
+            switch workflow.status {
+            case .running: return .running
+            case .waitingForInput: return .waitingForInput
+            case .succeeded: return .succeeded
+            case .failed: return .failed
+            case .cancelled: return .skipped
+            }
+        }()
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(workflow.liveActionTitle)
-                        .font(.system(size: 13.5, weight: .bold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    if let detail = workflow.liveActionDetail,
-                       !detail.isEmpty,
-                       detail != workflow.liveActionTitle,
-                       detail != workflow.tabDisplayTitle,
-                       !detail.hasPrefix("ttys") {
-                        Text(detail)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(workflow.status == .failed ? NeonPalette.failedCoral : .white.opacity(0.56))
-                            .lineLimit(2)
-                            .truncationMode(.middle)
+        return VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: isWaiting ? 6 : 0) {
+                if isWaiting {
+                    HStack(spacing: 6) {
+                        Image(systemName: workflow.attentionKind == .permission ? "lock.shield.fill" : "questionmark.bubble.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(Color.black)
+                        Text(L10n.attentionExpandedBanner(workflow.attentionKind, lang: language))
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(Color.black)
+                            .lineLimit(1)
                     }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(
+                        Capsule().fill(NeonPalette.waitingAmber)
+                    )
                 }
 
-                Spacer(minLength: 4)
+                HStack(spacing: 10) {
+                    AnimatedStepLogo(
+                        status: currentStepStatus,
+                        accentColor: neonColor,
+                        size: 18
+                    )
+                    .fixedSize()
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(workflow.liveActionTitle)
+                            .font(.system(size: 13.5, weight: .bold))
+                            .foregroundStyle(isWaiting ? NeonPalette.waitingAmber : .white)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        if let detail = workflow.liveActionDetail,
+                           !detail.isEmpty,
+                           detail != workflow.liveActionTitle,
+                           detail != workflow.tabDisplayTitle,
+                           !detail.hasPrefix("ttys") {
+                            Text(detail)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(
+                                    workflow.status == .failed
+                                        ? NeonPalette.failedCoral
+                                        : (isWaiting ? .white.opacity(0.84) : .white.opacity(0.56))
+                                )
+                                .lineLimit(2)
+                                .truncationMode(.middle)
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+                }
             }
             .padding(.horizontal, 11)
-            .padding(.vertical, 9)
+            .padding(.vertical, isWaiting ? 10 : 9)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(.white.opacity(0.075))
+                    .fill(isWaiting ? NeonPalette.waitingAmber.opacity(0.16) : .white.opacity(0.075))
             )
 
             let historyEntries = Array(workflow.activityLog.suffix(5).reversed())
@@ -536,7 +573,11 @@ private struct WorkflowTabButton: View {
         .frame(height: 30)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(isSelected ? .white.opacity(0.15) : .white.opacity(hovered ? 0.09 : 0.055))
+                .fill(
+                    item.status == .waitingForInput
+                        ? NeonPalette.waitingAmber.opacity(isSelected ? 0.24 : 0.14)
+                        : (isSelected ? .white.opacity(0.15) : .white.opacity(hovered ? 0.09 : 0.055))
+                )
         )
         .onHover { isHovering in
             hovered = isHovering
@@ -626,8 +667,12 @@ private struct StepRowView: View {
     @ViewBuilder
     private func rightMeta(stepNeon: Color) -> some View {
         switch step.status {
-        case .running:
-            if let progress = step.progress {
+        case .running, .waitingForInput:
+            if step.status == .waitingForInput {
+                Text(L10n.status(.waitingForInput, lang: language))
+                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                    .foregroundStyle(NeonPalette.waitingAmber)
+            } else if let progress = step.progress {
                 Text("\(Int((progress * 100).rounded()))%")
                     .font(.system(size: 13, weight: .bold, design: .rounded))
                     .monospacedDigit()
@@ -661,6 +706,8 @@ private struct StepRowView: View {
         switch step.status {
         case .running:
             return .white
+        case .waitingForInput:
+            return NeonPalette.waitingAmber
         case .succeeded:
             return .white.opacity(0.88)
         case .failed:

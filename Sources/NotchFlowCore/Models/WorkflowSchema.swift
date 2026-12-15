@@ -110,6 +110,7 @@ public enum TaskMode: String, Codable, Sendable, Equatable {
 public enum StepStatus: String, Codable, Sendable, Equatable {
     case pending
     case running
+    case waitingForInput
     case succeeded
     case failed
     case skipped
@@ -118,7 +119,7 @@ public enum StepStatus: String, Codable, Sendable, Equatable {
         switch self {
         case .succeeded, .failed, .skipped:
             return true
-        case .pending, .running:
+        case .pending, .running, .waitingForInput:
             return false
         }
     }
@@ -126,13 +127,24 @@ public enum StepStatus: String, Codable, Sendable, Equatable {
 
 public enum WorkflowStatus: String, Codable, Sendable, Equatable {
     case running
+    case waitingForInput
     case succeeded
     case failed
     case cancelled
 
     public var isTerminal: Bool {
-        self != .running
+        self != .running && self != .waitingForInput
     }
+
+    public var needsUserAttention: Bool {
+        self == .waitingForInput
+    }
+}
+
+public enum AttentionKind: String, Codable, Sendable, Equatable {
+    case permission
+    case question
+    case confirmation
 }
 
 public struct ActivityEntry: Identifiable, Codable, Sendable, Equatable {
@@ -296,7 +308,7 @@ public struct WorkflowStepState: Identifiable, Codable, Sendable, Equatable {
         switch status {
         case .pending:
             return 0.0
-        case .running:
+        case .running, .waitingForInput:
             return progress ?? 0.2
         case .succeeded, .skipped:
             return 1.0
@@ -328,6 +340,7 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
     public var accentColorHex: String?
     public var autoDismissSeconds: Double?
     public var status: WorkflowStatus
+    public var attentionKind: AttentionKind?
     public var statusMessage: String?
     public var currentAction: String?
     public var currentDetail: String?
@@ -348,6 +361,7 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
         self.accentColorHex = definition.accentColor ?? definition.brand?.defaultAccentHex
         self.autoDismissSeconds = definition.autoDismissSeconds.flatMap { $0 > 0 ? $0 : nil }
         self.status = .running
+        self.attentionKind = nil
         self.statusMessage = nil
         self.currentAction = definition.currentAction
         self.currentDetail = definition.currentDetail
@@ -470,14 +484,15 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
         // Reset turn timer for the new execution round on the same workflow/session tab
         self.startedAt = now
         self.status = .running
+        self.attentionKind = nil
         self.statusMessage = nil
         self.finishedAt = nil
         self.updatedAt = now
         if let action = definition.currentAction {
             self.currentAction = action
             self.currentDetail = definition.currentDetail
-            // Mark any leftover running entries from the prior round as succeeded and append the new round's entry
-            for idx in activityLog.indices where activityLog[idx].status == .running {
+            // Mark any leftover running/waiting entries from the prior round as succeeded and append the new round's entry
+            for idx in activityLog.indices where activityLog[idx].status == .running || activityLog[idx].status == .waitingForInput {
                 activityLog[idx].status = .succeeded
             }
             activityLog.append(
@@ -501,14 +516,27 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
         action: String,
         detail: String?,
         status: StepStatus = .running,
+        attentionKind: AttentionKind? = nil,
         now: Date
     ) {
         self.currentAction = action
         self.currentDetail = detail
 
-        // Complete any previously running anonymous entry when a new running action arrives.
-        if status == .running {
-            for idx in activityLog.indices where activityLog[idx].status == .running && activityLog[idx].id != entryId {
+        if status == .waitingForInput {
+            self.status = .waitingForInput
+            self.attentionKind = attentionKind ?? .confirmation
+            self.finishedAt = nil
+        } else {
+            // Any subsequent running / succeeded / failed activity means the user responded or work resumed
+            if self.status == .waitingForInput {
+                self.status = .running
+                self.attentionKind = nil
+            }
+        }
+
+        // Complete any previously running/waiting anonymous entry when a new active action arrives.
+        if status == .running || status == .waitingForInput {
+            for idx in activityLog.indices where (activityLog[idx].status == .running || activityLog[idx].status == .waitingForInput) && activityLog[idx].id != entryId {
                 activityLog[idx].status = .succeeded
             }
         }
@@ -567,11 +595,18 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
                 if progress == nil {
                     steps[index].progress = nil
                 }
-            case .running:
+            case .running, .waitingForInput:
                 if steps[index].startedAt == nil {
                     steps[index].startedAt = now
                 }
                 steps[index].finishedAt = nil
+                if status == .waitingForInput {
+                    self.status = .waitingForInput
+                    self.attentionKind = self.attentionKind ?? .confirmation
+                } else if self.status == .waitingForInput {
+                    self.status = .running
+                    self.attentionKind = nil
+                }
             case .succeeded, .skipped:
                 if steps[index].startedAt == nil {
                     steps[index].startedAt = now
@@ -627,6 +662,7 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
 
     public mutating func complete(status terminalStatus: WorkflowStatus, message: String?, now: Date) {
         self.status = terminalStatus
+        self.attentionKind = nil
         if let message {
             self.statusMessage = message
         }
@@ -635,7 +671,7 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
 
         switch terminalStatus {
         case .succeeded:
-            for idx in steps.indices where steps[idx].status == .running || steps[idx].status == .pending {
+            for idx in steps.indices where steps[idx].status == .running || steps[idx].status == .pending || steps[idx].status == .waitingForInput {
                 if steps[idx].startedAt == nil {
                     steps[idx].startedAt = now
                 }
@@ -643,32 +679,32 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
                 steps[idx].progress = 1.0
                 steps[idx].finishedAt = now
             }
-            for idx in activityLog.indices where activityLog[idx].status == .running {
+            for idx in activityLog.indices where activityLog[idx].status == .running || activityLog[idx].status == .waitingForInput {
                 activityLog[idx].status = .succeeded
             }
         case .failed:
-            if let runningIdx = steps.firstIndex(where: { $0.status == .running }) {
+            if let runningIdx = steps.firstIndex(where: { $0.status == .running || $0.status == .waitingForInput }) {
                 steps[runningIdx].status = .failed
                 steps[runningIdx].finishedAt = now
                 if let message {
                     steps[runningIdx].detail = message
                 }
             }
-            if let runningAct = activityLog.lastIndex(where: { $0.status == .running }) {
+            if let runningAct = activityLog.lastIndex(where: { $0.status == .running || $0.status == .waitingForInput }) {
                 activityLog[runningAct].status = .failed
                 if let message {
                     activityLog[runningAct].detail = message
                 }
             }
         case .cancelled:
-            for idx in steps.indices where steps[idx].status == .running {
+            for idx in steps.indices where steps[idx].status == .running || steps[idx].status == .waitingForInput {
                 steps[idx].status = .skipped
                 steps[idx].finishedAt = now
             }
-            for idx in activityLog.indices where activityLog[idx].status == .running {
+            for idx in activityLog.indices where activityLog[idx].status == .running || activityLog[idx].status == .waitingForInput {
                 activityLog[idx].status = .skipped
             }
-        case .running:
+        case .running, .waitingForInput:
             break
         }
     }

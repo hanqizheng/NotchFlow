@@ -49,7 +49,14 @@ struct BrandIconBadge: View {
 
         ZStack(alignment: .bottomTrailing) {
             ZStack {
-                if enableNeon {
+                if status == .waitingForInput {
+                    HardwareAttentionPulseView(
+                        color: statusColor,
+                        size: size * 1.32,
+                        isAnimating: true
+                    )
+                    .frame(width: size * 1.32, height: size * 1.32)
+                } else if enableNeon {
                     Circle()
                         .fill(
                             RadialGradient(
@@ -66,7 +73,7 @@ struct BrandIconBadge: View {
                 }
 
                 RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
-                    .fill(tileBackground(for: brand))
+                    .fill(status == .waitingForInput ? statusColor.opacity(0.24) : tileBackground(for: brand))
                     .frame(width: size, height: size)
 
                 brandGlyphView(size: size * 0.90)
@@ -193,6 +200,14 @@ private struct SubduedCornerStatusDot: View {
                     isAnimating: true
                 )
                 .frame(width: size * 0.92, height: size * 0.92)
+
+            case .waitingForInput:
+                Circle()
+                    .fill(color)
+                    .frame(width: size * 1.1, height: size * 1.1)
+                Image(systemName: "exclamationmark")
+                    .font(.system(size: size * 0.66, weight: .black))
+                    .foregroundStyle(.black)
 
             case .succeeded:
                 Circle()

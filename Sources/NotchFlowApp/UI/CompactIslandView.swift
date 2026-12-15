@@ -10,7 +10,7 @@ struct CompactIslandView: View {
     let language: AppLanguage
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: (workflow.isActivityMode && workflow.status == .running) ? 1.0 : 3600.0)) { context in
+        TimelineView(.periodic(from: .now, by: (workflow.isActivityMode && !workflow.status.isTerminal) ? 1.0 : 3600.0)) { context in
             HStack(spacing: 0) {
                 leftWing
                     .frame(width: wingWidth, alignment: .leading)
@@ -83,17 +83,30 @@ struct CompactIslandView: View {
 
     private func rightWing(now: Date) -> some View {
         VStack(alignment: .trailing, spacing: 2.5) {
-            Text(rightCompactLabel(now: now))
-                .font(.system(
-                    size: workflow.isActivityMode ? 12.5 : 14,
-                    weight: .bold,
-                    design: workflow.isActivityMode ? .monospaced : .rounded
-                ))
-                .monospacedDigit()
-                .foregroundStyle(workflow.status.isTerminal ? statusColor : .white.opacity(0.95))
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-                .contentTransition(.numericText())
+            if workflow.status == .waitingForInput {
+                Text(L10n.attentionCompactBadge(workflow.attentionKind, lang: language))
+                    .font(.system(size: 11, weight: .heavy, design: .rounded))
+                    .foregroundStyle(Color.black)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        Capsule().fill(NeonPalette.waitingAmber)
+                    )
+            } else {
+                Text(rightCompactLabel(now: now))
+                    .font(.system(
+                        size: workflow.isActivityMode ? 12.5 : 14,
+                        weight: .bold,
+                        design: workflow.isActivityMode ? .monospaced : .rounded
+                    ))
+                    .monospacedDigit()
+                    .foregroundStyle(workflow.status.isTerminal ? statusColor : .white.opacity(0.95))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .contentTransition(.numericText())
+            }
 
             if allWorkflows.count > 1 {
                 workflowPagerDots
@@ -136,6 +149,8 @@ struct CompactIslandView: View {
         switch workflow.status {
         case .running:
             return "\(Int((workflow.overallProgress * 100).rounded()))%"
+        case .waitingForInput:
+            return L10n.attentionCompactBadge(workflow.attentionKind, lang: language)
         case .succeeded:
             return "100%"
         case .failed:

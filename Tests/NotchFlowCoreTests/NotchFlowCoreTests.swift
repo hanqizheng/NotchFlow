@@ -318,6 +318,64 @@ final class WorkflowEngineTests: XCTestCase {
         _ = engine.reconcileDiscoveredTabs([tab3, renamedTab], enabledBrand: { $0 != .terminal }, now: now)
         XCTAssertEqual(engine.activeWorkflows.first(where: { $0.id == "grok-upgrade" })?.tabDisplayTitle, "天堂之声 iOS Swift 重构")
     }
+
+    func testWaitingForInputAttentionPriorityAndRecovery() {
+        var engine = WorkflowEngine()
+        let t0 = Date(timeIntervalSince1970: 5_000)
+
+        // Two concurrently running CLI tasks
+        _ = engine.start(WorkflowDefinition(id: "grok-1", title: "Task A", brand: .grok, mode: .activity), now: t0)
+        _ = engine.start(WorkflowDefinition(id: "claude-1", title: "Task B", brand: .claude, mode: .activity), now: t0.addingTimeInterval(1))
+        XCTAssertEqual(engine.selectedWorkflowId, "claude-1")
+
+        // Background task A triggers a permission request -> immediately takes focus as urgent attention state
+        let waiting = engine.recordActivity(
+            workflowId: "grok-1",
+            entryId: "perm-1",
+            action: "Shell",
+            detail: "rm -rf build/",
+            status: .waitingForInput,
+            attentionKind: .permission,
+            now: t0.addingTimeInterval(2),
+            autoFocusRunning: true
+        )
+        XCTAssertEqual(waiting?.status, .waitingForInput)
+        XCTAssertEqual(waiting?.attentionKind, .permission)
+        XCTAssertEqual(engine.attentionCount, 1)
+        XCTAssertEqual(engine.selectedWorkflowId, "grok-1")
+
+        // Once user approves and tool finishes / next step runs -> status automatically recovers to running
+        let resumed = engine.recordActivity(
+            workflowId: "grok-1",
+            entryId: "perm-1",
+            action: "Shell",
+            detail: "rm -rf build/",
+            status: .succeeded,
+            now: t0.addingTimeInterval(5)
+        )
+        XCTAssertEqual(resumed?.status, .running)
+        XCTAssertNil(resumed?.attentionKind)
+        XCTAssertEqual(engine.attentionCount, 0)
+
+        // AskQuestion enters waitingForInput(.question) and clears on finish
+        let asking = engine.recordActivity(
+            workflowId: "claude-1",
+            entryId: "ask-1",
+            action: "AskQuestion",
+            detail: "Choose license",
+            status: .waitingForInput,
+            attentionKind: .question,
+            now: t0.addingTimeInterval(6)
+        )
+        XCTAssertEqual(asking?.status, .waitingForInput)
+        XCTAssertEqual(asking?.attentionKind, .question)
+        XCTAssertEqual(engine.selectedWorkflowId, "claude-1")
+
+        let finished = engine.complete(workflowId: "claude-1", status: .succeeded, now: t0.addingTimeInterval(10), autoFocusNextRunning: true)
+        XCTAssertEqual(finished?.status, .succeeded)
+        XCTAssertNil(finished?.attentionKind)
+        XCTAssertEqual(engine.selectedWorkflowId, "grok-1")
+    }
 }
 
 final class UnixSocketIPCTests: XCTestCase {
@@ -405,8 +463,8 @@ private actor EngineActor {
                 return .failure("not found")
             }
             return .success(activeCount: engine.activeWorkflows.count)
-        case .activity(let wid, let entryId, let action, let detail, let status):
-            guard engine.recordActivity(workflowId: wid, entryId: entryId, action: action, detail: detail, status: status ?? .running) != nil else {
+        case .activity(let wid, let entryId, let action, let detail, let status, let attentionKind):
+            guard engine.recordActivity(workflowId: wid, entryId: entryId, action: action, detail: detail, status: status ?? .running, attentionKind: attentionKind) != nil else {
                 return .failure("not found")
             }
             return .success(activeCount: engine.activeWorkflows.count)

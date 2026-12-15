@@ -16,11 +16,17 @@ public struct WorkflowEngine: Sendable, Equatable {
            let match = activeWorkflows.first(where: { $0.id == selectedWorkflowId }) {
             return match
         }
-        return activeWorkflows.first(where: { !$0.status.isTerminal }) ?? activeWorkflows.first
+        return activeWorkflows.first(where: { $0.status.needsUserAttention })
+            ?? activeWorkflows.first(where: { !$0.status.isTerminal })
+            ?? activeWorkflows.first
     }
 
     public var runningCount: Int {
-        activeWorkflows.filter { $0.status == .running }.count
+        activeWorkflows.filter { !$0.status.isTerminal }.count
+    }
+
+    public var attentionCount: Int {
+        activeWorkflows.filter { $0.status.needsUserAttention }.count
     }
 
     @discardableResult
@@ -95,6 +101,7 @@ public struct WorkflowEngine: Sendable, Equatable {
         action: String,
         detail: String? = nil,
         status: StepStatus = .running,
+        attentionKind: AttentionKind? = nil,
         now: Date = Date(),
         autoFocusRunning: Bool = false
     ) -> WorkflowState? {
@@ -106,9 +113,20 @@ public struct WorkflowEngine: Sendable, Equatable {
             action: action,
             detail: detail,
             status: status,
+            attentionKind: attentionKind,
             now: now
         )
-        if autoFocusRunning, activeWorkflows[idx].status == .running {
+        if status == .waitingForInput {
+            // Waiting for user decision / permission prompt is urgent: always bring it to focus
+            // unless the user is already focused on another waiting-for-input task.
+            if let currentId = selectedWorkflowId,
+               let current = activeWorkflows.first(where: { $0.id == currentId }),
+               current.status.needsUserAttention {
+                // Keep current urgent task
+            } else {
+                selectedWorkflowId = workflowId
+            }
+        } else if autoFocusRunning, activeWorkflows[idx].status == .running {
             focusIfCurrentNotRunning(targetId: workflowId)
         }
         return activeWorkflows[idx]
@@ -127,8 +145,12 @@ public struct WorkflowEngine: Sendable, Equatable {
         }
         activeWorkflows[idx].complete(status: status, message: message, now: now)
         if autoFocusNextRunning, selectedWorkflowId == workflowId {
-            // Switch automatically to the most recently updated still-running workflow if any exists
-            if let nextRunning = activeWorkflows
+            // Prioritize any workflow waiting for user input, then the most recently updated still-running workflow
+            if let urgent = activeWorkflows
+                .filter({ $0.status.needsUserAttention && $0.id != workflowId })
+                .max(by: { $0.updatedAt < $1.updatedAt }) {
+                selectedWorkflowId = urgent.id
+            } else if let nextRunning = activeWorkflows
                 .filter({ !$0.status.isTerminal && $0.id != workflowId })
                 .max(by: { $0.updatedAt < $1.updatedAt }) {
                 selectedWorkflowId = nextRunning.id
@@ -244,7 +266,11 @@ public struct WorkflowEngine: Sendable, Equatable {
               current.status.isTerminal else {
             return
         }
-        if let nextRunning = activeWorkflows
+        if let urgent = activeWorkflows
+            .filter({ $0.status.needsUserAttention })
+            .max(by: { $0.updatedAt < $1.updatedAt }) {
+            selectedWorkflowId = urgent.id
+        } else if let nextRunning = activeWorkflows
             .filter({ !$0.status.isTerminal })
             .max(by: { $0.updatedAt < $1.updatedAt }) {
             selectedWorkflowId = nextRunning.id

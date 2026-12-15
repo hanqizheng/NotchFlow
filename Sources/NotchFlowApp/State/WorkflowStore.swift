@@ -52,6 +52,10 @@ public final class WorkflowStore {
         engine.runningCount
     }
 
+    public var attentionCount: Int {
+        engine.attentionCount
+    }
+
     public var presentationState: IslandPresentationState {
         guard settingsStore.islandEnabled, primaryWorkflow != nil else { return .idle }
         return isExpanded ? .expanded : .compact
@@ -111,13 +115,14 @@ public final class WorkflowStore {
             }
             return .success(activeCount: engine.activeWorkflows.count)
 
-        case .activity(let workflowId, let entryId, let action, let detail, let status):
+        case .activity(let workflowId, let entryId, let action, let detail, let status, let attentionKind):
             guard engine.recordActivity(
                 workflowId: workflowId,
                 entryId: entryId,
                 action: action,
                 detail: detail,
                 status: status ?? .running,
+                attentionKind: attentionKind,
                 now: now,
                 autoFocusRunning: settingsStore.autoFocusRunningWorkflow && !isExpanded
             ) != nil else {

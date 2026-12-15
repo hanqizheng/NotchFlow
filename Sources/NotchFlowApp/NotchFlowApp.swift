@@ -114,6 +114,9 @@ struct NotchFlowAppMain: App {
         if !appDelegate.coordinator.settingsStore.islandEnabled {
             return "eye.slash"
         }
+        if appDelegate.coordinator.store.attentionCount > 0 {
+            return "exclamationmark.bubble.fill"
+        }
         return appDelegate.coordinator.store.runningCount > 0
             ? "dot.radiowaves.left.and.right"
             : "rectangle.topthird.inset.filled"

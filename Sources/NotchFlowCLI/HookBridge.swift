@@ -137,15 +137,111 @@ enum HookBridge {
             let toolInput = (event["toolInput"] as? [String: Any])
                 ?? (event["tool_input"] as? [String: Any])
                 ?? [:]
-            let (action, detail) = extractRawToolInfo(name: toolName, input: toolInput)
+
+            if let attention = detectInteractiveToolAttention(toolName: toolName, input: toolInput) {
+                push(.activity(
+                    workflowId: wid,
+                    entryId: toolUseId,
+                    action: attention.action,
+                    detail: attention.detail,
+                    status: .waitingForInput,
+                    attentionKind: attention.kind
+                ))
+            } else {
+                let (action, detail) = extractRawToolInfo(name: toolName, input: toolInput)
+                push(.activity(
+                    workflowId: wid,
+                    entryId: toolUseId,
+                    action: action,
+                    detail: detail,
+                    status: .running
+                ))
+            }
+            saveState(state, for: stateKey)
+
+        case "permissionrequest", "permission_request":
+            let wid = ensureStarted()
+            state.stepSeq += 1
+            let toolUseId = (event["toolUseId"] as? String)
+                ?? (event["tool_use_id"] as? String)
+                ?? "perm-\(state.stepSeq)"
+            let toolName = (event["toolName"] as? String)
+                ?? (event["tool_name"] as? String)
+                ?? "Permission"
+            let toolInput = (event["toolInput"] as? [String: Any])
+                ?? (event["tool_input"] as? [String: Any])
+                ?? [:]
+            let (rawAction, rawDetail) = extractRawToolInfo(name: toolName, input: toolInput)
+            let msg = (event["message"] as? String).map { shortText($0, limit: 56) }
             push(.activity(
                 workflowId: wid,
                 entryId: toolUseId,
-                action: action,
-                detail: detail,
-                status: .running
+                action: rawAction,
+                detail: rawDetail ?? msg,
+                status: .waitingForInput,
+                attentionKind: .permission
             ))
             saveState(state, for: stateKey)
+
+        case "notification":
+            let notifType = ((event["notification_type"] as? String)
+                ?? (event["notificationType"] as? String)
+                ?? (event["type"] as? String)
+                ?? "").lowercased()
+            let title = (event["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let message = (event["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if notifType == "permission_prompt" || notifType.contains("permission") || notifType.contains("approval") {
+                let wid = ensureStarted()
+                state.stepSeq += 1
+                let action = (title?.isEmpty == false) ? shortText(title!, limit: 28) : "Permission"
+                let detail = (message?.isEmpty == false) ? shortText(message!, limit: 64) : nil
+                push(.activity(
+                    workflowId: wid,
+                    entryId: "notif-perm-\(state.stepSeq)",
+                    action: action,
+                    detail: detail,
+                    status: .waitingForInput,
+                    attentionKind: .permission
+                ))
+                saveState(state, for: stateKey)
+            } else if notifType == "elicitation_dialog" || notifType.contains("question") || notifType.contains("elicitation") || notifType.contains("input") {
+                let wid = ensureStarted()
+                state.stepSeq += 1
+                let action = (title?.isEmpty == false) ? shortText(title!, limit: 28) : "Question"
+                let detail = (message?.isEmpty == false) ? shortText(message!, limit: 64) : nil
+                push(.activity(
+                    workflowId: wid,
+                    entryId: "notif-ask-\(state.stepSeq)",
+                    action: action,
+                    detail: detail,
+                    status: .waitingForInput,
+                    attentionKind: .question
+                ))
+                saveState(state, for: stateKey)
+            } else if notifType == "idle_prompt" {
+                // Backstop idle signal when a turn settled without firing Stop
+                if state.started {
+                    push(.finish(workflowId: state.workflowId, message: nil))
+                    state.started = false
+                    state.lastTurnFinishedAt = Date().timeIntervalSince1970
+                    saveState(state, for: stateKey)
+                }
+            }
+
+        case "permissiondenied", "permission_denied":
+            guard state.started else { return }
+            let toolName = (event["toolName"] as? String)
+                ?? (event["tool_name"] as? String)
+                ?? "Permission"
+            let reason = (event["reason"] as? String) ?? (event["message"] as? String)
+            push(.activity(
+                workflowId: state.workflowId,
+                entryId: "denied-\(state.stepSeq)",
+                action: shortText(toolName, limit: 24),
+                detail: reason.map { shortText($0, limit: 56) },
+                status: .failed
+            ))
 
         case "posttooluse", "post_tool_use":
             guard state.started else { return }
@@ -227,6 +323,52 @@ enum HookBridge {
         default:
             break
         }
+    }
+
+    /// Detects interactive tools that block waiting for user selection or confirmation
+    /// (e.g., `AskQuestion`, `AskUserQuestion`, `SwitchMode`, `ExitPlanMode`).
+    private static func detectInteractiveToolAttention(
+        toolName: String,
+        input: [String: Any]
+    ) -> (action: String, detail: String?, kind: AttentionKind)? {
+        let lower = toolName.lowercased()
+        let isQuestionTool = lower == "askquestion"
+            || lower == "askuserquestion"
+            || lower == "ask_user_question"
+            || lower == "ask_question"
+        let isConfirmationTool = lower == "switchmode"
+            || lower == "switch_mode"
+            || lower == "exitplanmode"
+            || lower == "exit_plan_mode"
+            || lower == "request_user_input"
+
+        guard isQuestionTool || isConfirmationTool else {
+            return nil
+        }
+
+        let kind: AttentionKind = isQuestionTool ? .question : .confirmation
+        let action = shortText(toolName, limit: 24)
+
+        // Extract the first question prompt or title if present
+        if let title = input["title"] as? String, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return (action, shortText(title, limit: 56), kind)
+        }
+        if let questions = input["questions"] as? [[String: Any]], let first = questions.first {
+            let prompt = (first["prompt"] as? String)
+                ?? (first["question"] as? String)
+                ?? (first["header"] as? String)
+            if let prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return (action, shortText(prompt, limit: 56), kind)
+            }
+        }
+        if let explanation = input["explanation"] as? String, !explanation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return (action, shortText(explanation, limit: 56), kind)
+        }
+        if let targetMode = input["target_mode_id"] as? String, !targetMode.isEmpty {
+            return (action, targetMode, kind)
+        }
+        let (_, fallbackDetail) = extractRawToolInfo(name: toolName, input: input)
+        return (action, fallbackDetail, kind)
     }
 
     /// Pass through the exact tool name and primary raw argument from the CLI payload

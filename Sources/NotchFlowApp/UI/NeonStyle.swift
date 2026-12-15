@@ -3,6 +3,7 @@ import SwiftUI
 
 enum NeonPalette {
     static let runningCyan = Color(red: 0.16, green: 0.78, blue: 0.96)
+    static let waitingAmber = Color(red: 1.0, green: 0.64, blue: 0.12)
     static let succeededEmerald = Color(red: 0.2, green: 0.84, blue: 0.52)
     static let failedCoral = Color(red: 0.96, green: 0.3, blue: 0.42)
     static let cancelledAmber = Color(red: 0.94, green: 0.72, blue: 0.26)
@@ -12,6 +13,8 @@ enum NeonPalette {
         switch status {
         case .running:
             return Color.fromHex(customAccentHex, fallback: runningCyan)
+        case .waitingForInput:
+            return waitingAmber
         case .succeeded:
             return succeededEmerald
         case .failed:
@@ -27,6 +30,8 @@ enum NeonPalette {
             return idleSlate.opacity(0.42)
         case .running:
             return workflowAccent
+        case .waitingForInput:
+            return waitingAmber
         case .succeeded:
             return succeededEmerald
         case .failed:
@@ -99,6 +104,19 @@ struct AnimatedStatusLogo: View {
                     .font(.system(size: size * 0.50, weight: .semibold))
                     .foregroundStyle(neonColor)
                     .shadow(color: enableNeon ? neonColor.opacity(0.42) : .clear, radius: enableNeon ? 2.5 : 0)
+
+            case .waitingForInput:
+                HardwareAttentionPulseView(
+                    color: neonColor,
+                    size: size * 1.15,
+                    isAnimating: true
+                )
+                .frame(width: size * 1.15, height: size * 1.15)
+
+                Image(systemName: "hand.raised.fill")
+                    .font(.system(size: size * 0.56, weight: .bold))
+                    .foregroundStyle(neonColor)
+                    .shadow(color: enableNeon ? neonColor.opacity(0.55) : .clear, radius: enableNeon ? 3.2 : 0)
 
             case .succeeded:
                 Image(systemName: "checkmark.seal.fill")
@@ -179,6 +197,19 @@ struct AnimatedStepLogo: View {
                     showCenterDot: true
                 )
                 .frame(width: size * 0.92, height: size * 0.92)
+
+            case .waitingForInput:
+                HardwareAttentionPulseView(
+                    color: neon,
+                    size: size * 1.05,
+                    isAnimating: true
+                )
+                .frame(width: size * 1.05, height: size * 1.05)
+
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.system(size: size * 0.86, weight: .bold))
+                    .foregroundStyle(neon)
+                    .shadow(color: neon.opacity(0.55), radius: 3.0)
 
             case .succeeded:
                 Image(systemName: "checkmark.circle.fill")

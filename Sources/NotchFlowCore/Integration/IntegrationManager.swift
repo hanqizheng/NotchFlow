@@ -266,7 +266,8 @@ public enum IntegrationManager {
         let dir = homeDir.appendingPathComponent(".grok").path
         let exe = findExecutable(names: ["grok", "grok-build"])
         let detectedPath = exe ?? (fm.fileExists(atPath: dir) ? dir : nil)
-        let installed = fm.fileExists(atPath: grokHookPath)
+        let raw = (try? String(contentsOfFile: grokHookPath, encoding: .utf8)) ?? ""
+        let installed = fm.fileExists(atPath: grokHookPath) && raw.contains("\"Notification\"")
         return IntegrationStatusItem(
             target: .grok,
             detected: detectedPath != nil,
@@ -291,6 +292,8 @@ public enum IntegrationManager {
             "PreToolUse",
             "PostToolUse",
             "PostToolUseFailure",
+            "Notification",
+            "PermissionDenied",
             "Stop",
             "StopFailure",
             "StopCancelled"
@@ -345,7 +348,8 @@ public enum IntegrationManager {
         }
         let serialized = (try? JSONSerialization.data(withJSONObject: hooks))
             .flatMap { String(data: $0, encoding: .utf8) } ?? ""
-        let installed = serialized.contains("hook-bridge claude")
+        let hasPermissionHook = hooks["PermissionRequest"] != nil && hooks["Notification"] != nil
+        let installed = serialized.contains("hook-bridge claude") && hasPermissionHook
         return IntegrationStatusItem(
             target: .claude,
             detected: detectedPath != nil,
@@ -373,6 +377,8 @@ public enum IntegrationManager {
             "PreToolUse",
             "PostToolUse",
             "PostToolUseFailure",
+            "PermissionRequest",
+            "Notification",
             "Stop"
         ]
 
@@ -533,6 +539,18 @@ public enum IntegrationManager {
                 tool_response: { exit_code: 0 },
               });
             }
+          });
+
+          pi.on("permission_request", async (event: any) => {
+            pushBridge({
+              hook_event_name: "PermissionRequest",
+              session_id: SESSION_ID,
+              cwd,
+              tool_use_id: event?.toolCallId ?? `pi-perm-${Date.now()}`,
+              tool_name: event?.toolName ?? "Permission",
+              tool_input: event?.args ?? {},
+              message: typeof event?.message === "string" ? event.message : undefined,
+            });
           });
 
           pi.on("agent_settled", async (event: any) => {

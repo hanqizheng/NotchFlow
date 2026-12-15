@@ -29,7 +29,8 @@ public enum IPCRequest: Codable, Sendable, Equatable {
         entryId: String?,
         action: String,
         detail: String?,
-        status: StepStatus?
+        status: StepStatus?,
+        attentionKind: AttentionKind? = nil
     )
     case finish(workflowId: String, message: String?)
     case fail(workflowId: String, message: String?)
@@ -45,6 +46,7 @@ public enum IPCRequest: Codable, Sendable, Equatable {
         case entryId
         case action
         case status
+        case attentionKind
         case progress
         case detail
         case title
@@ -96,12 +98,14 @@ public enum IPCRequest: Codable, Sendable, Equatable {
             let action = try container.decode(String.self, forKey: .action)
             let detail = try container.decodeIfPresent(String.self, forKey: .detail)
             let status = try container.decodeIfPresent(StepStatus.self, forKey: .status)
+            let attentionKind = try container.decodeIfPresent(AttentionKind.self, forKey: .attentionKind)
             self = .activity(
                 workflowId: workflowId,
                 entryId: entryId,
                 action: action,
                 detail: detail,
-                status: status
+                status: status,
+                attentionKind: attentionKind
             )
         case .finish:
             let workflowId = try container.decode(String.self, forKey: .workflowId)
@@ -141,13 +145,14 @@ public enum IPCRequest: Codable, Sendable, Equatable {
             try container.encode(Op.upsertSteps, forKey: .op)
             try container.encode(workflowId, forKey: .workflowId)
             try container.encode(steps, forKey: .steps)
-        case .activity(let workflowId, let entryId, let action, let detail, let status):
+        case .activity(let workflowId, let entryId, let action, let detail, let status, let attentionKind):
             try container.encode(Op.activity, forKey: .op)
             try container.encode(workflowId, forKey: .workflowId)
             try container.encodeIfPresent(entryId, forKey: .entryId)
             try container.encode(action, forKey: .action)
             try container.encodeIfPresent(detail, forKey: .detail)
             try container.encodeIfPresent(status, forKey: .status)
+            try container.encodeIfPresent(attentionKind, forKey: .attentionKind)
         case .finish(let workflowId, let message):
             try container.encode(Op.finish, forKey: .op)
             try container.encode(workflowId, forKey: .workflowId)

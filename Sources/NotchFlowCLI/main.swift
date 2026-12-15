@@ -79,13 +79,15 @@ struct NotchFlowCLI {
             let workflowId = try requireOption("id", from: parsed)
             let action = try requireOption("action", from: parsed)
             let status = parsed.options["status"].flatMap(StepStatus.init(rawValue:))
+            let attention = parsed.options["attention"].flatMap(AttentionKind.init(rawValue:))
             _ = try UnixSocketClient.sendOnce(
                 .activity(
                     workflowId: workflowId,
                     entryId: parsed.options["entry"],
                     action: action,
                     detail: parsed.options["detail"],
-                    status: status
+                    status: status,
+                    attentionKind: attention
                 ),
                 socketPath: socketPath
             )

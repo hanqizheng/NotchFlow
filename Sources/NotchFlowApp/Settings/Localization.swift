@@ -7,12 +7,36 @@ enum L10n {
         switch (status, lang) {
         case (.running, .zhHans): return "运行中"
         case (.running, .en): return "Running"
+        case (.waitingForInput, .zhHans): return "待操作"
+        case (.waitingForInput, .en): return "Action"
         case (.succeeded, .zhHans): return "已完成"
         case (.succeeded, .en): return "Done"
         case (.failed, .zhHans): return "失败"
         case (.failed, .en): return "Failed"
         case (.cancelled, .zhHans): return "已取消"
         case (.cancelled, .en): return "Cancelled"
+        }
+    }
+
+    static func attentionCompactBadge(_ kind: AttentionKind?, lang: AppLanguage) -> String {
+        switch (kind ?? .confirmation, lang) {
+        case (.permission, .zhHans): return "待授权"
+        case (.permission, .en): return "Allow?"
+        case (.question, .zhHans): return "待选择"
+        case (.question, .en): return "Reply?"
+        case (.confirmation, .zhHans): return "待确认"
+        case (.confirmation, .en): return "Input?"
+        }
+    }
+
+    static func attentionExpandedBanner(_ kind: AttentionKind?, lang: AppLanguage) -> String {
+        switch (kind ?? .confirmation, lang) {
+        case (.permission, .zhHans): return "请求操作权限 · 请前往终端确认"
+        case (.permission, .en): return "Permission Required · Confirm in Terminal"
+        case (.question, .zhHans): return "等待你的选择 · 请前往终端回复"
+        case (.question, .en): return "Waiting for Selection · Reply in Terminal"
+        case (.confirmation, .zhHans): return "需要你的确认 · 请前往终端操作"
+        case (.confirmation, .en): return "Action Required · Check Terminal"
         }
     }
 
