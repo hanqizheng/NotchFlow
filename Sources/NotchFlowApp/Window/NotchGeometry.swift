@@ -5,6 +5,7 @@ public struct NotchMetrics: Equatable, Sendable {
     public let hasPhysicalNotch: Bool
     public let notchWidth: CGFloat
     public let notchHeight: CGFloat
+    public let notchCenterX: CGFloat
     public let screenFrame: CGRect
     public let earRadius: CGFloat
 
@@ -12,12 +13,14 @@ public struct NotchMetrics: Equatable, Sendable {
         hasPhysicalNotch: Bool,
         notchWidth: CGFloat,
         notchHeight: CGFloat,
+        notchCenterX: CGFloat? = nil,
         screenFrame: CGRect,
         earRadius: CGFloat = 10
     ) {
         self.hasPhysicalNotch = hasPhysicalNotch
         self.notchWidth = notchWidth
         self.notchHeight = notchHeight
+        self.notchCenterX = notchCenterX ?? screenFrame.midX
         self.screenFrame = screenFrame
         self.earRadius = earRadius
     }
@@ -50,7 +53,8 @@ public struct NotchMetrics: Equatable, Sendable {
     }
 
     public var compactHeight: CGFloat {
-        max(notchHeight, 36)
+        // Match the physical notch bottom edge exactly across all MacBook models and scaled resolutions.
+        hasPhysicalNotch ? notchHeight : max(notchHeight, 34)
     }
 
     public var expandedWidth: CGFloat {
@@ -89,13 +93,17 @@ public struct NotchMetrics: Equatable, Sendable {
         if topInset > 0,
            let leftArea = targetScreen.auxiliaryTopLeftArea,
            let rightArea = targetScreen.auxiliaryTopRightArea {
-            let computedNotchWidth = frame.width - leftArea.width - rightArea.width
-            let clampedWidth = max(140, min(260, computedNotchWidth))
-            let clampedHeight = max(28, min(44, topInset))
+            let computedNotchWidth = rightArea.minX - leftArea.maxX
+            let clampedWidth = max(120, min(320, computedNotchWidth))
+            let auxHeight = min(leftArea.height, rightArea.height)
+            let rawHeight = auxHeight > 0 ? min(topInset, auxHeight) : topInset
+            let clampedHeight = max(24, min(64, rawHeight))
+            let computedCenterX = (leftArea.maxX + rightArea.minX) / 2.0
             return NotchMetrics(
                 hasPhysicalNotch: true,
                 notchWidth: clampedWidth,
                 notchHeight: clampedHeight,
+                notchCenterX: computedCenterX,
                 screenFrame: frame
             )
         }

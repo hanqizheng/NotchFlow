@@ -138,6 +138,38 @@ enum L10n {
     }
 
     // MARK: - General Section
+    static func launchAtLoginTitle(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "开机自动启动" : "Launch at Login"
+    }
+
+    static func launchAtLoginDesc(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "登录 macOS 时自动在后台启动 NotchFlow" : "Automatically start NotchFlow when you log in to macOS"
+    }
+
+    static func launchAtLoginApprovalDesc(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "需要在「系统设置 → 登录项」中允许 NotchFlow 后台运行" : "Allow NotchFlow in System Settings → Login Items to take effect"
+    }
+
+    static func launchAtLoginUnavailableDesc(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "请从 NotchFlow.app 应用包启动以管理开机自启" : "Run from NotchFlow.app bundle to manage Launch at Login"
+    }
+
+    static func launchAtLoginRequiresApprovalBadge(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "需系统允许" : "Needs Approval"
+    }
+
+    static func launchAtLoginOpenSettings(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "打开登录项" : "Open Login Items"
+    }
+
+    static func launchAtLoginEnabledToast(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "已开启开机自启" : "Launch at Login enabled"
+    }
+
+    static func launchAtLoginDisabledToast(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "已关闭开机自启" : "Launch at Login disabled"
+    }
+
     static func islandDisplayTitle(_ lang: AppLanguage) -> String {
         lang == .zhHans ? "灵动岛显示" : "Dynamic Island Display"
     }

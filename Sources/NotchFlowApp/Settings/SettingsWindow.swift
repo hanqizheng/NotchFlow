@@ -99,6 +99,7 @@ struct SettingsRootView: View {
     @State private var selectedSection: SettingsSection = .terminal
     @State private var searchText: String = ""
     @State private var integrationItems: [IntegrationStatusItem] = IntegrationManager.statusAll()
+    @State private var launchAtLoginStatus: LaunchAtLoginStatus = LaunchAtLoginManager.currentStatus()
     @State private var toastMessage: String?
     @State private var copiedSocket = false
 
@@ -110,7 +111,7 @@ struct SettingsRootView: View {
         return SettingsSection.allCases.filter { sec in
             sec.title(lang: lang).lowercased().contains(q)
                 || sec.rawValue.contains(q)
-                || (sec == .general && (q.contains("hot") || q.contains("key") || q.contains("lang") || q.contains("快捷") || q.contains("语言")))
+                || (sec == .general && (q.contains("hot") || q.contains("key") || q.contains("lang") || q.contains("login") || q.contains("start") || q.contains("boot") || q.contains("快捷") || q.contains("语言") || q.contains("开机") || q.contains("自启") || q.contains("登录")))
                 || (sec == .workflow && (q.contains("socket") || q.contains("ipc") || q.contains("cli") || q.contains("步骤")))
                 || (sec == .terminal && (q.contains("iterm") || q.contains("zsh") || q.contains("claude") || q.contains("grok") || q.contains("codex") || q.contains("node") || q.contains("pi") || q.contains("antigravity")))
         }
@@ -144,7 +145,11 @@ struct SettingsRootView: View {
         .preferredColorScheme(.dark)
         .frame(minWidth: 800, minHeight: 580)
         .onAppear {
+            launchAtLoginStatus = LaunchAtLoginManager.currentStatus()
             scanAndAutoConnectIfNeeded()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            launchAtLoginStatus = LaunchAtLoginManager.currentStatus()
         }
     }
 
@@ -338,6 +343,53 @@ struct SettingsRootView: View {
     private var generalContent: some View {
         VStack(alignment: .leading, spacing: 18) {
             SettingsCardGroup {
+                SettingsRow(
+                    icon: "power.circle.fill",
+                    iconBg: Color(red: 0.24, green: 0.74, blue: 0.44),
+                    title: L10n.launchAtLoginTitle(lang),
+                    subtitle: launchAtLoginSubtitle
+                ) {
+                    HStack(spacing: 8) {
+                        if launchAtLoginStatus == .requiresApproval {
+                            StatusChip(
+                                text: L10n.launchAtLoginRequiresApprovalBadge(lang),
+                                color: Color(red: 0.96, green: 0.72, blue: 0.26)
+                            )
+                            Button(L10n.launchAtLoginOpenSettings(lang)) {
+                                LaunchAtLoginManager.openSystemSettings()
+                            }
+                            .buttonStyle(RaycastPillButtonStyle())
+                        }
+
+                        Toggle("", isOn: Binding(
+                            get: { launchAtLoginStatus.isOn },
+                            set: { shouldEnable in
+                                do {
+                                    launchAtLoginStatus = try LaunchAtLoginManager.setEnabled(shouldEnable)
+                                    if launchAtLoginStatus == .requiresApproval {
+                                        showToast(L10n.launchAtLoginRequiresApprovalBadge(lang))
+                                    } else {
+                                        showToast(
+                                            launchAtLoginStatus == .enabled
+                                                ? L10n.launchAtLoginEnabledToast(lang)
+                                                : L10n.launchAtLoginDisabledToast(lang)
+                                        )
+                                    }
+                                } catch {
+                                    launchAtLoginStatus = LaunchAtLoginManager.currentStatus()
+                                    showToast(error.localizedDescription)
+                                }
+                            }
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                        .disabled(launchAtLoginStatus == .unavailable)
+                    }
+                }
+
+                SettingsRowDivider()
+
                 SettingsRow(
                     icon: "macwindow.on.rectangle",
                     iconBg: Color(red: 0.20, green: 0.62, blue: 0.96),
@@ -842,6 +894,17 @@ struct SettingsRootView: View {
             PureBrandLogoView(brand: .claude, size: 24)
         case .pi:
             PureBrandLogoView(brand: .pi, size: 24)
+        }
+    }
+
+    private var launchAtLoginSubtitle: String {
+        switch launchAtLoginStatus {
+        case .requiresApproval:
+            return L10n.launchAtLoginApprovalDesc(lang)
+        case .unavailable:
+            return L10n.launchAtLoginUnavailableDesc(lang)
+        case .enabled, .disabled:
+            return L10n.launchAtLoginDesc(lang)
         }
     }
 

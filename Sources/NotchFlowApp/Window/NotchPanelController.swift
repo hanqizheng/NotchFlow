@@ -90,7 +90,7 @@ public final class NotchPanelController {
     }
 
     private func panelFrame(for metrics: NotchMetrics, canvasSize: CGSize) -> CGRect {
-        let x = metrics.screenFrame.midX - (canvasSize.width / 2.0)
+        let x = metrics.notchCenterX - (canvasSize.width / 2.0)
         let y = metrics.screenFrame.maxY - canvasSize.height
         return CGRect(x: round(x), y: round(y), width: canvasSize.width, height: canvasSize.height)
     }
@@ -180,7 +180,7 @@ public final class NotchPanelController {
         }
 
         let islandSize = currentIslandSize(for: primary)
-        let centerX = metrics.screenFrame.midX
+        let centerX = metrics.notchCenterX
         let padding: CGFloat = store.isExpanded ? 10 : 6
         let hitRect = CGRect(
             x: centerX - (islandSize.width / 2.0) - padding,
