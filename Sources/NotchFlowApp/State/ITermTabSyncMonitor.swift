@@ -3,17 +3,19 @@ import Darwin
 import Foundation
 import NotchFlowCore
 
-/// Ultra-low-overhead continuous iTerm2 tab lifecycle monitor:
+/// Ultra-low-overhead continuous multi-terminal tab lifecycle monitor:
 /// 1. Uses kernel `DispatchSource.makeProcessSource(..., eventMask: .exit)` on each open tab's shell
-///    and foreground PIDs so closing an iTerm2 tab or exiting an AI CLI reconciles instantaneously (0% CPU).
-/// 2. Runs a gentle background `.utility` timer (every 3.5s) with a zero-disk-IO kernel fingerprint fast path
-///    and reacts to app focus changes to detect newly opened iTerm2 tabs or newly launched CLI brands,
-///    dispatching to the main actor ONLY when the tab snapshot actually changes.
+///    and foreground PIDs so closing a tab or exiting a CLI reconciles instantaneously (0% CPU).
+/// 2. Runs a gentle background `.utility` timer (every 1.5s) with a zero-disk-read kernel + mtime
+///    fingerprint fast path, dispatching to the main actor ONLY when the tab snapshot actually changes
+///    or a running command crosses the user's duration threshold.
+/// 3. Queries terminal window/tab layout ONLY on topology changes or terminal app activation (never polled),
+///    and only when the user enables Window Automation.
 @MainActor
 public final class ITermTabSyncMonitor {
     private let store: WorkflowStore
-    private let scanQueue = DispatchQueue(label: "com.notchflow.iterm.tabsync", qos: .utility)
-    private let fingerprintBox = FingerprintBox()
+    private let scanQueue = DispatchQueue(label: "com.notchflow.terminal.tabsync", qos: .utility)
+    private let stateBox = ScanStateBox()
     private var timer: DispatchSourceTimer?
     private var processWatchers: [pid_t: DispatchSourceProcess] = [:]
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -28,19 +30,21 @@ public final class ITermTabSyncMonitor {
         guard !isRunning else { return }
         isRunning = true
 
-        // Immediate sync on start
-        triggerReconcile(forceApply: true)
+        triggerReconcile(forceApply: true, refreshWindows: true)
 
-        // Low-frequency background timer (1.5s) using a zero-disk-read kernel + mtime fingerprint fast path
         let queue = scanQueue
-        let fpBox = fingerprintBox
+        let box = stateBox
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + .milliseconds(1500), repeating: .milliseconds(1500), leeway: .milliseconds(300))
-        t.setEventHandler(handler: Self.makeBackgroundScanBlock(monitor: self, fingerprintBox: fpBox, forceApply: false))
+        t.setEventHandler(handler: Self.makeBackgroundScanBlock(
+            monitor: self,
+            stateBox: box,
+            forceApply: false,
+            refreshWindows: false
+        ))
         t.resume()
         self.timer = t
 
-        // Reconcile immediately when switching to iTerm2 or when iTerm2 terminates
         let nc = NSWorkspace.shared.notificationCenter
         let actObs = nc.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
@@ -48,9 +52,9 @@ public final class ITermTabSyncMonitor {
             queue: .main
         ) { [weak self] note in
             let bundleId = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
-            if bundleId == "com.googlecode.iterm2" {
+            if TerminalAppKind.from(bundleIdentifier: bundleId) != nil {
                 Task { @MainActor [weak self] in
-                    self?.triggerReconcile(forceApply: false)
+                    self?.triggerReconcile(forceApply: false, refreshWindows: true)
                 }
             }
         }
@@ -60,9 +64,9 @@ public final class ITermTabSyncMonitor {
             queue: .main
         ) { [weak self] note in
             let bundleId = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
-            if bundleId == "com.googlecode.iterm2" {
+            if TerminalAppKind.from(bundleIdentifier: bundleId) != nil {
                 Task { @MainActor [weak self] in
-                    self?.triggerReconcile(forceApply: true)
+                    self?.triggerReconcile(forceApply: true, refreshWindows: true)
                 }
             }
         }
@@ -83,42 +87,99 @@ public final class ITermTabSyncMonitor {
             nc.removeObserver(obs)
         }
         workspaceObservers.removeAll()
-        fingerprintBox.clear()
+        stateBox.clear()
         lastSnapshotSignature.removeAll()
     }
 
-    public func triggerReconcile(forceApply: Bool = true) {
-        let fpBox = fingerprintBox
-        scanQueue.async(execute: Self.makeBackgroundScanBlock(monitor: self, fingerprintBox: fpBox, forceApply: forceApply))
+    public func triggerReconcile(forceApply: Bool = true, refreshWindows: Bool = true) {
+        let box = stateBox
+        scanQueue.async(execute: Self.makeBackgroundScanBlock(
+            monitor: self,
+            stateBox: box,
+            forceApply: forceApply,
+            refreshWindows: refreshWindows
+        ))
     }
 
     private nonisolated static func makeBackgroundScanBlock(
         monitor: ITermTabSyncMonitor,
-        fingerprintBox: FingerprintBox,
-        forceApply: Bool
+        stateBox: ScanStateBox,
+        forceApply: Bool,
+        refreshWindows: Bool
     ) -> @Sendable () -> Void {
         { [weak monitor] in
             guard let monitor else { return }
-            Self.performBackgroundScan(monitor: monitor, fingerprintBox: fingerprintBox, forceApply: forceApply)
+            Self.performBackgroundScan(
+                monitor: monitor,
+                stateBox: stateBox,
+                forceApply: forceApply,
+                refreshWindows: refreshWindows
+            )
         }
     }
 
     private nonisolated static func performBackgroundScan(
         monitor: ITermTabSyncMonitor,
-        fingerprintBox: FingerprintBox,
-        forceApply: Bool
+        stateBox: ScanStateBox,
+        forceApply: Bool,
+        refreshWindows: Bool
     ) {
-        // Fast path: single-sysctl TTY + foreground PID fingerprint (zero file I/O, zero argv/cwd lookups)
-        let fp = ITermSessionDiscovery.quickTabFingerprint()
-        if !forceApply && fingerprintBox.isSame(as: fp) {
+        let settings = SettingsRepository.load()
+        guard settings.terminalTrackingEnabled, settings.syncExistingTerminalTabsOnLaunch else {
             return
         }
-        fingerprintBox.set(fp)
 
-        let tabs = ITermSessionDiscovery.discoverExistingTabs()
-        let signature = tabs.map {
-            let idleStamp = $0.hostIdleAt.map { Int($0.timeIntervalSince1970) } ?? 0
-            return "\($0.workflowId)|\($0.brand.rawValue)|\($0.title)|\($0.pid)|\($0.shellPid)|\($0.isActivelyExecuting)|\(idleStamp)"
+        let enabledTerminals = settings.enabledTerminalSet
+        guard !enabledTerminals.isEmpty else { return }
+
+        let fp = TerminalSessionDiscovery.quickTabFingerprint(enabledTerminals: enabledTerminals)
+        let now = Date()
+        let topologyChanged = !stateBox.isSameFingerprint(fp)
+        let hasPendingThresholdCommand = stateBox.hasPendingThreshold(at: now)
+
+        if !forceApply && !topologyChanged && !refreshWindows && !hasPendingThresholdCommand {
+            return
+        }
+        stateBox.setFingerprint(fp)
+
+        // Event-driven window metadata query: ONLY when user opted in AND (topology changed, window focus changed, or forced)
+        let windowMeta: [String: TerminalWindowTabMeta]
+        if settings.enableWindowAutomation {
+            let automationApps = enabledTerminals.filter(\.supportsWindowAutomation)
+            if !automationApps.isEmpty && (topologyChanged || refreshWindows || forceApply) {
+                let fresh = TerminalWindowInspector.inspectWindows(for: automationApps)
+                stateBox.setWindowMeta(fresh)
+                windowMeta = fresh
+            } else {
+                windowMeta = stateBox.windowMeta()
+            }
+        } else {
+            stateBox.setWindowMeta([:])
+            windowMeta = [:]
+        }
+
+        let tabs = TerminalSessionDiscovery.discoverExistingTabs(
+            enabledTerminals: enabledTerminals,
+            windowMetadata: windowMeta
+        )
+
+        // Track whether any non-agent running command is still younger than the duration threshold
+        // so the background timer re-checks once it matures even without a process-table change.
+        let threshold = Double(max(0, settings.terminalDurationThresholdSeconds))
+        let nextMaturity: Date? = tabs.compactMap { tab -> Date? in
+            guard !tab.brand.isAIAgent, !tab.isIdleShell, tab.isActivelyExecuting else { return nil }
+            let matureAt = tab.startedAt.addingTimeInterval(threshold)
+            return matureAt > now ? matureAt : nil
+        }.min()
+        stateBox.setNextPendingMaturity(nextMaturity)
+
+        let signature = tabs.map { tab in
+            let idleStamp = tab.hostIdleAt.map { Int($0.timeIntervalSince1970) } ?? 0
+            let matureFlag = (!tab.brand.isAIAgent && !tab.isIdleShell && tab.isActivelyExecuting)
+                ? (now.timeIntervalSince(tab.startedAt) >= threshold ? "1" : "0")
+                : "1"
+            let winPart = "\(tab.windowId ?? ""):\(tab.windowIndex ?? 0):\(tab.tabIndex ?? 0):\(tab.isInFocusedWindow)"
+            return "\(tab.workflowId)|\(tab.terminalApp.rawValue)|\(tab.brand.rawValue)|\(tab.title)|\(tab.pid)|\(tab.shellPid)|\(tab.isActivelyExecuting)|\(tab.isIdleShell)|\(matureFlag)|\(winPart)|\(idleStamp)"
         }
 
         Task { @MainActor [weak monitor] in
@@ -143,15 +204,13 @@ public final class ITermTabSyncMonitor {
             if tab.pid > 1 { desiredPids.insert(tab.pid) }
         }
 
-        // Cancel watchers for PIDs no longer present
         for (pid, source) in processWatchers where !desiredPids.contains(pid) {
             source.cancel()
             processWatchers.removeValue(forKey: pid)
         }
 
-        // Attach zero-CPU kernel exit watchers for newly discovered PIDs
         let queue = scanQueue
-        let fpBox = fingerprintBox
+        let box = stateBox
         for pid in desiredPids where processWatchers[pid] == nil {
             let source = DispatchSource.makeProcessSource(
                 identifier: pid,
@@ -161,7 +220,7 @@ public final class ITermTabSyncMonitor {
             source.setEventHandler(handler: Self.makeExitDebounceBlock(
                 monitor: self,
                 queue: queue,
-                fingerprintBox: fpBox
+                stateBox: box
             ))
             source.resume()
             processWatchers[pid] = source
@@ -171,38 +230,71 @@ public final class ITermTabSyncMonitor {
     private nonisolated static func makeExitDebounceBlock(
         monitor: ITermTabSyncMonitor,
         queue: DispatchQueue,
-        fingerprintBox: FingerprintBox
+        stateBox: ScanStateBox
     ) -> @Sendable () -> Void {
         { [weak monitor] in
             guard let monitor else { return }
-            // Brief 120ms debounce so child + shell exits settle together when closing a tab
             queue.asyncAfter(
                 deadline: .now() + .milliseconds(120),
-                execute: Self.makeBackgroundScanBlock(monitor: monitor, fingerprintBox: fingerprintBox, forceApply: true)
+                execute: Self.makeBackgroundScanBlock(
+                    monitor: monitor,
+                    stateBox: stateBox,
+                    forceApply: true,
+                    refreshWindows: true
+                )
             )
         }
     }
 }
 
-private final class FingerprintBox: @unchecked Sendable {
+private final class ScanStateBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var value: [String] = []
+    private var fingerprint: [String] = []
+    private var cachedWindowMeta: [String: TerminalWindowTabMeta] = [:]
+    private var nextPendingMaturity: Date?
 
-    func isSame(as candidate: [String]) -> Bool {
+    func isSameFingerprint(_ candidate: [String]) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return value == candidate
+        return fingerprint == candidate
     }
 
-    func set(_ newValue: [String]) {
+    func setFingerprint(_ newValue: [String]) {
         lock.lock()
-        value = newValue
+        fingerprint = newValue
         lock.unlock()
+    }
+
+    func windowMeta() -> [String: TerminalWindowTabMeta] {
+        lock.lock()
+        defer { lock.unlock() }
+        return cachedWindowMeta
+    }
+
+    func setWindowMeta(_ meta: [String: TerminalWindowTabMeta]) {
+        lock.lock()
+        cachedWindowMeta = meta
+        lock.unlock()
+    }
+
+    func setNextPendingMaturity(_ date: Date?) {
+        lock.lock()
+        nextPendingMaturity = date
+        lock.unlock()
+    }
+
+    func hasPendingThreshold(at now: Date) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let nextPendingMaturity else { return false }
+        return now >= nextPendingMaturity
     }
 
     func clear() {
         lock.lock()
-        value.removeAll()
+        fingerprint.removeAll()
+        cachedWindowMeta.removeAll()
+        nextPendingMaturity = nil
         lock.unlock()
     }
 }

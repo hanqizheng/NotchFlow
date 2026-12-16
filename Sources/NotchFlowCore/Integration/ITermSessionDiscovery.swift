@@ -13,6 +13,18 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
     public let currentAction: String
     public let currentDetail: String?
     public let isActivelyExecuting: Bool
+    /// True when the foreground process is an idle interactive shell (zsh/bash/fish) or prompt helper.
+    public let isIdleShell: Bool
+    /// Raw foreground command line (e.g. `git status`, `cargo build --release`), nil for idle shells.
+    public let rawCommand: String?
+    /// Host terminal application that owns this TTY.
+    public let terminalApp: TerminalAppKind
+    /// Optional window/tab topology metadata (populated when window automation is enabled and granted).
+    public let windowId: String?
+    public let windowTitle: String?
+    public let windowIndex: Int?
+    public let tabIndex: Int?
+    public let isInFocusedWindow: Bool
     /// When the CLI host itself publishes authoritative session liveness (e.g. Claude `sessions/<pid>.json` `status: "idle"`),
     /// this timestamp records when the host reported the session settled to idle.
     public let hostIdleAt: Date?
@@ -32,6 +44,14 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
         currentAction: String,
         currentDetail: String?,
         isActivelyExecuting: Bool,
+        isIdleShell: Bool = false,
+        rawCommand: String? = nil,
+        terminalApp: TerminalAppKind = .iterm2,
+        windowId: String? = nil,
+        windowTitle: String? = nil,
+        windowIndex: Int? = nil,
+        tabIndex: Int? = nil,
+        isInFocusedWindow: Bool = true,
         hostIdleAt: Date? = nil,
         startedAt: Date,
         finishedAt: Date? = nil
@@ -46,15 +66,50 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
         self.currentAction = currentAction
         self.currentDetail = currentDetail
         self.isActivelyExecuting = isActivelyExecuting
+        self.isIdleShell = isIdleShell
+        self.rawCommand = rawCommand
+        self.terminalApp = terminalApp
+        self.windowId = windowId
+        self.windowTitle = windowTitle
+        self.windowIndex = windowIndex
+        self.tabIndex = tabIndex
+        self.isInFocusedWindow = isInFocusedWindow
         self.hostIdleAt = hostIdleAt
         self.startedAt = startedAt
         self.finishedAt = finishedAt
     }
+
+    public func withWindowMeta(_ meta: TerminalWindowTabMeta?) -> DiscoveredTerminalTab {
+        guard let meta else { return self }
+        return DiscoveredTerminalTab(
+            workflowId: workflowId,
+            tty: tty,
+            shellPid: shellPid,
+            pid: pid,
+            brand: brand,
+            title: title,
+            subtitle: subtitle,
+            currentAction: currentAction,
+            currentDetail: currentDetail,
+            isActivelyExecuting: isActivelyExecuting,
+            isIdleShell: isIdleShell,
+            rawCommand: rawCommand,
+            terminalApp: terminalApp,
+            windowId: meta.windowId,
+            windowTitle: meta.windowTitle,
+            windowIndex: meta.windowIndex,
+            tabIndex: meta.tabIndex,
+            isInFocusedWindow: meta.isFocusedWindow,
+            hostIdleAt: hostIdleAt,
+            startedAt: startedAt,
+            finishedAt: finishedAt
+        )
+    }
 }
 
-/// Discovers existing iTerm2 tabs and their foreground processes directly from the macOS kernel
-/// process table (`sysctl` + `libproc`) without AppleScript / Automation permissions or polling overhead.
-public enum ITermSessionDiscovery {
+/// Discovers open terminal tabs and their foreground processes across supported macOS terminals
+/// directly from the kernel process table (`sysctl` + `libproc`) with zero polling overhead.
+public enum TerminalSessionDiscovery {
     private struct ProcRecord {
         let pid: pid_t
         let ppid: pid_t
@@ -97,30 +152,35 @@ public enum ITermSessionDiscovery {
         let lastTurnFinishedAt: Double?
     }
 
-    /// Ultra-lightweight fingerprint of open iTerm2 TTYs and their foreground PIDs (single `sysctl`,
-    /// zero file I/O, zero `readProcessArgs`/`readProcessCwd`). Used by `ITermTabSyncMonitor` to skip
+    /// Ultra-lightweight fingerprint of open terminal TTYs and their foreground PIDs (single `sysctl`,
+    /// zero file reads, zero `readProcessArgs`/`readProcessCwd`). Used by `TerminalTabSyncMonitor` to skip
     /// full discovery whenever no tab opened, closed, or changed foreground process.
-    public static func quickTabFingerprint() -> [String] {
+    public static func quickTabFingerprint(
+        enabledTerminals: Set<TerminalAppKind> = Set(TerminalAppKind.allCases)
+    ) -> [String] {
+        guard !enabledTerminals.isEmpty else { return [] }
         let procs = listAllUserProcesses()
         guard !procs.isEmpty else { return [] }
         let byPid = Dictionary(uniqueKeysWithValues: procs.map { ($0.pid, $0) })
-        let itermRoots: Set<pid_t> = Set(procs.compactMap { $0.comm.lowercased().contains("iterm") ? $0.pid : nil })
-        guard !itermRoots.isEmpty else { return [] }
+        let roots = terminalRootPids(from: procs, enabledTerminals: enabledTerminals)
+        guard !roots.isEmpty else { return [] }
 
-        var byTTY: [dev_t: [ProcRecord]] = [:]
+        var byTTY: [dev_t: (TerminalAppKind, [ProcRecord])] = [:]
         for p in procs where p.ttyDev != 0 && p.ttyDev != -1 {
-            if descendsFrom(pid: p.pid, roots: itermRoots, byPid: byPid) {
-                byTTY[p.ttyDev, default: []].append(p)
+            if let app = ancestorTerminal(pid: p.pid, roots: roots, byPid: byPid) {
+                var entry = byTTY[p.ttyDev] ?? (app, [])
+                entry.1.append(p)
+                byTTY[p.ttyDev] = entry
             }
         }
         return byTTY.keys.sorted().map { dev in
-            let group = byTTY[dev] ?? []
+            let (app, group) = byTTY[dev]!
             let fgPids = group
                 .filter { $0.tpgid > 0 && $0.pgid == $0.tpgid }
                 .map { "\($0.pid):\($0.comm)" }
                 .sorted()
                 .joined(separator: ",")
-            return "\(dev)|\(group.count)|\(fgPids)"
+            return "\(app.rawValue)|\(dev)|\(group.count)|\(fgPids)"
         } + claudeSessionStateFingerprint()
     }
 
@@ -145,27 +205,25 @@ public enum ITermSessionDiscovery {
             }
     }
 
-    public static func discoverExistingTabs() -> [DiscoveredTerminalTab] {
+    public static func discoverExistingTabs(
+        enabledTerminals: Set<TerminalAppKind> = Set(TerminalAppKind.allCases),
+        windowMetadata: [String: TerminalWindowTabMeta] = [:]
+    ) -> [DiscoveredTerminalTab] {
+        guard !enabledTerminals.isEmpty else { return [] }
         let procs = listAllUserProcesses()
         guard !procs.isEmpty else { return [] }
 
         let byPid = Dictionary(uniqueKeysWithValues: procs.map { ($0.pid, $0) })
+        let roots = terminalRootPids(from: procs, enabledTerminals: enabledTerminals)
+        guard !roots.isEmpty else { return [] }
 
-        // Locate iTerm2 daemon / app parent PIDs
-        let itermRoots: Set<pid_t> = Set(procs.compactMap { p in
-            let lower = p.comm.lowercased()
-            if lower.contains("iterm") {
-                return p.pid
-            }
-            return nil
-        })
-        guard !itermRoots.isEmpty else { return [] }
-
-        // Group processes that descend from iTerm2 by their controlling TTY
-        var byTTY: [dev_t: [ProcRecord]] = [:]
+        // Group processes that descend from any enabled terminal app by their controlling TTY
+        var byTTY: [dev_t: (TerminalAppKind, [ProcRecord])] = [:]
         for p in procs where p.ttyDev != 0 && p.ttyDev != -1 {
-            if descendsFrom(pid: p.pid, roots: itermRoots, byPid: byPid) {
-                byTTY[p.ttyDev, default: []].append(p)
+            if let app = ancestorTerminal(pid: p.pid, roots: roots, byPid: byPid) {
+                var entry = byTTY[p.ttyDev] ?? (app, [])
+                entry.1.append(p)
+                byTTY[p.ttyDev] = entry
             }
         }
         guard !byTTY.isEmpty else { return [] }
@@ -178,12 +236,10 @@ public enum ITermSessionDiscovery {
         let sortedTTYs = byTTY.keys.sorted()
 
         for ttyDev in sortedTTYs {
-            guard let group = byTTY[ttyDev], !group.isEmpty else { continue }
+            guard let (terminalApp, group) = byTTY[ttyDev], !group.isEmpty else { continue }
             let ttyName = formatTTYName(ttyDev)
 
-            // Identify the tab's interactive shell PID (used to detect instant tab close via DispatchSource)
             let shellProc = group.first(where: { isIdleShell($0.comm) })
-            // Find the true foreground process in this iTerm2 tab (matching e_tpgid, ignoring background helpers)
             let foreground = selectForegroundProcess(
                 from: group,
                 grokPids: Set(grokSessionsByPid.keys),
@@ -191,8 +247,6 @@ public enum ITermSessionDiscovery {
             )
             let rawArgs = readProcessArgs(pid: foreground.pid) ?? foreground.comm
 
-            // Identify brand: session metadata PIDs first (accurate even when binary resolves to versioned name like "2.1.347"),
-            // then argv / comm detection.
             let brand: BrandKind
             if grokSessionsByPid[foreground.pid] != nil {
                 brand = .grok
@@ -213,16 +267,17 @@ public enum ITermSessionDiscovery {
                 return URL(fileURLWithPath: normalizedCwd).lastPathComponent
             }()
 
-            // Determine workflowId aligned with HookBridge / ZshHook so subsequent live events merge into the same tab.
-            // Task duration tracks ONLY the actual executing task (NOT terminal tab / interactive REPL uptime).
             let now = Date()
-            var workflowId = "iterm-tty-\(ttyName)"
+            // Stable workflowId: native hooks match their session ID; general terminal tabs stay anchored by TTY.
+            var workflowId = "term-tty-\(ttyName)"
             var isExecuting = false
             var hostIdleAt: Date? = nil
             var taskStartedAt = now
             var taskFinishedAt: Date? = now
             var sessionTitle: String? = nil
             var sessionSummary: String? = nil
+
+            let isShell = isIdleShell(foreground.comm) || isShellPromptHelper(comm: foreground.comm, rawArgs: rawArgs)
 
             if brand == .grok, let session = grokSessionsByPid[foreground.pid] {
                 workflowId = "grok-\(String(session.session_id.prefix(16)))"
@@ -260,8 +315,6 @@ public enum ITermSessionDiscovery {
                         taskStartedAt = Date(timeIntervalSince1970: s)
                         taskFinishedAt = hookState.started ? nil : hookState.lastTurnFinishedAt.map { Date(timeIntervalSince1970: $0) } ?? now
                     }
-                    // If Claude itself reports status == "idle" *after* the last hook turn started
-                    // (e.g. user declined AskUserQuestion / pressed Esc so Stop hook didn't fire), trust Claude's idle status.
                     if isExecuting, let idleAt = hostIdleAt, idleAt >= taskStartedAt {
                         isExecuting = false
                         taskFinishedAt = idleAt
@@ -277,22 +330,17 @@ public enum ITermSessionDiscovery {
                         taskFinishedAt = hookState.started ? nil : hookState.lastTurnFinishedAt.map { Date(timeIntervalSince1970: $0) } ?? now
                     }
                 }
-            } else if !isIdleShell(foreground.comm) && !isShellPromptHelper(comm: foreground.comm, rawArgs: rawArgs) {
-                // Non-shell foreground command (e.g., node, cargo, go, codex exec):
-                // process startTime IS this task's execution start time.
+            } else if !isShell {
                 isExecuting = true
                 taskStartedAt = foreground.startTime
                 taskFinishedAt = nil
             }
 
-            let isShell = isIdleShell(foreground.comm) || isShellPromptHelper(comm: foreground.comm, rawArgs: rawArgs)
             let displayTitle: String
             let actionText: String
             let detailText: String?
 
-            if brand == .grok || brand == .claude || brand == .pi || brand == .codex || brand == .antigravity || brand == .deepseek {
-                // Never prefix with the app name ("Grok Build · ..."): the brand logo already identifies the app,
-                // so the tab and header title can focus directly on the real task name (matching iTerm2 tabs).
+            if brand.isAIAgent {
                 let cleanTitle = sessionTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
                 if let cleanTitle, !cleanTitle.isEmpty {
                     displayTitle = cleanTitle
@@ -311,8 +359,9 @@ public enum ITermSessionDiscovery {
                     detailText = nil
                 }
             } else if isShell {
-                displayTitle = dirName ?? (shellProc?.comm ?? foreground.comm).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-                actionText = (shellProc?.comm ?? foreground.comm).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+                let shellName = (shellProc?.comm ?? foreground.comm).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+                displayTitle = dirName ?? shellName
+                actionText = shellName
                 detailText = dirName
             } else {
                 displayTitle = shortText(rawArgs, limit: 30)
@@ -320,7 +369,8 @@ public enum ITermSessionDiscovery {
                 detailText = rawArgs != displayTitle ? rawArgs : dirName
             }
 
-            discovered.append(DiscoveredTerminalTab(
+            let winMeta = windowMetadata[ttyName]
+            let tab = DiscoveredTerminalTab(
                 workflowId: workflowId,
                 tty: ttyName,
                 shellPid: shellProc?.pid ?? foreground.pid,
@@ -331,19 +381,91 @@ public enum ITermSessionDiscovery {
                 currentAction: actionText,
                 currentDetail: detailText,
                 isActivelyExecuting: isExecuting,
+                isIdleShell: isShell,
+                rawCommand: isShell ? nil : rawArgs,
+                terminalApp: terminalApp,
+                windowId: winMeta?.windowId,
+                windowTitle: winMeta?.windowTitle,
+                windowIndex: winMeta?.windowIndex,
+                tabIndex: winMeta?.tabIndex,
+                isInFocusedWindow: winMeta?.isFocusedWindow ?? true,
                 hostIdleAt: hostIdleAt,
                 startedAt: taskStartedAt,
                 finishedAt: taskFinishedAt
-            ))
+            )
+            discovered.append(tab)
         }
 
-        return discovered
+        // Order tabs by focused window first, then window index, then tab index, then tty
+        return discovered.sorted { lhs, rhs in
+            if lhs.isInFocusedWindow != rhs.isInFocusedWindow {
+                return lhs.isInFocusedWindow && !rhs.isInFocusedWindow
+            }
+            let lw = lhs.windowIndex ?? Int.max
+            let rw = rhs.windowIndex ?? Int.max
+            if lw != rw { return lw < rw }
+            let lt = lhs.tabIndex ?? Int.max
+            let rt = rhs.tabIndex ?? Int.max
+            if lt != rt { return lt < rt }
+            return lhs.tty < rhs.tty
+        }
     }
 
     // MARK: - Process Table Inspection (Darwin sysctl + libproc)
 
+    private static func terminalRootPids(
+        from procs: [ProcRecord],
+        enabledTerminals: Set<TerminalAppKind>
+    ) -> [pid_t: TerminalAppKind] {
+        var roots: [pid_t: TerminalAppKind] = [:]
+        for p in procs {
+            let low = p.comm.lowercased()
+            for app in enabledTerminals {
+                if matchesRootProcess(commLower: low, app: app) {
+                    roots[p.pid] = app
+                    break
+                }
+            }
+        }
+        return roots
+    }
+
+    private static func matchesRootProcess(commLower: String, app: TerminalAppKind) -> Bool {
+        switch app {
+        case .iterm2:
+            return commLower.contains("iterm")
+        case .appleTerminal:
+            return commLower == "terminal"
+        case .ghostty:
+            return commLower == "ghostty" || commLower.hasPrefix("ghostty-")
+        case .wezterm:
+            return commLower.contains("wezterm")
+        case .kitty:
+            return commLower == "kitty"
+        case .warp:
+            return commLower == "stable" || commLower == "warp" || commLower.hasPrefix("warp-")
+        }
+    }
+
+    private static func ancestorTerminal(
+        pid: pid_t,
+        roots: [pid_t: TerminalAppKind],
+        byPid: [pid_t: ProcRecord]
+    ) -> TerminalAppKind? {
+        var current = pid
+        var hops = 0
+        while hops < 16 {
+            if let app = roots[current] { return app }
+            guard let rec = byPid[current], rec.ppid > 1, rec.ppid != current else {
+                return nil
+            }
+            current = rec.ppid
+            hops += 1
+        }
+        return nil
+    }
+
     private static func listAllUserProcesses() -> [ProcRecord] {
-        // Use KERN_PROC_ALL because /usr/bin/login (setuid root, uid=0) bridges iTermServer -> user's zsh.
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
         var size: Int = 0
         guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0, size > 0 else {
@@ -390,43 +512,24 @@ public enum ITermSessionDiscovery {
         return result
     }
 
-    private static func descendsFrom(pid: pid_t, roots: Set<pid_t>, byPid: [pid_t: ProcRecord]) -> Bool {
-        var current = pid
-        var hops = 0
-        while hops < 16 {
-            if roots.contains(current) { return true }
-            guard let rec = byPid[current], rec.ppid > 1, rec.ppid != current else {
-                return false
-            }
-            current = rec.ppid
-            hops += 1
-        }
-        return false
-    }
-
     private static func selectForegroundProcess(
         from group: [ProcRecord],
         grokPids: Set<pid_t>,
         claudePids: Set<pid_t>
     ) -> ProcRecord {
-        // Filter out /usr/bin/login and ShellLauncher wrappers first
         let candidates = group.filter { p in
             let low = p.comm.lowercased()
             return low != "login" && low != "shelllauncher"
         }
         let pool = candidates.isEmpty ? group : candidates
 
-        // Restrict to the TTY's actual foreground process group (`pgid == tpgid`) so background
-        // prompt helpers (e.g., oh-my-zsh `git` / `gitstatusd` / subshells) are never misread as foreground tasks.
         let fgGroup = pool.filter { $0.tpgid > 0 && $0.pgid == $0.tpgid }
         let activePool = fgGroup.isEmpty ? pool : fgGroup
 
-        // 1. Prefer known active Grok / Claude session PIDs in the foreground group
         if let knownSession = activePool.last(where: { grokPids.contains($0.pid) || claudePids.contains($0.pid) }) {
             return knownSession
         }
 
-        // 2. Prefer non-shell foreground processes (excluding prompt/vcs helpers)
         let nonShells = activePool.filter { p in
             !isIdleShell(p.comm) && !isShellPromptHelper(comm: p.comm, rawArgs: nil)
         }
@@ -437,7 +540,6 @@ public enum ITermSessionDiscovery {
             return nonShells.max(by: { $0.startTime < $1.startTime }) ?? nonShells[0]
         }
 
-        // 3. Fall back to the tab's interactive shell itself
         if let shell = pool.first(where: { isIdleShell($0.comm) }) {
             return shell
         }
@@ -449,8 +551,6 @@ public enum ITermSessionDiscovery {
         return ["zsh", "bash", "fish", "sh", "tcsh", "csh", "nu"].contains(cleaned)
     }
 
-    /// Detects transient shell prompt / theme / completion helper processes (e.g. oh-my-zsh `git`,
-    /// `gitstatusd`, `starship`, `xcode-select`) so they never hijack an idle shell tab.
     private static func isShellPromptHelper(comm: String, rawArgs: String?) -> Bool {
         let lowComm = comm.trimmingCharacters(in: CharacterSet(charactersIn: "-")).lowercased()
         let alwaysIgnore: Set<String> = [
@@ -506,7 +606,6 @@ public enum ITermSessionDiscovery {
         let argc = buf.withUnsafeBytes { $0.load(as: Int32.self) }
         guard argc > 0 else { return nil }
 
-        // Skip argc (4 bytes), exec_path (NUL-terminated), and trailing NUL padding
         var idx = MemoryLayout<Int32>.size
         while idx < size && buf[idx] != 0 { idx += 1 }
         while idx < size && buf[idx] == 0 { idx += 1 }
@@ -523,7 +622,6 @@ public enum ITermSessionDiscovery {
             idx += 1
         }
         guard !parts.isEmpty else { return nil }
-        // Strip full binary path from argv[0] for cleaner display
         parts[0] = URL(fileURLWithPath: parts[0]).lastPathComponent
         return parts.joined(separator: " ")
     }
@@ -542,7 +640,6 @@ public enum ITermSessionDiscovery {
               let list = try? JSONDecoder().decode([GrokActiveSession].self, from: data) else {
             return [:]
         }
-        // Keep the latest opened_at entry when multiple sessions share one PID
         var map: [pid_t: GrokActiveSession] = [:]
         for item in list {
             if let existing = map[item.pid] {
@@ -606,17 +703,12 @@ public enum ITermSessionDiscovery {
         return state
     }
 
-    private static func parseISO8601(_ str: String) -> Date? {
-        let fmt = ISO8601DateFormatter()
-        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = fmt.date(from: str) { return d }
-        fmt.formatOptions = [.withInternetDateTime]
-        return fmt.date(from: str)
-    }
-
     private static func shortText(_ text: String, limit: Int) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count > limit else { return trimmed }
         return String(trimmed.prefix(max(1, limit - 1))) + "…"
     }
 }
+
+/// Backward-compatible alias for earlier callers/tests.
+public typealias ITermSessionDiscovery = TerminalSessionDiscovery

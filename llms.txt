@@ -1,6 +1,6 @@
 # NotchFlow — Agent & CLI Quick Install Guide (llms.txt)
 
-> NotchFlow is a native macOS Dynamic Island anchored to the MacBook Pro notch for live AI Coding CLI tracking (Grok Build, Claude Code, Pi Agent, iTerm2) and structured multi-step workflow progress via local Unix Domain Socket IPC.
+> NotchFlow is a native macOS Dynamic Island anchored to the MacBook Pro notch for live AI Coding CLI & multi-terminal tracking (Grok Build, Claude Code, Pi Agent, iTerm2, Terminal, Ghostty, WezTerm, Kitty, Warp) and structured multi-step workflow progress via local Unix Domain Socket IPC.
 
 ## Requirements
 - macOS 14.0+ (Apple Silicon `arm64` for prebuilt DMG; source build requires Xcode 16+ / Swift 6)
@@ -35,7 +35,7 @@ notchflow integrate uninstall <target>       # Cleanly remove hook without touch
 - **Grok Build CLI**: `~/.grok/hooks/notchflow.json` (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Notification`, `PermissionDenied`, `Stop`, `StopFailure`, `StopCancelled`)
 - **Claude Code**: merges hook entries into `~/.claude/settings.json` (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionRequest`, `Notification`, `Stop`)
 - **Pi Agent**: writes `~/.pi/agent/extensions/notchflow.ts` (`input`, `tool_execution_start`, `tool_execution_end`, `ui_prompt_start`, `ui_prompt_end`, `agent_settled`, `session_shutdown`)
-- **iTerm2 Zsh**: appends a guarded `if [[ "$TERM_PROGRAM" == "iTerm.app" ]]` block to `~/.zshrc`
+- **Multi-Terminal Zsh**: appends a guarded `eval "$(notchflow shell-hook zsh ...)"` block to `~/.zshrc` scoped to enabled terminals and user-configured command filters
 
 ## 4. Push Structured Workflows from Any Script or Agent
 Socket path: `~/Library/Caches/NotchFlow/ipc.sock` (override via `NOTCHFLOW_SOCKET` or `--socket`).

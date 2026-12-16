@@ -23,7 +23,7 @@ public enum BrandKind: String, Codable, Sendable, Equatable, CaseIterable {
         case .node: return "Node.js"
         case .go: return "Go"
         case .rust: return "Rust"
-        case .terminal: return "iTerm2"
+        case .terminal: return "Terminal"
         }
     }
 
@@ -54,6 +54,15 @@ public enum BrandKind: String, Codable, Sendable, Equatable, CaseIterable {
         case .go: return "#00ADD8"
         case .rust: return "#F5A623"
         case .terminal: return "#38BDF8"
+        }
+    }
+
+    public var isAIAgent: Bool {
+        switch self {
+        case .claude, .grok, .codex, .antigravity, .pi, .deepseek:
+            return true
+        case .node, .go, .rust, .terminal:
+            return false
         }
     }
 
@@ -349,6 +358,14 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
     public var startedAt: Date
     public var updatedAt: Date
     public var finishedAt: Date?
+    /// Terminal context metadata for multi-terminal / multi-window grouping & jump-to-tab.
+    public var terminalApp: TerminalAppKind?
+    public var terminalTTY: String?
+    public var terminalWindowId: String?
+    public var terminalWindowTitle: String?
+    public var terminalWindowIndex: Int?
+    public var terminalTabIndex: Int?
+    public var isInFocusedWindow: Bool?
 
     public init(from definition: WorkflowDefinition, now: Date = Date()) {
         let inferredMode: TaskMode = definition.mode ?? (definition.steps.isEmpty ? .activity : .structured)

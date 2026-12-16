@@ -402,11 +402,43 @@ enum WorkflowRunner {
 }
 
 enum ZshHookGenerator {
-    static func script(thresholdSeconds: Int = 3, agentThresholdSeconds: Int = 1) -> String {
-        """
-        # NotchFlow iTerm2 (Zsh) integration — raw terminal command sync
-        # Only activates inside iTerm2 ($TERM_PROGRAM == "iTerm.app")
-        [[ "$TERM_PROGRAM" == "iTerm.app" ]] || return 0
+    static func script(
+        thresholdSeconds: Int = 3,
+        agentThresholdSeconds: Int = 1,
+        enabledTerminals: Set<TerminalAppKind> = Set(TerminalAppKind.allCases),
+        ignoredCommands: [String] = NotchFlowSettings.defaultIgnoredCommands
+    ) -> String {
+        let termProgramPatterns = enabledTerminals
+            .flatMap(\.termProgramValues)
+            .sorted()
+            .joined(separator: "|")
+        let termGuard: String
+        if termProgramPatterns.isEmpty {
+            termGuard = "return 0"
+        } else {
+            let kittyCheck = enabledTerminals.contains(.kitty) ? " || [[ -n \"$KITTY_WINDOW_ID\" ]]" : ""
+            termGuard = """
+            case "$TERM_PROGRAM" in
+              \(termProgramPatterns)) ;;
+              *) [[ -n "$ITERM_SESSION_ID" ]] && true\(kittyCheck) || return 0 ;;
+            esac
+            """
+        }
+
+        var ignorePatterns = ["notchflow*"]
+        for raw in ignoredCommands {
+            let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { continue }
+            let escaped = cleaned
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            ignorePatterns.append("\"\(escaped)\"|\"\(escaped) \"*")
+        }
+        let ignoreCasePattern = ignorePatterns.joined(separator: "|")
+
+        return """
+        # NotchFlow Multi-Terminal (Zsh) integration — raw terminal command sync
+        \(termGuard)
 
         typeset -g __nf_cmd=""
         typeset -g __nf_id=""
@@ -450,7 +482,7 @@ enum ZshHookGenerator {
         __nf_preexec() {
           local cmd="$1"
           case "$cmd" in
-            notchflow*|vim*|nvim*|vi*|nano*|less*|man*|top*|htop*|ssh*|cd*|ls*|pwd|clear|exit|"git version"*|"git --version"*|"git status"*|"git branch"*|"git log"*|"git diff"*)
+            \(ignoreCasePattern))
               __nf_cmd=""
               return
               ;;
@@ -468,15 +500,15 @@ enum ZshHookGenerator {
 
           __nf_cmd="$cmd"
           __nf_brand="$brand"
-          # Reuse one stable workflow ID aligned with TTY discovery (iterm-tty-ttysXXX) so commands run in an
-          # already-discovered iTerm2 tab merge seamlessly into the same tab.
+          # Reuse one stable workflow ID aligned with TTY discovery (term-tty-ttysXXX) so commands run in an
+          # already-discovered terminal tab merge seamlessly into the same tab.
           local tty_short="${TTY:t}"
           if [[ -n "$tty_short" ]]; then
-            __nf_id="iterm-tty-${tty_short}"
+            __nf_id="term-tty-${tty_short}"
           else
             local pane_key="${ITERM_SESSION_ID:-shell-$$}"
             pane_key="${pane_key//[^a-zA-Z0-9_-]/_}"
-            __nf_id="iterm-${pane_key}"
+            __nf_id="term-${pane_key}"
           fi
           __nf_start=$EPOCHSECONDS
 
@@ -486,7 +518,7 @@ enum ZshHookGenerator {
           fi
           local short_cmd="${cmd[1,32]}"
           local delay="$__nf_threshold"
-          if [[ "$brand" == "codex" || "$brand" == "pi" || "$brand" == "antigravity" ]]; then
+          if [[ "$brand" == "codex" || "$brand" == "pi" || "$brand" == "antigravity" || "$brand" == "deepseek" ]]; then
             delay="$__nf_agent_threshold"
           fi
 
@@ -523,7 +555,7 @@ enum ZshHookGenerator {
           if [[ -n "$__nf_cmd" ]]; then
             local elapsed=$(( EPOCHSECONDS - __nf_start ))
             local min_wait="$__nf_threshold"
-            if [[ "$__nf_brand" == "codex" || "$__nf_brand" == "pi" || "$__nf_brand" == "antigravity" ]]; then
+            if [[ "$__nf_brand" == "codex" || "$__nf_brand" == "pi" || "$__nf_brand" == "antigravity" || "$__nf_brand" == "deepseek" ]]; then
               min_wait="$__nf_agent_threshold"
             fi
             if (( elapsed >= min_wait )); then

@@ -1,5 +1,104 @@
 import Foundation
 
+public struct TerminalVisibilityPolicy: Sendable, Equatable {
+    public let syncMode: TerminalSyncMode
+    public let multiWindowPolicy: MultiWindowPolicy
+    public let minDurationSeconds: Int
+    public let agentMinDurationSeconds: Int
+    public let ignoredCommands: [String]
+    public let enabledBrands: [String: Bool]
+
+    public init(
+        syncMode: TerminalSyncMode = .activeTasksOnly,
+        multiWindowPolicy: MultiWindowPolicy = .flattenAll,
+        minDurationSeconds: Int = 3,
+        agentMinDurationSeconds: Int = 1,
+        ignoredCommands: [String] = NotchFlowSettings.defaultIgnoredCommands,
+        enabledBrands: [String: Bool] = NotchFlowSettings.defaultEnabledBrands
+    ) {
+        self.syncMode = syncMode
+        self.multiWindowPolicy = multiWindowPolicy
+        self.minDurationSeconds = max(0, minDurationSeconds)
+        self.agentMinDurationSeconds = max(0, agentMinDurationSeconds)
+        self.ignoredCommands = ignoredCommands
+        self.enabledBrands = enabledBrands
+    }
+
+    public init(settings: NotchFlowSettings) {
+        self.init(
+            syncMode: settings.terminalSyncMode,
+            multiWindowPolicy: settings.multiWindowPolicy,
+            minDurationSeconds: settings.terminalDurationThresholdSeconds,
+            agentMinDurationSeconds: settings.agentDurationThresholdSeconds,
+            ignoredCommands: settings.ignoredCommands,
+            enabledBrands: settings.enabledBrands
+        )
+    }
+
+    public func isBrandEnabled(_ brand: BrandKind) -> Bool {
+        enabledBrands[brand.rawValue] ?? (NotchFlowSettings.defaultEnabledBrands[brand.rawValue] ?? true)
+    }
+
+    public func isCommandIgnored(_ command: String?) -> Bool {
+        guard let command, !command.isEmpty else { return false }
+        var temp = NotchFlowSettings()
+        temp.ignoredCommands = ignoredCommands
+        return temp.isCommandIgnored(command)
+    }
+
+    /// Evaluates whether a discovered terminal tab should be visible in NotchFlow under the user's policy.
+    public func shouldDisplay(
+        _ tab: DiscoveredTerminalTab,
+        existingState: WorkflowState?,
+        hasWindowFocusInfo: Bool,
+        now: Date
+    ) -> Bool {
+        // Urgent user-attention prompts always surface regardless of window focus or duration filter.
+        if existingState?.status.needsUserAttention == true {
+            return true
+        }
+
+        // Focused-window-only policy filters background windows when window metadata is available.
+        if multiWindowPolicy == .focusedWindowOnly && hasWindowFocusInfo && !tab.isInFocusedWindow {
+            return false
+        }
+
+        switch syncMode {
+        case .agentsOnly:
+            guard tab.brand.isAIAgent else { return false }
+            return isBrandEnabled(tab.brand)
+
+        case .activeTasksOnly:
+            if tab.brand.isAIAgent {
+                return isBrandEnabled(tab.brand)
+            }
+            guard isBrandEnabled(tab.brand) else { return false }
+            if tab.isIdleShell { return false }
+            if isCommandIgnored(tab.rawCommand) { return false }
+            guard tab.isActivelyExecuting else {
+                // Keep already-visible completed cards until dismissed/pruned.
+                return existingState != nil
+            }
+            let elapsed = now.timeIntervalSince(tab.startedAt)
+            return elapsed >= Double(minDurationSeconds)
+
+        case .mirrorAllTabs:
+            if tab.brand.isAIAgent {
+                return isBrandEnabled(tab.brand)
+            }
+            // Mirror mode shows every open tab (including idle shells), while still respecting brand toggles
+            // for specialized non-shell runtimes and suppressing noise commands from flickering the title.
+            if tab.isIdleShell {
+                return isBrandEnabled(.terminal)
+            }
+            if isCommandIgnored(tab.rawCommand) {
+                return existingState != nil || isBrandEnabled(.terminal)
+            }
+            return isBrandEnabled(tab.brand) || isBrandEnabled(.terminal)
+        }
+    }
+}
+
 public struct WorkflowEngine: Sendable, Equatable {
     public private(set) var activeWorkflows: [WorkflowState] = []
     public private(set) var recentHistory: [WorkflowState] = []
@@ -117,8 +216,6 @@ public struct WorkflowEngine: Sendable, Equatable {
             now: now
         )
         if status == .waitingForInput {
-            // Waiting for user decision / permission prompt is urgent: always bring it to focus
-            // unless the user is already focused on another waiting-for-input task.
             if let currentId = selectedWorkflowId,
                let current = activeWorkflows.first(where: { $0.id == currentId }),
                current.status.needsUserAttention {
@@ -145,7 +242,6 @@ public struct WorkflowEngine: Sendable, Equatable {
         }
         activeWorkflows[idx].complete(status: status, message: message, now: now)
         if autoFocusNextRunning, selectedWorkflowId == workflowId {
-            // Prioritize any workflow waiting for user input, then the most recently updated still-running workflow
             if let urgent = activeWorkflows
                 .filter({ $0.status.needsUserAttention && $0.id != workflowId })
                 .max(by: { $0.updatedAt < $1.updatedAt }) {
@@ -159,7 +255,7 @@ public struct WorkflowEngine: Sendable, Equatable {
         return activeWorkflows[idx]
     }
 
-    /// Imports currently open iTerm2 tabs and their foreground CLI states without overwriting
+    /// Imports currently open terminal tabs and their foreground CLI states without overwriting
     /// any workflow already tracked live via IPC.
     @discardableResult
     public mutating func seedDiscoveredTab(_ tab: DiscoveredTerminalTab, now: Date = Date()) -> Bool {
@@ -183,6 +279,13 @@ public struct WorkflowEngine: Sendable, Equatable {
         var state = WorkflowState(from: def, now: now)
         state.startedAt = tab.startedAt
         state.updatedAt = now
+        state.terminalApp = tab.terminalApp
+        state.terminalTTY = tab.tty
+        state.terminalWindowId = tab.windowId
+        state.terminalWindowTitle = tab.windowTitle
+        state.terminalWindowIndex = tab.windowIndex
+        state.terminalTabIndex = tab.tabIndex
+        state.isInFocusedWindow = tab.isInFocusedWindow
         if !tab.isActivelyExecuting {
             state.status = .succeeded
             state.finishedAt = tab.finishedAt ?? tab.startedAt
@@ -199,10 +302,7 @@ public struct WorkflowEngine: Sendable, Equatable {
         return true
     }
 
-    /// Reconciles live iTerm2 tabs against currently tracked activity workflows:
-    /// - Seeds newly opened tabs (when their brand is enabled and not manually dismissed).
-    /// - Removes tracked iTerm2 activity workflows whose tab / session has closed (or whose brand was disabled).
-    /// - Preserves all structured workflows and non-terminal workflows untouched.
+    /// Legacy convenience wrapper preserving earlier callers/tests.
     @discardableResult
     public mutating func reconcileDiscoveredTabs(
         _ tabs: [DiscoveredTerminalTab],
@@ -210,15 +310,62 @@ public struct WorkflowEngine: Sendable, Equatable {
         ignoredWorkflowIds: Set<String> = [],
         now: Date = Date()
     ) -> (added: Int, removed: Int) {
-        let filteredTabs = tabs.filter { enabledBrand($0.brand) }
-        let liveIds = Set(filteredTabs.map(\.workflowId))
+        var brandsMap: [String: Bool] = [:]
+        for b in BrandKind.allCases {
+            brandsMap[b.rawValue] = enabledBrand(b)
+        }
+        let policy = TerminalVisibilityPolicy(
+            syncMode: .mirrorAllTabs,
+            multiWindowPolicy: .flattenAll,
+            minDurationSeconds: 0,
+            agentMinDurationSeconds: 0,
+            ignoredCommands: [],
+            enabledBrands: brandsMap
+        )
+        return reconcileDiscoveredTabs(
+            tabs,
+            policy: policy,
+            ignoredWorkflowIds: ignoredWorkflowIds,
+            now: now
+        )
+    }
+
+    /// Reconciles live terminal tabs against tracked activity workflows under the user's visibility & window policy:
+    /// - Tab-centric: binds terminal metadata (app, tty, windowId, windowIndex, tabIndex) onto every live card.
+    /// - Enforces `syncMode` (mirrorAllTabs / activeTasksOnly / agentsOnly), duration threshold, ignored commands, and multi-window policy.
+    /// - Smoothly transitions a TTY-anchored tab between idle shell and running command without spawning duplicate cards.
+    /// - Preserves all structured workflows and non-terminal workflows untouched.
+    @discardableResult
+    public mutating func reconcileDiscoveredTabs(
+        _ tabs: [DiscoveredTerminalTab],
+        policy: TerminalVisibilityPolicy,
+        ignoredWorkflowIds: Set<String> = [],
+        now: Date = Date()
+    ) -> (added: Int, removed: Int) {
+        let hasWindowFocusInfo = tabs.contains(where: { $0.windowId != nil })
+        let existingById = Dictionary(uniqueKeysWithValues: activeWorkflows.map { ($0.id, $0) })
+
+        let visibleTabs = tabs.filter { tab in
+            policy.shouldDisplay(
+                tab,
+                existingState: existingById[tab.workflowId],
+                hasWindowFocusInfo: hasWindowFocusInfo,
+                now: now
+            )
+        }
+        let liveIds = Set(visibleTabs.map(\.workflowId))
 
         var removed = 0
-        // Prune tracked terminal activity workflows that no longer exist in iTerm2
-        // (recognized by their iTerm/native-hook workflowId prefixes)
         let staleIds = activeWorkflows.compactMap { wf -> String? in
             guard wf.isActivityMode, Self.isManagedTerminalWorkflowId(wf.id) else { return nil }
-            return liveIds.contains(wf.id) ? nil : wf.id
+            if liveIds.contains(wf.id) { return nil }
+            // Never silently evict an active waitingForInput card if its process hasn't exited yet
+            // unless the TTY itself disappeared from the raw discovered list.
+            if wf.status.needsUserAttention,
+               tabs.contains(where: { $0.workflowId == wf.id }) {
+                return nil
+            }
+            return wf.id
         }
         for staleId in staleIds {
             if let idx = activeWorkflows.firstIndex(where: { $0.id == staleId }) {
@@ -232,11 +379,19 @@ public struct WorkflowEngine: Sendable, Equatable {
         }
 
         var added = 0
-        for tab in filteredTabs {
+        for tab in visibleTabs {
             guard !ignoredWorkflowIds.contains(tab.workflowId) else { continue }
             if let existingIdx = activeWorkflows.firstIndex(where: { $0.id == tab.workflowId }) {
-                // Upgrade a generic placeholder title (e.g. brand name or directory fallback) once the
-                // CLI writes its real session title (e.g. Grok meta.json / Claude session name).
+                // Keep terminal & window topology metadata synchronized in place
+                activeWorkflows[existingIdx].terminalApp = tab.terminalApp
+                activeWorkflows[existingIdx].terminalTTY = tab.tty
+                activeWorkflows[existingIdx].terminalWindowId = tab.windowId
+                activeWorkflows[existingIdx].terminalWindowTitle = tab.windowTitle
+                activeWorkflows[existingIdx].terminalWindowIndex = tab.windowIndex
+                activeWorkflows[existingIdx].terminalTabIndex = tab.tabIndex
+                activeWorkflows[existingIdx].isInFocusedWindow = tab.isInFocusedWindow
+
+                // Upgrade generic placeholder title once CLI writes its real session title
                 let currentTitle = activeWorkflows[existingIdx].title
                 let brandName = activeWorkflows[existingIdx].brand?.displayName
                 let isGenericCurrent = currentTitle == brandName
@@ -246,9 +401,40 @@ public struct WorkflowEngine: Sendable, Equatable {
                     activeWorkflows[existingIdx].title = tab.title
                 }
 
-                // If the host CLI itself transitioned to authoritative idle AFTER our latest update
-                // (e.g. user declined AskUserQuestion or pressed Esc in Claude Code where Stop hook does not fire),
-                // settle the stuck waiting/running card automatically so UI stays in sync.
+                // For TTY-anchored shell tabs in mirror mode, sync live shell <-> command transitions in place
+                if Self.isTTYAnchoredWorkflowId(tab.workflowId) {
+                    if tab.isIdleShell {
+                        if !activeWorkflows[existingIdx].status.isTerminal {
+                            activeWorkflows[existingIdx].complete(status: .succeeded, message: nil, now: now)
+                        }
+                        if activeWorkflows[existingIdx].brand != .terminal {
+                            activeWorkflows[existingIdx].brand = .terminal
+                            activeWorkflows[existingIdx].accentColorHex = BrandKind.terminal.defaultAccentHex
+                        }
+                        if activeWorkflows[existingIdx].title != tab.title {
+                            activeWorkflows[existingIdx].title = tab.title
+                        }
+                        activeWorkflows[existingIdx].currentAction = tab.currentAction
+                        activeWorkflows[existingIdx].currentDetail = tab.currentDetail
+                    } else if tab.isActivelyExecuting && !policy.isCommandIgnored(tab.rawCommand) {
+                        let elapsed = now.timeIntervalSince(tab.startedAt)
+                        if elapsed >= Double(policy.minDurationSeconds) || policy.syncMode == .mirrorAllTabs {
+                            if activeWorkflows[existingIdx].status.isTerminal {
+                                activeWorkflows[existingIdx].status = .running
+                                activeWorkflows[existingIdx].startedAt = tab.startedAt
+                                activeWorkflows[existingIdx].finishedAt = nil
+                            }
+                            activeWorkflows[existingIdx].brand = tab.brand
+                            activeWorkflows[existingIdx].accentColorHex = tab.brand.defaultAccentHex
+                            activeWorkflows[existingIdx].title = tab.title
+                            activeWorkflows[existingIdx].currentAction = tab.currentAction
+                            activeWorkflows[existingIdx].currentDetail = tab.currentDetail
+                            activeWorkflows[existingIdx].updatedAt = now
+                        }
+                    }
+                }
+
+                // Host idle backstop (e.g. Claude declined AskUserQuestion without firing Stop)
                 if let idleAt = tab.hostIdleAt,
                    !activeWorkflows[existingIdx].status.isTerminal,
                    idleAt >= activeWorkflows[existingIdx].updatedAt.addingTimeInterval(-0.5) {
@@ -266,11 +452,33 @@ public struct WorkflowEngine: Sendable, Equatable {
                 added += 1
             }
         }
+
+        // Align terminal tab ordering with discovered window/tab topology while keeping non-terminal workflows ahead
+        if visibleTabs.count > 1 && hasWindowFocusInfo {
+            let orderIndex = Dictionary(uniqueKeysWithValues: visibleTabs.enumerated().map { ($0.element.workflowId, $0.offset) })
+            activeWorkflows.sort { lhs, rhs in
+                let lo = orderIndex[lhs.id]
+                let ro = orderIndex[rhs.id]
+                switch (lo, ro) {
+                case let (l?, r?): return l < r
+                case (nil, _?): return true
+                case (_?, nil): return false
+                case (nil, nil): return false
+                }
+            }
+        }
+
         return (added, removed)
     }
 
+    public static func isTTYAnchoredWorkflowId(_ id: String) -> Bool {
+        id.hasPrefix("term-tty-") || id.hasPrefix("iterm-tty-")
+    }
+
     public static func isManagedTerminalWorkflowId(_ id: String) -> Bool {
-        id.hasPrefix("iterm-tty-")
+        id.hasPrefix("term-tty-")
+            || id.hasPrefix("term-")
+            || id.hasPrefix("iterm-tty-")
             || id.hasPrefix("iterm-")
             || id.hasPrefix("grok-")
             || id.hasPrefix("claude-")
@@ -299,7 +507,6 @@ public struct WorkflowEngine: Sendable, Equatable {
         if let currentId = selectedWorkflowId,
            let current = activeWorkflows.first(where: { $0.id == currentId }),
            !current.status.isTerminal {
-            // Current selection is also actively running; don't yank focus mid-flight.
             return
         }
         selectedWorkflowId = targetId

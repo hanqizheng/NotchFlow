@@ -63,11 +63,16 @@ struct NotchIslandView: View {
                             notchHeight: metrics.notchHeight,
                             neonColor: statusColor,
                             language: store.settingsStore.language,
+                            multiWindowPolicy: store.settingsStore.multiWindowPolicy,
+                            windowAutomationEnabled: store.settingsStore.enableWindowAutomation,
                             hideShortcutLabel: store.settingsStore.toggleShortcut.displayLabel,
                             onSelectWorkflow: { id in
                                 withAnimation(stateSpring) {
                                     store.select(workflowId: id)
                                 }
+                            },
+                            onFocusTerminalTab: { wf in
+                                store.focusTerminalTab(for: wf)
                             },
                             onDismissWorkflow: { id in
                                 withAnimation(stateSpring) {
@@ -85,7 +90,8 @@ struct NotchIslandView: View {
                                 }
                             }
                         )
-                        .padding(.horizontal, topEarRadius)
+                        .frame(width: metrics.expandedWidth - (metrics.expandedEarRadius * 2), alignment: .topLeading)
+                        .padding(.horizontal, metrics.expandedEarRadius)
                         .fixedSize(horizontal: false, vertical: true)
                         .background(
                             GeometryReader { geo in
@@ -122,6 +128,11 @@ struct NotchIslandView: View {
                 let rounded = ceil(height)
                 if store.measuredExpandedHeight != rounded {
                     store.measuredExpandedHeight = rounded
+                }
+            }
+            .onChange(of: state) { _, newState in
+                if newState != .expanded {
+                    store.measuredExpandedHeight = nil
                 }
             }
             .animation(stateSpring, value: state)

@@ -1,5 +1,13 @@
+import AppKit
 import NotchFlowCore
 import SwiftUI
+
+private struct WindowTabFramesKey: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
 
 struct ExpandedIslandView: View {
     let workflow: WorkflowState
@@ -7,13 +15,112 @@ struct ExpandedIslandView: View {
     let notchHeight: CGFloat
     let neonColor: Color
     let language: AppLanguage
+    let multiWindowPolicy: MultiWindowPolicy
+    let windowAutomationEnabled: Bool
     let hideShortcutLabel: String
     let onSelectWorkflow: (String) -> Void
+    let onFocusTerminalTab: (WorkflowState) -> Void
     let onDismissWorkflow: (String) -> Void
     let onHideIsland: () -> Void
     let onCollapse: () -> Void
 
     @State private var showOverflowList = false
+    @State private var isTitleHovered = false
+    @State private var windowTabFrames: [String: CGRect] = [:]
+    @State private var hoveredWindowId: String?
+
+    private struct WindowGroup: Identifiable {
+        let id: String
+        let windowIndex: Int?
+        let terminalApp: TerminalAppKind?
+        let label: String
+        let items: [WorkflowState]
+
+        var indicatorColor: Color {
+            if items.contains(where: { $0.status == .waitingForInput }) {
+                return NeonPalette.waitingAmber
+            }
+            if items.contains(where: { $0.status == .running }) {
+                return NeonPalette.runningCyan
+            }
+            if items.contains(where: { $0.status == .failed }) {
+                return NeonPalette.failedCoral
+            }
+            return .white.opacity(0.32)
+        }
+    }
+
+    private var windowGroups: [WindowGroup] {
+        var order: [String] = []
+        var buckets: [String: [WorkflowState]] = [:]
+        for item in allWorkflows {
+            let key = item.terminalWindowId ?? "other"
+            if buckets[key] == nil {
+                order.append(key)
+            }
+            buckets[key, default: []].append(item)
+        }
+        let distinctApps = Set(allWorkflows.compactMap(\.terminalApp))
+        let multiApps = distinctApps.count > 1
+
+        return order.compactMap { key in
+            guard let items = buckets[key], let first = items.first else { return nil }
+            let wIdx = first.terminalWindowIndex
+            let prefix: String
+            if let app = first.terminalApp, let wIdx {
+                prefix = multiApps ? "\(app.displayName) W\(wIdx)" : "W\(wIdx)"
+            } else if let app = first.terminalApp {
+                prefix = app.displayName
+            } else {
+                prefix = language == .zhHans ? "其他" : "Other"
+            }
+            let contextName = items.compactMap { item -> String? in
+                if let sub = item.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines), !sub.isEmpty {
+                    return sub
+                }
+                let t = item.tabDisplayTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                return t.isEmpty ? nil : t
+            }.first
+            let label: String
+            if let contextName, !contextName.isEmpty {
+                let shortCtx = contextName.count > 14 ? String(contextName.prefix(13)) + "…" : contextName
+                label = "\(prefix) · \(shortCtx)"
+            } else {
+                label = prefix
+            }
+            return WindowGroup(
+                id: key,
+                windowIndex: wIdx,
+                terminalApp: first.terminalApp,
+                label: label,
+                items: items
+            )
+        }
+    }
+
+    private var hasMultipleWindows: Bool {
+        let winIds = Set(allWorkflows.compactMap(\.terminalWindowId))
+        return winIds.count > 1
+    }
+
+    private var isTwoLevelWindowMode: Bool {
+        multiWindowPolicy == .groupByWindow && hasMultipleWindows && windowGroups.count > 1
+    }
+
+    private var activeWindowKey: String {
+        workflow.terminalWindowId ?? "other"
+    }
+
+    private var scopedWorkflows: [WorkflowState] {
+        guard isTwoLevelWindowMode else { return allWorkflows }
+        return windowGroups.first(where: { $0.id == activeWindowKey })?.items ?? allWorkflows
+    }
+
+    private var canJumpToTerminal: Bool {
+        windowAutomationEnabled
+            && (workflow.terminalApp?.supportsWindowAutomation ?? false)
+            && !(workflow.terminalTTY ?? "").isEmpty
+    }
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: !workflow.status.isTerminal ? 1.0 : 3600.0)) { context in
@@ -22,14 +129,19 @@ struct ExpandedIslandView: View {
                 Spacer()
                     .frame(height: max(notchHeight + 4, 40))
 
-                if allWorkflows.count > 1 {
-                    topTabStrip(now: now)
+                if isTwoLevelWindowMode {
+                    unifiedWindowTray(now: now)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 10)
+                        .zIndex(3)
+                } else if scopedWorkflows.count > 1 {
+                    topTabStrip(now: now, showHideButton: true, embeddedInTray: false)
                         .padding(.horizontal, 14)
                         .padding(.bottom, 10)
                         .zIndex(2)
 
-                    if showOverflowList && allWorkflows.count > 3 {
-                        overflowTabGrid(now: now)
+                    if showOverflowList && scopedWorkflows.count > 3 {
+                        overflowTabGrid(now: now, embeddedInTray: false)
                             .padding(.horizontal, 14)
                             .padding(.bottom, 10)
                             .clipped()
@@ -39,7 +151,7 @@ struct ExpandedIslandView: View {
                 }
 
                 headerSection(now: now)
-                    .padding(.horizontal, 18)
+                    .padding(.horizontal, 14)
                     .padding(.bottom, 11)
 
                 if workflow.isActivityMode {
@@ -47,7 +159,7 @@ struct ExpandedIslandView: View {
                         .padding(.horizontal, 14)
                 } else {
                     segmentedProgressSection
-                        .padding(.horizontal, 18)
+                        .padding(.horizontal, 14)
                         .padding(.bottom, 11)
 
                     stepsSection(now: now)
@@ -55,27 +167,170 @@ struct ExpandedIslandView: View {
                 }
             }
             .padding(.bottom, 16)
-            .onChange(of: allWorkflows.count) { _, newCount in
+            .onChange(of: scopedWorkflows.count) { _, newCount in
                 if newCount <= 3 {
                     showOverflowList = false
                 }
             }
+            .onChange(of: activeWindowKey) { _, _ in
+                showOverflowList = false
+            }
         }
+    }
+
+    // MARK: - Unified Concave-Ear Window Tray (Group-by-Window Mode)
+
+    private func unifiedWindowTray(now: Date) -> some View {
+        let tabBarHeight: CGFloat = 26
+        let activeRect = windowTabFrames[activeWindowKey]
+            ?? windowTabFrames[windowGroups.first?.id ?? ""]
+            ?? CGRect(x: 0, y: 0, width: 120, height: tabBarHeight)
+
+        return VStack(alignment: .leading, spacing: 0) {
+            // Top window folder-tab row (active window tab is carved out of the unified tray background)
+            HStack(spacing: 4) {
+                HStack(spacing: 2) {
+                    ForEach(windowGroups) { group in
+                        let isSelected = group.id == activeWindowKey
+                        let isHovered = hoveredWindowId == group.id
+                        Button {
+                            guard !isSelected else { return }
+                            let target = group.items.first(where: { $0.status.needsUserAttention })
+                                ?? group.items.first(where: { !$0.status.isTerminal })
+                                ?? group.items.first
+                            if let target {
+                                onSelectWorkflow(target.id)
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(group.indicatorColor)
+                                    .frame(width: 5.5, height: 5.5)
+
+                                Text(group.label)
+                                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                                    .foregroundStyle(
+                                        isSelected
+                                            ? .white
+                                            : .white.opacity(isHovered ? 0.78 : 0.48)
+                                    )
+                                    .lineLimit(1)
+
+                                Text("\(group.items.count)")
+                                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(isSelected ? .white.opacity(0.65) : .white.opacity(0.30))
+                            }
+                            .padding(.horizontal, 11)
+                            .frame(height: tabBarHeight)
+                            .contentShape(Rectangle())
+                            .background(
+                                GeometryReader { geo in
+                                    Color.clear.preference(
+                                        key: WindowTabFramesKey.self,
+                                        value: [group.id: geo.frame(in: .named("unifiedWindowTray"))]
+                                    )
+                                }
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .onHover { hovering in
+                            hoveredWindowId = hovering ? group.id : (hoveredWindowId == group.id ? nil : hoveredWindowId)
+                        }
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                SubtleHeaderActionButton(
+                    symbol: "eye.slash",
+                    isCaution: true,
+                    tooltip: L10n.hideIslandTooltip(hideShortcutLabel, language),
+                    action: onHideIsland
+                )
+            }
+            .frame(height: tabBarHeight)
+
+            // Seamless tab tray body joined to the active window tab via concave ears
+            VStack(alignment: .leading, spacing: 4) {
+                topTabStrip(now: now, showHideButton: false, embeddedInTray: true)
+
+                if showOverflowList && scopedWorkflows.count > 3 {
+                    overflowTabGrid(now: now, embeddedInTray: true)
+                        .clipped()
+                        .transition(.opacity)
+                }
+            }
+            .padding(4)
+        }
+        .coordinateSpace(name: "unifiedWindowTray")
+        .onAppear {
+            // Re-measure cleanly on every fresh expand so no stale transition geometry persists.
+            windowTabFrames = [:]
+        }
+        .onChange(of: windowGroups.map(\.id)) { _, ids in
+            windowTabFrames = windowTabFrames.filter { ids.contains($0.key) }
+        }
+        .onPreferenceChange(WindowTabFramesKey.self) { frames in
+            guard !frames.isEmpty, frames != windowTabFrames else { return }
+            if windowTabFrames.isEmpty {
+                // Apply initial measured tab frames immediately without animating from the fallback rect.
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    windowTabFrames = frames
+                }
+            } else {
+                windowTabFrames = frames
+            }
+        }
+        .background(
+            UnifiedWindowTrayShape(
+                tabBarHeight: tabBarHeight,
+                activeTabMinX: activeRect.minX,
+                activeTabMaxX: activeRect.maxX,
+                topTabRadius: 9,
+                earRadius: 9,
+                trayCornerRadius: 11
+            )
+            .fill(Color.white.opacity(0.085))
+            .animation(
+                windowTabFrames.isEmpty ? nil : .spring(response: 0.28, dampingFraction: 0.92),
+                value: activeRect.minX
+            )
+            .animation(
+                windowTabFrames.isEmpty ? nil : .spring(response: 0.28, dampingFraction: 0.92),
+                value: activeRect.maxX
+            )
+        )
     }
 
     // MARK: - Top Workflow Tab Bar
 
-    private func topTabStrip(now: Date) -> some View {
+    private func topTabStrip(now: Date, showHideButton: Bool, embeddedInTray: Bool) -> some View {
         let visibleTabs = displayedTabs
-        let overflowCount = max(0, allWorkflows.count - visibleTabs.count)
+        let overflowCount = max(0, scopedWorkflows.count - visibleTabs.count)
 
         return HStack(spacing: 6) {
-            HStack(spacing: 5) {
-                ForEach(visibleTabs) { item in
+            HStack(spacing: embeddedInTray ? 4 : 5) {
+                ForEach(Array(visibleTabs.enumerated()), id: \.element.id) { idx, item in
+                    // In flattened multi-window mode, insert a subtle 1px divider where adjacent tabs belong to different windows.
+                    if !isTwoLevelWindowMode && hasMultipleWindows && idx > 0 {
+                        let prevWin = visibleTabs[idx - 1].terminalWindowId
+                        if prevWin != item.terminalWindowId {
+                            Rectangle()
+                                .fill(Color.white.opacity(0.14))
+                                .frame(width: 1, height: 14)
+                                .padding(.horizontal, 1)
+                        }
+                    }
+
                     WorkflowTabButton(
                         item: item,
                         now: now,
                         isSelected: item.id == workflow.id,
+                        embeddedInTray: embeddedInTray,
                         onSelect: { onSelectWorkflow(item.id) },
                         onClose: { onDismissWorkflow(item.id) }
                     )
@@ -97,102 +352,113 @@ struct ExpandedIslandView: View {
                     }
                     .foregroundStyle(.white.opacity(0.8))
                     .padding(.horizontal, 8)
-                    .frame(height: 30)
+                    .frame(height: embeddedInTray ? 28 : 30)
                     .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(showOverflowList ? .white.opacity(0.16) : .white.opacity(0.08))
+                        RoundedRectangle(cornerRadius: embeddedInTray ? 7 : 8, style: .continuous)
+                            .fill(showOverflowList ? .white.opacity(0.16) : .white.opacity(embeddedInTray ? 0.06 : 0.08))
                     )
                 }
                 .buttonStyle(.plain)
                 .fixedSize()
             }
 
-            // Subtle separated hide action on the right of the tab bar
-            SubtleHeaderActionButton(
-                symbol: "eye.slash",
-                isCaution: true,
-                tooltip: L10n.hideIslandTooltip(hideShortcutLabel, language),
-                action: onHideIsland
-            )
+            if showHideButton {
+                SubtleHeaderActionButton(
+                    symbol: "eye.slash",
+                    isCaution: true,
+                    tooltip: L10n.hideIslandTooltip(hideShortcutLabel, language),
+                    action: onHideIsland
+                )
+            }
         }
     }
 
     private var displayedTabs: [WorkflowState] {
-        guard allWorkflows.count > 3 else { return allWorkflows }
-        var tabs = Array(allWorkflows.prefix(3))
+        guard scopedWorkflows.count > 3 else { return scopedWorkflows }
+        var tabs = Array(scopedWorkflows.prefix(3))
         if !tabs.contains(where: { $0.id == workflow.id }),
-           let active = allWorkflows.first(where: { $0.id == workflow.id }) {
+           let active = scopedWorkflows.first(where: { $0.id == workflow.id }) {
             tabs[2] = active
         }
         return tabs
     }
 
-    private func overflowTabGrid(now: Date) -> some View {
+    private func overflowTabGrid(now: Date, embeddedInTray: Bool) -> some View {
         let shownIds = Set(displayedTabs.map(\.id))
-        let remaining = allWorkflows.filter { !shownIds.contains($0.id) }
-        return VStack(spacing: 4) {
+        let remaining = scopedWorkflows.filter { !shownIds.contains($0.id) }
+        return VStack(alignment: .leading, spacing: 4) {
             ForEach(remaining) { item in
-                let itemColor = NeonPalette.color(for: item.status, customAccentHex: item.accentColorHex)
-                HStack(spacing: 8) {
-                    Button {
-                        onSelectWorkflow(item.id)
-                        withAnimation(.spring(response: 0.26, dampingFraction: 1.0)) {
-                            showOverflowList = false
-                        }
-                    } label: {
-                        HStack(spacing: 7) {
-                            if let brand = item.brand {
-                                BrandIconBadge(
-                                    brand: brand,
-                                    status: item.status,
-                                    statusColor: itemColor,
-                                    size: 16,
-                                    enableNeon: false
-                                )
-                            } else {
-                                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                    .fill(itemColor)
-                                    .frame(width: 6, height: 6)
-                            }
-
-                            Text(item.tabDisplayTitle)
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.85))
-                                .lineLimit(1)
-
-                            Spacer()
-
-                            Text(tabRightMeta(for: item, now: now))
-                                .font(.system(size: 11, weight: .semibold, design: item.isActivityMode ? .monospaced : .rounded))
-                                .monospacedDigit()
-                                .foregroundStyle(itemColor)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        onDismissWorkflow(item.id)
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.5))
-                            .frame(width: 18, height: 18)
-                            .background(
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .fill(.white.opacity(0.08))
-                            )
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(.white.opacity(0.06))
-                )
+                overflowRow(item: item, now: now, embeddedInTray: embeddedInTray)
             }
         }
+    }
+
+    private func overflowRow(item: WorkflowState, now: Date, embeddedInTray: Bool) -> some View {
+        let itemColor = NeonPalette.color(for: item.status, customAccentHex: item.accentColorHex)
+        return HStack(spacing: 8) {
+            Button {
+                onSelectWorkflow(item.id)
+                withAnimation(.spring(response: 0.26, dampingFraction: 1.0)) {
+                    showOverflowList = false
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    if let brand = item.brand {
+                        BrandIconBadge(
+                            brand: brand,
+                            status: item.status,
+                            statusColor: itemColor,
+                            size: 16,
+                            enableNeon: false
+                        )
+                    } else {
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .fill(itemColor)
+                            .frame(width: 6, height: 6)
+                    }
+
+                    Text(item.tabDisplayTitle)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .lineLimit(1)
+
+                    if hasMultipleWindows, multiWindowPolicy != .groupByWindow, let wIdx = item.terminalWindowIndex {
+                        Text("W\(wIdx)")
+                            .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white.opacity(0.38))
+                    }
+
+                    Spacer()
+
+                    Text(tabRightMeta(for: item, now: now))
+                        .font(.system(size: 11, weight: .semibold, design: item.isActivityMode ? .monospaced : .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(itemColor)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                onDismissWorkflow(item.id)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.5))
+                    .frame(width: 18, height: 18)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(.white.opacity(0.08))
+                    )
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: embeddedInTray ? 7 : 8, style: .continuous)
+                .fill(.white.opacity(embeddedInTray ? 0.045 : 0.06))
+        )
     }
 
     private func tabRightMeta(for item: WorkflowState, now: Date) -> String {
@@ -217,28 +483,50 @@ struct ExpandedIslandView: View {
                     size: 34,
                     enableNeon: true
                 )
-                .frame(width: 38, height: 38)
                 .fixedSize()
             } else {
                 AnimatedStatusLogo(
                     status: workflow.status,
                     iconName: workflow.icon,
                     neonColor: neonColor,
-                    size: 32,
+                    size: 34,
                     enableNeon: true
                 )
-                .frame(width: 36, height: 36)
                 .fixedSize()
             }
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(workflow.tabDisplayTitle)
                     .font(.system(size: 15.5, weight: .bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(canJumpToTerminal && isTitleHovered ? .white.opacity(0.84) : .white)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onHover { hovering in
+                        guard canJumpToTerminal else { return }
+                        if hovering != isTitleHovered {
+                            isTitleHovered = hovering
+                            if hovering {
+                                NSCursor.pointingHand.push()
+                            } else {
+                                NSCursor.pop()
+                            }
+                        }
+                    }
+                    .onDisappear {
+                        if isTitleHovered {
+                            isTitleHovered = false
+                            NSCursor.pop()
+                        }
+                    }
+                    .onTapGesture {
+                        if canJumpToTerminal {
+                            onFocusTerminalTab(workflow)
+                        }
+                    }
 
-                let subText = filteredSubtitle
+                let subText = displayedSubtitle
                 let showSteps = !workflow.isActivityMode && !workflow.steps.isEmpty
                 if subText != nil || showSteps {
                     HStack(spacing: 8) {
@@ -259,8 +547,7 @@ struct ExpandedIslandView: View {
                     }
                 }
             }
-
-            Spacer(minLength: 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(alignment: .center, spacing: 10) {
                 if workflow.isActivityMode {
@@ -315,6 +602,19 @@ struct ExpandedIslandView: View {
                 }
             }
         }
+    }
+
+    private var displayedSubtitle: String? {
+        let base = filteredSubtitle
+        // In flattened multi-window mode, append a subtle window tag (e.g. "NotchFlow · W1" or "W1").
+        if hasMultipleWindows && !isTwoLevelWindowMode, let wIdx = workflow.terminalWindowIndex {
+            let tag = "W\(wIdx)"
+            if let base {
+                return "\(base) · \(tag)"
+            }
+            return tag
+        }
+        return base
     }
 
     private var filteredSubtitle: String? {
@@ -384,6 +684,7 @@ struct ExpandedIslandView: View {
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(.white.opacity(0.075))
@@ -393,12 +694,13 @@ struct ExpandedIslandView: View {
             if historyEntries.count > 1 {
                 VStack(spacing: 3) {
                     ForEach(historyEntries.dropFirst()) { entry in
-                        HStack(spacing: 9) {
+                        HStack(spacing: 10) {
                             AnimatedStepLogo(
                                 status: entry.status,
                                 accentColor: neonColor,
                                 size: 14
                             )
+                            .frame(width: 18, alignment: .center)
                             .fixedSize()
 
                             Text(entry.label)
@@ -423,7 +725,7 @@ struct ExpandedIslandView: View {
                                 .foregroundStyle(.white.opacity(0.35))
                                 .fixedSize()
                         }
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 11)
                         .padding(.vertical, 4)
                     }
                 }
@@ -487,10 +789,20 @@ private struct WorkflowTabButton: View {
     let item: WorkflowState
     let now: Date
     let isSelected: Bool
+    var embeddedInTray: Bool = false
     let onSelect: () -> Void
     let onClose: () -> Void
 
     @State private var hovered = false
+
+    private var fillOpacity: Double {
+        if embeddedInTray {
+            if isSelected { return 0.11 }
+            return hovered ? 0.055 : 0.0
+        }
+        if isSelected { return 0.15 }
+        return hovered ? 0.09 : 0.055
+    }
 
     var body: some View {
         let itemColor = NeonPalette.color(for: item.status, customAccentHex: item.accentColorHex)
@@ -540,7 +852,7 @@ private struct WorkflowTabButton: View {
                         .frame(width: 16, height: 16)
                         .background(
                             RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(.white.opacity(hovered ? 0.16 : 0.08))
+                                .fill(.white.opacity(hovered ? 0.14 : 0.07))
                         )
                 }
                 .buttonStyle(.plain)
@@ -550,10 +862,10 @@ private struct WorkflowTabButton: View {
         .padding(.leading, 8)
         .padding(.trailing, 6)
         .frame(maxWidth: .infinity)
-        .frame(height: 30)
+        .frame(height: embeddedInTray ? 28 : 30)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(isSelected ? .white.opacity(0.15) : .white.opacity(hovered ? 0.09 : 0.055))
+            RoundedRectangle(cornerRadius: embeddedInTray ? 7 : 8, style: .continuous)
+                .fill(.white.opacity(fillOpacity))
         )
         .onHover { isHovering in
             hovered = isHovering

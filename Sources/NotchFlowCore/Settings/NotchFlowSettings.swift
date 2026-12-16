@@ -12,6 +12,117 @@ public enum AppLanguage: String, Codable, CaseIterable, Sendable {
     }
 }
 
+public enum TerminalSyncMode: String, Codable, CaseIterable, Sendable {
+    /// Mirror every open terminal tab (excluding transient ignored commands).
+    case mirrorAllTabs = "mirror_all_tabs"
+    /// Show AI agent sessions and terminal commands exceeding the duration threshold.
+    case activeTasksOnly = "active_tasks_only"
+    /// Show only recognized AI coding agents (Claude, Grok, Pi, Codex, Antigravity, DeepSeek).
+    case agentsOnly = "agents_only"
+}
+
+public enum MultiWindowPolicy: String, Codable, CaseIterable, Sendable {
+    /// Show tabs from all windows in one list (frontmost window first).
+    case flattenAll = "flatten_all"
+    /// Show tabs from the currently focused terminal window; urgent background prompts still surface.
+    case focusedWindowOnly = "focused_window_only"
+    /// Group tabs by terminal window in the expanded view.
+    case groupByWindow = "group_by_window"
+}
+
+public enum TerminalAppKind: String, Codable, CaseIterable, Sendable, Identifiable {
+    case iterm2 = "iterm2"
+    case appleTerminal = "terminal"
+    case ghostty = "ghostty"
+    case wezterm = "wezterm"
+    case kitty = "kitty"
+    case warp = "warp"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .iterm2: return "iTerm2"
+        case .appleTerminal: return "Terminal"
+        case .ghostty: return "Ghostty"
+        case .wezterm: return "WezTerm"
+        case .kitty: return "Kitty"
+        case .warp: return "Warp"
+        }
+    }
+
+    public var bundleIdentifiers: [String] {
+        switch self {
+        case .iterm2: return ["com.googlecode.iterm2"]
+        case .appleTerminal: return ["com.apple.Terminal"]
+        case .ghostty: return ["com.mitchellh.ghostty"]
+        case .wezterm: return ["com.github.wez.wezterm"]
+        case .kitty: return ["net.kovidgoyal.kitty"]
+        case .warp: return ["dev.warp.Warp-Stable", "dev.warp.Warp"]
+        }
+    }
+
+    public var termProgramValues: [String] {
+        switch self {
+        case .iterm2: return ["iTerm.app"]
+        case .appleTerminal: return ["Apple_Terminal"]
+        case .ghostty: return ["ghostty"]
+        case .wezterm: return ["WezTerm"]
+        case .kitty: return ["kitty"]
+        case .warp: return ["WarpTerminal"]
+        }
+    }
+
+    public var processNameHints: [String] {
+        switch self {
+        case .iterm2: return ["iterm"]
+        case .appleTerminal: return ["terminal"]
+        case .ghostty: return ["ghostty"]
+        case .wezterm: return ["wezterm"]
+        case .kitty: return ["kitty"]
+        case .warp: return ["warp"]
+        }
+    }
+
+    public var appPaths: [String] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        switch self {
+        case .iterm2:
+            return ["/Applications/iTerm.app", "\(home)/Applications/iTerm.app"]
+        case .appleTerminal:
+            return ["/System/Applications/Utilities/Terminal.app"]
+        case .ghostty:
+            return ["/Applications/Ghostty.app", "\(home)/Applications/Ghostty.app"]
+        case .wezterm:
+            return ["/Applications/WezTerm.app", "\(home)/Applications/WezTerm.app"]
+        case .kitty:
+            return ["/Applications/kitty.app", "\(home)/Applications/kitty.app"]
+        case .warp:
+            return ["/Applications/Warp.app", "\(home)/Applications/Warp.app"]
+        }
+    }
+
+    /// Whether macOS AppleScript Automation can inspect window/tab layout and focus a specific tab.
+    public var supportsWindowAutomation: Bool {
+        switch self {
+        case .iterm2, .appleTerminal:
+            return true
+        case .ghostty, .wezterm, .kitty, .warp:
+            return false
+        }
+    }
+
+    public var isInstalledOnSystem: Bool {
+        let fm = FileManager.default
+        return appPaths.contains { fm.fileExists(atPath: $0) }
+    }
+
+    public static func from(bundleIdentifier: String?) -> TerminalAppKind? {
+        guard let bundleIdentifier else { return nil }
+        return allCases.first { $0.bundleIdentifiers.contains(bundleIdentifier) }
+    }
+}
+
 public struct ShortcutBinding: Codable, Equatable, Sendable {
     /// Carbon virtual key code (e.g., 45 = 'N')
     public var keyCode: UInt32
@@ -46,13 +157,33 @@ public struct NotchFlowSettings: Codable, Equatable, Sendable {
     public var hoverExpandDelayMs: Int
     public var maxHistoryCount: Int
 
-    // Terminal task settings (iTerm2 & native hooks)
+    // Terminal sync settings (multi-terminal + tab-centric visibility)
     public var terminalTrackingEnabled: Bool
     public var autoConnectNativeHooks: Bool
     public var syncExistingTerminalTabsOnLaunch: Bool
+    public var terminalSyncMode: TerminalSyncMode
+    public var multiWindowPolicy: MultiWindowPolicy
+    public var enableWindowAutomation: Bool
+    public var enabledTerminals: [String: Bool]
     public var terminalDurationThresholdSeconds: Int
     public var agentDurationThresholdSeconds: Int
+    public var ignoredCommands: [String]
     public var enabledBrands: [String: Bool]
+
+    public static let defaultIgnoredCommands: [String] = [
+        "cd", "ls", "ll", "la", "pwd", "clear", "exit", "history", "echo", "cat", "which",
+        "vim", "nvim", "vi", "nano", "less", "more", "man", "top", "htop", "btop", "ssh",
+        "git status", "git diff", "git log", "git branch", "git version"
+    ]
+
+    public static let defaultEnabledTerminals: [String: Bool] = [
+        TerminalAppKind.iterm2.rawValue: true,
+        TerminalAppKind.appleTerminal.rawValue: true,
+        TerminalAppKind.ghostty.rawValue: true,
+        TerminalAppKind.wezterm.rawValue: true,
+        TerminalAppKind.kitty.rawValue: true,
+        TerminalAppKind.warp.rawValue: true
+    ]
 
     public static let defaultEnabledBrands: [String: Bool] = [
         BrandKind.claude.rawValue: true,
@@ -64,7 +195,7 @@ public struct NotchFlowSettings: Codable, Equatable, Sendable {
         BrandKind.node.rawValue: true,
         BrandKind.go.rawValue: true,
         BrandKind.rust.rawValue: true,
-        BrandKind.terminal.rawValue: false
+        BrandKind.terminal.rawValue: true
     ]
 
     public init(
@@ -80,8 +211,13 @@ public struct NotchFlowSettings: Codable, Equatable, Sendable {
         terminalTrackingEnabled: Bool = true,
         autoConnectNativeHooks: Bool = true,
         syncExistingTerminalTabsOnLaunch: Bool = true,
+        terminalSyncMode: TerminalSyncMode = .activeTasksOnly,
+        multiWindowPolicy: MultiWindowPolicy = .flattenAll,
+        enableWindowAutomation: Bool = false,
+        enabledTerminals: [String: Bool] = defaultEnabledTerminals,
         terminalDurationThresholdSeconds: Int = 3,
         agentDurationThresholdSeconds: Int = 1,
+        ignoredCommands: [String] = defaultIgnoredCommands,
         enabledBrands: [String: Bool] = defaultEnabledBrands
     ) {
         self.language = language
@@ -96,8 +232,13 @@ public struct NotchFlowSettings: Codable, Equatable, Sendable {
         self.terminalTrackingEnabled = terminalTrackingEnabled
         self.autoConnectNativeHooks = autoConnectNativeHooks
         self.syncExistingTerminalTabsOnLaunch = syncExistingTerminalTabsOnLaunch
+        self.terminalSyncMode = terminalSyncMode
+        self.multiWindowPolicy = multiWindowPolicy
+        self.enableWindowAutomation = enableWindowAutomation
+        self.enabledTerminals = enabledTerminals
         self.terminalDurationThresholdSeconds = terminalDurationThresholdSeconds
         self.agentDurationThresholdSeconds = agentDurationThresholdSeconds
+        self.ignoredCommands = ignoredCommands
         self.enabledBrands = enabledBrands
     }
 
@@ -106,7 +247,8 @@ public struct NotchFlowSettings: Codable, Equatable, Sendable {
         case retainCompletedWorkflows, defaultAutoDismissSeconds, autoFocusRunningWorkflow
         case hoverToExpand, hoverExpandDelayMs, maxHistoryCount
         case terminalTrackingEnabled, autoConnectNativeHooks, syncExistingTerminalTabsOnLaunch
-        case terminalDurationThresholdSeconds, agentDurationThresholdSeconds, enabledBrands
+        case terminalSyncMode, multiWindowPolicy, enableWindowAutomation, enabledTerminals
+        case terminalDurationThresholdSeconds, agentDurationThresholdSeconds, ignoredCommands, enabledBrands
     }
 
     public init(from decoder: Decoder) throws {
@@ -123,8 +265,13 @@ public struct NotchFlowSettings: Codable, Equatable, Sendable {
         self.terminalTrackingEnabled = try c.decodeIfPresent(Bool.self, forKey: .terminalTrackingEnabled) ?? true
         self.autoConnectNativeHooks = try c.decodeIfPresent(Bool.self, forKey: .autoConnectNativeHooks) ?? true
         self.syncExistingTerminalTabsOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .syncExistingTerminalTabsOnLaunch) ?? true
+        self.terminalSyncMode = try c.decodeIfPresent(TerminalSyncMode.self, forKey: .terminalSyncMode) ?? .activeTasksOnly
+        self.multiWindowPolicy = try c.decodeIfPresent(MultiWindowPolicy.self, forKey: .multiWindowPolicy) ?? .flattenAll
+        self.enableWindowAutomation = try c.decodeIfPresent(Bool.self, forKey: .enableWindowAutomation) ?? false
+        self.enabledTerminals = try c.decodeIfPresent([String: Bool].self, forKey: .enabledTerminals) ?? Self.defaultEnabledTerminals
         self.terminalDurationThresholdSeconds = try c.decodeIfPresent(Int.self, forKey: .terminalDurationThresholdSeconds) ?? 3
         self.agentDurationThresholdSeconds = try c.decodeIfPresent(Int.self, forKey: .agentDurationThresholdSeconds) ?? 1
+        self.ignoredCommands = try c.decodeIfPresent([String].self, forKey: .ignoredCommands) ?? Self.defaultIgnoredCommands
         self.enabledBrands = try c.decodeIfPresent([String: Bool].self, forKey: .enabledBrands) ?? Self.defaultEnabledBrands
     }
 
@@ -134,6 +281,55 @@ public struct NotchFlowSettings: Codable, Equatable, Sendable {
 
     public mutating func setBrand(_ brand: BrandKind, enabled: Bool) {
         enabledBrands[brand.rawValue] = enabled
+    }
+
+    public func isTerminalEnabled(_ terminal: TerminalAppKind) -> Bool {
+        enabledTerminals[terminal.rawValue] ?? (Self.defaultEnabledTerminals[terminal.rawValue] ?? true)
+    }
+
+    public mutating func setTerminal(_ terminal: TerminalAppKind, enabled: Bool) {
+        enabledTerminals[terminal.rawValue] = enabled
+    }
+
+    public var enabledTerminalSet: Set<TerminalAppKind> {
+        Set(TerminalAppKind.allCases.filter { isTerminalEnabled($0) })
+    }
+
+    /// Checks whether a command matches any user-configured ignore rule (prefix or exact executable).
+    public func isCommandIgnored(_ command: String) -> Bool {
+        let normalized = Self.stripLeadingEnvVars(from: command)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !normalized.isEmpty else { return false }
+
+        let firstToken = normalized
+            .split(whereSeparator: { $0 == " " || $0 == "\t" })
+            .first
+            .map { URL(fileURLWithPath: String($0)).lastPathComponent } ?? ""
+
+        for rawRule in ignoredCommands {
+            let rule = rawRule.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !rule.isEmpty else { continue }
+            if rule.contains(" ") {
+                if normalized == rule || normalized.hasPrefix(rule + " ") {
+                    return true
+                }
+            } else {
+                if firstToken == rule || normalized == rule || normalized.hasPrefix(rule + " ") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func stripLeadingEnvVars(from command: String) -> String {
+        let tokens = command.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        var idx = 0
+        while idx < tokens.count && tokens[idx].contains("=") && !tokens[idx].hasPrefix("-") {
+            idx += 1
+        }
+        return tokens[idx...].joined(separator: " ")
     }
 }
 

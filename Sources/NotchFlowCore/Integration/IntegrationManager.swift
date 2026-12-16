@@ -15,7 +15,7 @@ public enum IntegrationTarget: String, CaseIterable, Sendable {
 
     public var displayName: String {
         switch self {
-        case .iterm2Zsh: return "iTerm2 (Zsh · Node/Codex/Antigravity/Go/Rust)"
+        case .iterm2Zsh: return "Zsh Shell Hook (iTerm2 / Terminal / Ghostty / WezTerm / Kitty / Warp)"
         case .grok: return "Grok Build CLI (Native Hook)"
         case .claude: return "Claude Code (Native Hook)"
         case .pi: return "Pi Agent (Native Extension)"
@@ -170,22 +170,18 @@ public enum IntegrationManager {
         return nil
     }
 
-    // MARK: - iTerm2 Zsh Layer
+    // MARK: - Multi-Terminal Zsh Layer
 
     private static func checkITerm2Zsh() -> IntegrationStatusItem {
-        let fm = FileManager.default
-        let appPaths = [
-            "/Applications/iTerm.app",
-            homeDir.appendingPathComponent("Applications/iTerm.app").path
-        ]
-        let detectedPath = appPaths.first(where: { fm.fileExists(atPath: $0) })
+        let detectedApps = TerminalAppKind.allCases.filter(\.isInstalledOnSystem)
+        let detectedPath = detectedApps.first?.appPaths.first(where: { FileManager.default.fileExists(atPath: $0) })
         let text = (try? String(contentsOfFile: zshrcPath, encoding: .utf8)) ?? ""
         let installed = text.contains(zshMarkerStart) || text.contains("notchflow shell-hook")
         return IntegrationStatusItem(
             target: .iterm2Zsh,
-            detected: detectedPath != nil,
+            detected: !detectedApps.isEmpty,
             installed: installed,
-            detail: installed ? "~/.zshrc (iTerm2)" : "Not installed",
+            detail: installed ? "~/.zshrc (Multi-Terminal)" : "Not installed",
             detectedPath: detectedPath
         )
     }
@@ -200,7 +196,7 @@ public enum IntegrationManager {
         let saved = SettingsRepository.load()
         let block = """
         \(zshMarkerStart)
-        if [[ "$TERM_PROGRAM" == "iTerm.app" ]] && command -v notchflow >/dev/null 2>&1; then
+        if command -v notchflow >/dev/null 2>&1; then
           eval "$(notchflow shell-hook zsh --threshold \(saved.terminalDurationThresholdSeconds) --agent-threshold \(saved.agentDurationThresholdSeconds))"
         fi
         \(zshMarkerEnd)
@@ -214,7 +210,7 @@ public enum IntegrationManager {
         if !fm.fileExists(atPath: zshrcPath) {
             throw NSError(domain: "NotchFlow", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to write ~/.zshrc"])
         }
-        return "iTerm2/Zsh: installed in ~/.zshrc"
+        return "Zsh Shell Hook: installed in ~/.zshrc"
     }
 
     private static func uninstallITerm2Zsh() throws -> String {

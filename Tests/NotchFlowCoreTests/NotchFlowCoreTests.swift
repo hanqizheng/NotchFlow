@@ -407,6 +407,185 @@ final class WorkflowEngineTests: XCTestCase {
         XCTAssertEqual(settled?.status, .cancelled)
         XCTAssertNil(settled?.attentionKind)
     }
+
+    func testThreeSyncModesAndCommandFilteringPolicy() {
+        let now = Date(timeIntervalSince1970: 10_000)
+
+        let agentTab = DiscoveredTerminalTab(
+            workflowId: "claude-aaa111",
+            tty: "ttys001",
+            shellPid: 100,
+            pid: 101,
+            brand: .claude,
+            title: "Refactor Sync",
+            subtitle: "NotchFlow",
+            currentAction: "Read",
+            currentDetail: nil,
+            isActivelyExecuting: false,
+            isIdleShell: false,
+            rawCommand: "claude",
+            terminalApp: .iterm2,
+            windowId: "iterm2-w1",
+            windowIndex: 1,
+            tabIndex: 1,
+            isInFocusedWindow: true,
+            startedAt: now.addingTimeInterval(-30)
+        )
+        let idleShellTab = DiscoveredTerminalTab(
+            workflowId: "term-tty-ttys002",
+            tty: "ttys002",
+            shellPid: 200,
+            pid: 200,
+            brand: .terminal,
+            title: "NotchFlow",
+            subtitle: nil,
+            currentAction: "zsh",
+            currentDetail: "NotchFlow",
+            isActivelyExecuting: false,
+            isIdleShell: true,
+            rawCommand: nil,
+            terminalApp: .ghostty,
+            windowId: nil,
+            isInFocusedWindow: true,
+            startedAt: now
+        )
+        let shortCmdTab = DiscoveredTerminalTab(
+            workflowId: "term-tty-ttys003",
+            tty: "ttys003",
+            shellPid: 300,
+            pid: 301,
+            brand: .node,
+            title: "npm run lint",
+            subtitle: "web",
+            currentAction: "npm run lint",
+            currentDetail: "npm run lint",
+            isActivelyExecuting: true,
+            isIdleShell: false,
+            rawCommand: "npm run lint",
+            terminalApp: .iterm2,
+            windowId: "iterm2-w1",
+            windowIndex: 1,
+            tabIndex: 2,
+            isInFocusedWindow: true,
+            startedAt: now.addingTimeInterval(-1)
+        )
+        let longCmdTab = DiscoveredTerminalTab(
+            workflowId: "term-tty-ttys004",
+            tty: "ttys004",
+            shellPid: 400,
+            pid: 401,
+            brand: .rust,
+            title: "cargo build",
+            subtitle: "core",
+            currentAction: "cargo build",
+            currentDetail: "cargo build",
+            isActivelyExecuting: true,
+            isIdleShell: false,
+            rawCommand: "cargo build",
+            terminalApp: .iterm2,
+            windowId: "iterm2-w1",
+            windowIndex: 1,
+            tabIndex: 3,
+            isInFocusedWindow: true,
+            startedAt: now.addingTimeInterval(-6)
+        )
+        let ignoredCmdTab = DiscoveredTerminalTab(
+            workflowId: "term-tty-ttys005",
+            tty: "ttys005",
+            shellPid: 500,
+            pid: 501,
+            brand: .terminal,
+            title: "vim README.md",
+            subtitle: nil,
+            currentAction: "vim README.md",
+            currentDetail: "vim README.md",
+            isActivelyExecuting: true,
+            isIdleShell: false,
+            rawCommand: "vim README.md",
+            terminalApp: .appleTerminal,
+            windowId: "terminal-w2",
+            windowIndex: 2,
+            tabIndex: 1,
+            isInFocusedWindow: false,
+            startedAt: now.addingTimeInterval(-60)
+        )
+
+        let allTabs = [agentTab, idleShellTab, shortCmdTab, longCmdTab, ignoredCmdTab]
+
+        // 1. Active Tasks Only: keeps AI agent + long command (>3s), hides idle shell, short command (1s), and ignored `vim`
+        var activeEngine = WorkflowEngine()
+        let activePolicy = TerminalVisibilityPolicy(
+            syncMode: .activeTasksOnly,
+            multiWindowPolicy: .flattenAll,
+            minDurationSeconds: 3
+        )
+        _ = activeEngine.reconcileDiscoveredTabs(allTabs, policy: activePolicy, now: now)
+        XCTAssertEqual(activeEngine.activeWorkflows.map(\.id).sorted(), ["claude-aaa111", "term-tty-ttys004"])
+
+        // 2. Agents Only: keeps only AI agents
+        var agentsEngine = WorkflowEngine()
+        let agentsPolicy = TerminalVisibilityPolicy(syncMode: .agentsOnly)
+        _ = agentsEngine.reconcileDiscoveredTabs(allTabs, policy: agentsPolicy, now: now)
+        XCTAssertEqual(agentsEngine.activeWorkflows.map(\.id), ["claude-aaa111"])
+
+        // 3. Mirror All Tabs: mirrors every open tab across terminals
+        var mirrorEngine = WorkflowEngine()
+        let mirrorPolicy = TerminalVisibilityPolicy(syncMode: .mirrorAllTabs)
+        _ = mirrorEngine.reconcileDiscoveredTabs(allTabs, policy: mirrorPolicy, now: now)
+        XCTAssertEqual(mirrorEngine.activeWorkflows.count, 5)
+
+        // 4. Focused Window Only: filters background window tabs, but preserves urgent waitingForInput prompts
+        var focusEngine = WorkflowEngine()
+        let bgAgentTab = DiscoveredTerminalTab(
+            workflowId: "grok-bg999",
+            tty: "ttys009",
+            shellPid: 900,
+            pid: 901,
+            brand: .grok,
+            title: "Background Agent",
+            subtitle: nil,
+            currentAction: "Shell",
+            currentDetail: nil,
+            isActivelyExecuting: true,
+            isIdleShell: false,
+            rawCommand: "grok",
+            terminalApp: .iterm2,
+            windowId: "iterm2-w2",
+            windowIndex: 2,
+            tabIndex: 1,
+            isInFocusedWindow: false,
+            startedAt: now.addingTimeInterval(-20)
+        )
+        let focusPolicy = TerminalVisibilityPolicy(
+            syncMode: .activeTasksOnly,
+            multiWindowPolicy: .focusedWindowOnly,
+            minDurationSeconds: 3
+        )
+        _ = focusEngine.reconcileDiscoveredTabs([agentTab, bgAgentTab], policy: focusPolicy, now: now)
+        XCTAssertEqual(focusEngine.activeWorkflows.map(\.id), ["claude-aaa111"])
+
+        // Urgent waitingForInput in background window must surface and not be pruned
+        _ = focusEngine.start(WorkflowDefinition(id: "grok-bg999", title: "Background Agent", brand: .grok, mode: .activity), now: now)
+        _ = focusEngine.recordActivity(
+            workflowId: "grok-bg999",
+            entryId: "perm-bg",
+            action: "Shell",
+            detail: "rm -rf dist",
+            status: .waitingForInput,
+            attentionKind: .permission,
+            now: now
+        )
+        _ = focusEngine.reconcileDiscoveredTabs([agentTab, bgAgentTab], policy: focusPolicy, now: now.addingTimeInterval(1))
+        XCTAssertTrue(focusEngine.activeWorkflows.contains(where: { $0.id == "grok-bg999" && $0.status == .waitingForInput }))
+
+        // 5. Custom ignored commands rule matching
+        var settings = NotchFlowSettings()
+        settings.ignoredCommands = ["ls", "git status", "pytest"]
+        XCTAssertTrue(settings.isCommandIgnored("ls -la"))
+        XCTAssertTrue(settings.isCommandIgnored("FOO=1 git status -s"))
+        XCTAssertTrue(settings.isCommandIgnored("/usr/bin/pytest tests/"))
+        XCTAssertFalse(settings.isCommandIgnored("git commit -m 'hi'"))
+    }
 }
 
 final class UnixSocketIPCTests: XCTestCase {

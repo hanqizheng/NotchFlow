@@ -120,6 +120,8 @@ ${ICON_PLIST_ENTRY}
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>NotchFlow uses Automation to inspect terminal windows, tab order, and jump to a specific tab when you click it.</string>
 </dict>
 </plist>
 EOF

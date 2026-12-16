@@ -80,8 +80,19 @@ public final class WorkflowStore {
                 guard settingsStore.terminalTrackingEnabled else {
                     return .success(activeCount: engine.activeWorkflows.count)
                 }
-                if let brand = definition.brand, !settingsStore.isBrandEnabled(brand) {
-                    return .success(activeCount: engine.activeWorkflows.count)
+                if let brand = definition.brand {
+                    if !settingsStore.isBrandEnabled(brand) {
+                        return .success(activeCount: engine.activeWorkflows.count)
+                    }
+                    if settingsStore.terminalSyncMode == .agentsOnly && !brand.isAIAgent {
+                        return .success(activeCount: engine.activeWorkflows.count)
+                    }
+                    if !brand.isAIAgent {
+                        let cmdCandidate = definition.currentDetail ?? definition.currentAction ?? definition.title
+                        if settingsStore.settings.isCommandIgnored(cmdCandidate) {
+                            return .success(activeCount: engine.activeWorkflows.count)
+                        }
+                    }
                 }
             }
             cancelDismissTimer(for: definition.id)
@@ -224,9 +235,16 @@ public final class WorkflowStore {
     @discardableResult
     public func syncExistingITermTabs() -> Int {
         guard settingsStore.terminalTrackingEnabled else { return 0 }
-        // Manual sync resets user-dismissed exclusions so all open iTerm2 tabs reappear
+        // Manual sync resets user-dismissed exclusions so all matching terminal tabs reappear
         manuallyDismissedTerminalIds.removeAll()
-        let tabs = ITermSessionDiscovery.discoverExistingTabs()
+        let enabledTerminals = settingsStore.settings.enabledTerminalSet
+        let windowMeta: [String: TerminalWindowTabMeta] = settingsStore.enableWindowAutomation
+            ? TerminalWindowInspector.inspectWindows(for: enabledTerminals.filter(\.supportsWindowAutomation))
+            : [:]
+        let tabs = TerminalSessionDiscovery.discoverExistingTabs(
+            enabledTerminals: enabledTerminals,
+            windowMetadata: windowMeta
+        )
         let result = reconcileITermTabs(tabs)
         return result.added
     }
@@ -235,12 +253,13 @@ public final class WorkflowStore {
     public func reconcileITermTabs(_ tabs: [DiscoveredTerminalTab]) -> (added: Int, removed: Int) {
         guard settingsStore.terminalTrackingEnabled else { return (0, 0) }
         let liveIds = Set(tabs.map(\.workflowId))
-        // Clean up dismissed memory for tabs that have actually been closed in iTerm2
+        // Clean up dismissed memory for tabs that have actually been closed
         manuallyDismissedTerminalIds = manuallyDismissedTerminalIds.intersection(liveIds)
 
+        let policy = TerminalVisibilityPolicy(settings: settingsStore.settings)
         let result = engine.reconcileDiscoveredTabs(
             tabs,
-            enabledBrand: { [settingsStore] brand in settingsStore.isBrandEnabled(brand) },
+            policy: policy,
             ignoredWorkflowIds: manuallyDismissedTerminalIds,
             now: Date()
         )
@@ -250,6 +269,18 @@ public final class WorkflowStore {
             cancelHoverTasks()
         }
         return result
+    }
+
+    public func focusTerminalTab(for workflow: WorkflowState) {
+        guard settingsStore.enableWindowAutomation,
+              let app = workflow.terminalApp,
+              app.supportsWindowAutomation,
+              let tty = workflow.terminalTTY, !tty.isEmpty else {
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = TerminalWindowInspector.focusTab(app: app, tty: tty)
+        }
     }
 
     public func toggleExpanded() {

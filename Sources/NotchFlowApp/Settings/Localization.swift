@@ -63,7 +63,7 @@ enum L10n {
         return lang == .zhHans ? "\(deltaSeconds / 60)m前" : "\(deltaSeconds / 60)m ago"
     }
 
-    // MARK: - Menu Bar (Simplified)
+    // MARK: - Menu Bar
     static func menuToggleIsland(visible: Bool, lang: AppLanguage) -> String {
         switch (visible, lang) {
         case (true, .zhHans): return "隐藏灵动岛"
@@ -82,19 +82,7 @@ enum L10n {
     }
 
     static func menuSyncTabs(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "同步 iTerm2 现有标签页" : "Sync Open iTerm2 Tabs"
-    }
-
-    static func syncTabsOnLaunchTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "实时同步 iTerm2 标签页生命周期" : "Live Sync iTerm2 Tab Lifecycle"
-    }
-
-    static func syncTabsOnLaunchDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "启动时联动现有标签页，并在新建/关闭 iTerm2 Tab 时自动增删同步" : "Sync open iTerm2 tabs on launch and automatically add or remove tabs as they open or close"
-    }
-
-    static func syncNow(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "立即同步" : "Sync Now"
+        lang == .zhHans ? "同步终端标签页" : "Sync Open Terminal Tabs"
     }
 
     static func menuQuit(_ lang: AppLanguage) -> String {
@@ -108,7 +96,7 @@ enum L10n {
         return active == 0 ? "Idle · Listening" : "\(active) Active · \(running) Running"
     }
 
-    // MARK: - Settings Window Navigation
+    // MARK: - Settings Navigation
     static func settingsWindowTitle(_ lang: AppLanguage) -> String {
         lang == .zhHans ? "NotchFlow 设置" : "NotchFlow Settings"
     }
@@ -118,40 +106,44 @@ enum L10n {
     }
 
     static func sectionGeneral(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "通用" : "General"
+        lang == .zhHans ? "通用与岛外观" : "General"
     }
 
-    static func sectionWorkflow(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "Workflow 集成" : "Workflow"
+    static func sectionTerminalSync(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "终端同步" : "Terminal Sync"
     }
 
-    static func sectionTerminal(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "Terminal 终端任务" : "Terminal Tasks"
+    static func sectionFilters(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "过滤与识别" : "Filters & Apps"
     }
 
-    static func navGroupCore(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "核心配置" : "Core"
+    static func sectionIntegrations(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "接入与 CLI" : "Integrations"
     }
 
-    static func navGroupIntegrations(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "任务接入" : "Integrations"
+    // MARK: - General Section (Concise & Plain-Language)
+    static func generalSystemHeader(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "系统与外观" : "System & Display"
     }
 
-    // MARK: - General Section
+    static func generalInteractionHeader(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "展开与交互" : "Interaction"
+    }
+
     static func launchAtLoginTitle(_ lang: AppLanguage) -> String {
         lang == .zhHans ? "开机自动启动" : "Launch at Login"
     }
 
     static func launchAtLoginDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "登录 macOS 时自动在后台启动 NotchFlow" : "Automatically start NotchFlow when you log in to macOS"
+        lang == .zhHans ? "登录系统后自动在后台运行" : "Start automatically when you log in"
     }
 
     static func launchAtLoginApprovalDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "需要在「系统设置 → 登录项」中允许 NotchFlow 后台运行" : "Allow NotchFlow in System Settings → Login Items to take effect"
+        lang == .zhHans ? "请在「系统设置 → 登录项」中允许运行" : "Approve in System Settings → Login Items"
     }
 
     static func launchAtLoginUnavailableDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "请从 NotchFlow.app 应用包启动以管理开机自启" : "Run from NotchFlow.app bundle to manage Launch at Login"
+        lang == .zhHans ? "需从 NotchFlow.app 启动后配置" : "Requires running from NotchFlow.app"
     }
 
     static func launchAtLoginRequiresApprovalBadge(_ lang: AppLanguage) -> String {
@@ -171,27 +163,23 @@ enum L10n {
     }
 
     static func islandDisplayTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "灵动岛显示" : "Dynamic Island Display"
+        lang == .zhHans ? "显示灵动岛" : "Show Dynamic Island"
     }
 
     static func islandDisplayDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "开启或临时关闭顶部刘海屏展示，避免遮挡其他菜单栏应用" : "Show or temporarily hide the notch overlay to avoid covering menu bar items"
+        lang == .zhHans ? "在顶部刘海处展示实时任务状态" : "Show live task overlay at the notch"
     }
 
     static func globalShortcutTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "全局显隐快捷键" : "Toggle Visibility Shortcut"
+        lang == .zhHans ? "显隐快捷键" : "Toggle Shortcut"
     }
 
     static func globalShortcutDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "任意应用下快速显示或隐藏 NotchFlow 灵动岛" : "Quickly show or hide the NotchFlow island from any app"
-    }
-
-    static func recordShortcut(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "录制快捷键" : "Record Shortcut"
+        lang == .zhHans ? "任意界面快速隐藏或呼出灵动岛" : "Show or hide the island from any app"
     }
 
     static func recordingPrompt(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "请按下组合键..." : "Press keys..."
+        lang == .zhHans ? "按下组合键..." : "Press keys..."
     }
 
     static func resetDefault(_ lang: AppLanguage) -> String {
@@ -199,26 +187,286 @@ enum L10n {
     }
 
     static func languageTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "界面语言 / Language" : "Language / 界面语言"
+        lang == .zhHans ? "界面语言" : "Language"
     }
 
     static func languageDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "即时切换灵动岛与设置页面的中英双语显示" : "Switch UI language between Simplified Chinese and English immediately"
+        lang == .zhHans ? "即时切换中英文界面" : "Switch between Chinese and English"
+    }
+
+    static func autoFocusTitle(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "自动切到运行中任务" : "Auto-Switch to Running"
+    }
+
+    static func autoFocusDesc(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "当前任务结束后自动切到下一个活跃任务" : "Focus the next active task when one finishes"
     }
 
     static func hoverExpandTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "鼠标悬停自动展开" : "Expand on Hover"
+        lang == .zhHans ? "悬停自动展开" : "Expand on Hover"
     }
 
     static func hoverExpandDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "关闭后仅在点击灵动岛时展开详情" : "When off, click the island to expand details"
+        lang == .zhHans ? "关闭后仅点击时展开详情" : "Click to expand when turned off"
     }
 
     static func hoverDelayTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "悬停展开延迟" : "Hover Expand Delay"
+        lang == .zhHans ? "悬停延迟" : "Hover Delay"
     }
 
-    // MARK: - Workflow Section
+    static func retainCompletedTitle(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "结束后保留卡片" : "Keep Finished Cards"
+    }
+
+    static func retainCompletedDesc(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "保留直到手动关闭，关闭后将自动收起" : "Stay visible until dismissed, or auto-hide"
+    }
+
+    static func autoDismissDelayTitle(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "自动收起延迟" : "Auto-Hide Delay"
+    }
+
+    static func historyLimitTitle(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "历史记录上限" : "History Limit"
+    }
+
+    // MARK: - Terminal Sync Section
+    static func terminalTrackingTitle(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "开启终端同步" : "Enable Terminal Sync"
+    }
+
+    static func terminalTrackingDesc(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "实时联动终端标签页与 AI CLI 状态" : "Sync terminal tabs and AI CLI live status"
+    }
+
+    static func syncTabsOnLaunchTitle(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "自动跟随标签页开关" : "Follow Tab Open & Close"
+    }
+
+    static func syncTabsOnLaunchDesc(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "终端打开或关闭标签页时，灵动岛即时同步" : "Add or remove cards immediately as tabs change"
+    }
+
+    static func syncNow(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "立即同步" : "Sync Now"
+    }
+
+    static func syncModeHeader(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "同步模式" : "Sync Mode"
+    }
+
+    static func syncModeTitle(_ mode: TerminalSyncMode, lang: AppLanguage) -> String {
+        switch (mode, lang) {
+        case (.activeTasksOnly, .zhHans): return "仅活跃任务"
+        case (.activeTasksOnly, .en): return "Active Tasks"
+        case (.mirrorAllTabs, .zhHans): return "镜像全部标签"
+        case (.mirrorAllTabs, .en): return "Mirror All Tabs"
+        case (.agentsOnly, .zhHans): return "仅 AI Agent"
+        case (.agentsOnly, .en): return "AI Agents Only"
+        }
+    }
+
+    static func syncModeDesc(_ mode: TerminalSyncMode, lang: AppLanguage) -> String {
+        switch (mode, lang) {
+        case (.activeTasksOnly, .zhHans): return "只显示 AI 会话与超过时长阈值的命令，空闲终端不打扰"
+        case (.activeTasksOnly, .en): return "Show AI sessions and commands above threshold; hide idle shells"
+        case (.mirrorAllTabs, .zhHans): return "1:1 同步所有终端标签页，一切以终端为准"
+        case (.mirrorAllTabs, .en): return "1:1 mirror of every open terminal tab"
+        case (.agentsOnly, .zhHans): return "只显示 Claude / Grok / Pi / Codex 等 AI 会话"
+        case (.agentsOnly, .en): return "Show AI coding sessions only, ignore shell commands"
+        }
+    }
+
+    static func multiWindowHeader(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "多窗口策略" : "Multiple Windows"
+    }
+
+    static func windowAutomationTitle(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "感知窗口与标签顺序" : "Window & Tab Order"
+    }
+
+    static func windowAutomationDesc(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "支持多窗口区分、真实顺序与点击跳转（需授权终端控制）" : "Detect windows, exact tab order, and click-to-jump (Automation permission)"
+    }
+
+    static func multiWindowPolicyTitle(_ policy: MultiWindowPolicy, lang: AppLanguage) -> String {
+        switch (policy, lang) {
+        case (.flattenAll, .zhHans): return "全部平铺"
+        case (.flattenAll, .en): return "Flatten All"
+        case (.focusedWindowOnly, .zhHans): return "仅当前窗口"
+        case (.focusedWindowOnly, .en): return "Focused Window"
+        case (.groupByWindow, .zhHans): return "按窗口分组"
+        case (.groupByWindow, .en): return "Group by Window"
+        }
+    }
+
+    static func multiWindowPolicyDesc(_ policy: MultiWindowPolicy, lang: AppLanguage) -> String {
+        switch (policy, lang) {
+        case (.flattenAll, .zhHans): return "合并展示所有窗口的标签，当前窗口排在前面"
+        case (.flattenAll, .en): return "Show tabs from all windows, frontmost window first"
+        case (.focusedWindowOnly, .zhHans): return "只看当前聚焦窗口；后台待确认提示仍会弹出"
+        case (.focusedWindowOnly, .en): return "Current window only; urgent prompts still surface"
+        case (.groupByWindow, .zhHans): return "顶部按窗口切换，下方仅显示该窗口内的标签"
+        case (.groupByWindow, .en): return "Switch windows at top, then browse tabs inside"
+        }
+    }
+
+    static func terminalsHeader(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "监听的终端应用" : "Terminal Apps"
+    }
+
+    static func terminalInstalledBadge(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "已安装" : "Installed"
+    }
+
+    static func terminalNotInstalledBadge(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "未安装" : "Not Found"
+    }
+
+    static func terminalCapabilityDesc(_ app: TerminalAppKind, lang: AppLanguage) -> String {
+        if app.supportsWindowAutomation {
+            return lang == .zhHans ? "支持标签同步、多窗口感知与点击跳转" : "Tab sync, window detection & click-to-focus"
+        }
+        return lang == .zhHans ? "支持标签同步（按进程树发现）" : "Tab sync via process tree discovery"
+    }
+
+    // MARK: - Filters & Apps Section
+    static func thresholdsHeader(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "短命令过滤" : "Short Command Filter"
+    }
+
+    static func terminalThresholdTitle(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "最短运行时间" : "Min Command Duration"
+    }
+
+    static func terminalThresholdDesc(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "普通命令超过该秒数才显示，避免秒级命令闪烁" : "Ignore commands finishing faster than this"
+    }
+
+    static func agentThresholdTitle(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "命令行 AI 延迟" : "Shell AI Delay"
+    }
+
+    static func agentThresholdDesc(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "Codex / Antigravity 等经 Shell 识别的延迟秒数" : "Delay for shell-detected AI CLIs"
+    }
+
+    static func ignoredCommandsTitle(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "忽略命令列表" : "Ignored Commands"
+    }
+
+    static func ignoredCommandsDesc(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "逗号分隔，匹配前缀的命令不触发渲染（如 ls, cd, git status）" : "Comma-separated prefixes to ignore (e.g. ls, cd, git status)"
+    }
+
+    static func saveAndSyncShell(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "保存并同步 Shell" : "Save & Sync Shell"
+    }
+
+    static func brandsHeader(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "识别程序与图标" : "Recognized Apps & Icons"
+    }
+
+    static func brandDesc(_ brand: BrandKind, lang: AppLanguage) -> String {
+        switch (brand, lang) {
+        case (.claude, .zhHans): return "Claude Code 原生实时事件"
+        case (.claude, .en): return "Claude Code native hooks"
+        case (.grok, .zhHans): return "Grok Build 原生实时事件"
+        case (.grok, .en): return "Grok Build native hooks"
+        case (.pi, .zhHans): return "Pi Agent 原生扩展事件"
+        case (.pi, .en): return "Pi Agent native extension"
+        case (.codex, .zhHans): return "识别 codex 命令进程"
+        case (.codex, .en): return "Detects codex CLI"
+        case (.antigravity, .zhHans): return "识别 antigravity / agy 进程"
+        case (.antigravity, .en): return "Detects antigravity / agy"
+        case (.deepseek, .zhHans): return "识别 deepseek 命令进程"
+        case (.deepseek, .en): return "Detects deepseek CLI"
+        case (.node, .zhHans): return "node / npm / pnpm / bun / vite 等"
+        case (.node, .en): return "node, npm, pnpm, bun, vite, etc."
+        case (.go, .zhHans): return "go / golangci-lint / dlv 等"
+        case (.go, .en): return "go, golangci-lint, dlv"
+        case (.rust, .zhHans): return "cargo / rustc / rustup 等"
+        case (.rust, .en): return "cargo, rustc, rustup"
+        case (.terminal, .zhHans): return "普通终端命令与 Shell 标签"
+        case (.terminal, .en): return "Generic shell tabs & commands"
+        }
+    }
+
+    // MARK: - Integrations & CLI Section
+    static func integrationsBannerTitle(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "一键接入本机环境" : "Connect Local Environment"
+    }
+
+    static func integrationsBannerDesc(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "自动检测已安装的终端与 AI CLI，写入非破坏性 Hook" : "Detect installed terminals and AI CLIs and wire non-destructive hooks"
+    }
+
+    static func installAll(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "检测并接入" : "Scan & Connect"
+    }
+
+    static func rescanHosts(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "重新扫描" : "Rescan"
+    }
+
+    static func autoConnectHooksTitle(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "自动接入原生 Hook" : "Auto-Connect Native Hooks"
+    }
+
+    static func autoConnectHooksDesc(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "启动时自动关联已安装的 Grok / Claude / Pi" : "Automatically wire installed Grok, Claude & Pi"
+    }
+
+    static func hooksHeader(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "Hook 与扩展状态" : "Hooks & Extensions"
+    }
+
+    static func detectedBadge(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "已检测" : "Detected"
+    }
+
+    static func notFoundBadge(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "未安装" : "Not Found"
+    }
+
+    static func installedBadge(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "已接入" : "Connected"
+    }
+
+    static func notInstalledBadge(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "未接入" : "Off"
+    }
+
+    static func targetTitle(_ target: IntegrationTarget, lang: AppLanguage) -> String {
+        switch (target, lang) {
+        case (.iterm2Zsh, .zhHans): return "Zsh Shell Hook（多终端）"
+        case (.iterm2Zsh, .en): return "Zsh Shell Hook (Multi-Terminal)"
+        case (.grok, .zhHans): return "Grok Build 原生 Hook"
+        case (.grok, .en): return "Grok Build Native Hook"
+        case (.claude, .zhHans): return "Claude Code 原生 Hook"
+        case (.claude, .en): return "Claude Code Native Hook"
+        case (.pi, .zhHans): return "Pi Agent 原生扩展"
+        case (.pi, .en): return "Pi Agent Native Extension"
+        }
+    }
+
+    static func targetDesc(_ target: IntegrationTarget, lang: AppLanguage) -> String {
+        switch (target, lang) {
+        case (.iterm2Zsh, .zhHans): return "~/.zshrc · 捕获命令起止与退出码"
+        case (.iterm2Zsh, .en): return "~/.zshrc · Captures command start, finish & exit code"
+        case (.grok, .zhHans): return "~/.grok/hooks/notchflow.json · 实时工具与审批状态"
+        case (.grok, .en): return "~/.grok/hooks/notchflow.json · Live tools & prompts"
+        case (.claude, .zhHans): return "~/.claude/settings.json · 实时工具与审批状态"
+        case (.claude, .en): return "~/.claude/settings.json · Live tools & prompts"
+        case (.pi, .zhHans): return "~/.pi/agent/extensions/notchflow.ts · 实时对话与弹窗"
+        case (.pi, .en): return "~/.pi/agent/extensions/notchflow.ts · Live turns & prompts"
+        }
+    }
+
+    static func protocolHeader(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "CLI 与本地协议" : "CLI & Local Protocol"
+    }
+
     static func socketStatusTitle(_ lang: AppLanguage) -> String {
         lang == .zhHans ? "Unix Socket IPC" : "Unix Socket IPC"
     }
@@ -232,170 +480,10 @@ enum L10n {
     }
 
     static func cliBinaryTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "命令行工具 (~/.local/bin/notchflow)" : "CLI Binary (~/.local/bin/notchflow)"
+        lang == .zhHans ? "命令行工具" : "CLI Binary"
     }
 
     static func installCLILink(_ lang: AppLanguage) -> String {
         lang == .zhHans ? "同步链接" : "Sync Link"
-    }
-
-    static func retainCompletedTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "任务结束后保留展示" : "Keep Completed Workflows"
-    }
-
-    static func retainCompletedDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "开启后完成/失败状态会留在灵动岛直到手动关闭；关闭后按倒计时自动收起" : "Retain terminal states until manually dismissed, or auto-dismiss after timeout"
-    }
-
-    static func autoDismissDelayTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "自动收起延迟" : "Auto-Dismiss Delay"
-    }
-
-    static func historyLimitTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "历史记录上限" : "Recent History Limit"
-    }
-
-    static func protocolHeader(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "协议与接入示例" : "Protocol & Quick Usage"
-    }
-
-    static func behaviorHeader(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "展示与留存策略" : "Retention & Behavior"
-    }
-
-    // MARK: - Terminal Section
-    static func terminalTrackingTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "启用终端与 AI CLI 联动" : "Enable Terminal & AI CLI Tracking"
-    }
-
-    static func terminalTrackingDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "关闭后将暂停接收 iTerm2 与原生 Agent Hook 任务更新" : "Pause syncing live tasks from iTerm2 and native AI CLI hooks when off"
-    }
-
-    static func terminalBannerTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "iTerm2 实时终端与 AI CLI 联动" : "iTerm2 Live Terminal & AI CLI Sync"
-    }
-
-    static func terminalBannerDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "仅在 iTerm2 内生效，实时同步终端命令与原生 Agent Hook 的当前执行内容" : "Scoped to iTerm2 only. Syncs running commands and native agent hooks directly"
-    }
-
-    static func installAll(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "检测并接入" : "Scan & Connect"
-    }
-
-    static func rescanHosts(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "重新扫描" : "Rescan"
-    }
-
-    static func autoFocusTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "多任务自动切换到执行中" : "Auto-Switch to Running Task"
-    }
-
-    static func autoFocusDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "当前任务结束后或有新任务开始执行时，自动切换渲染执行中的任务" : "Automatically focus the running task when current finishes or another starts"
-    }
-
-    static func autoConnectHooksTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "自动检测并关联原生 Hook" : "Auto-Detect & Connect Native Hooks"
-    }
-
-    static func autoConnectHooksDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "启动或打开设置时自动扫描本机已安装的 Grok / Claude / Pi 并写入原生 Hook" : "Automatically detect installed Grok, Claude, and Pi CLIs and connect native hooks"
-    }
-
-    static func detectedBadge(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "已检测" : "Detected"
-    }
-
-    static func notFoundBadge(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "未安装" : "Not Found"
-    }
-
-    static func hooksHeader(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "集成接入层" : "Integration Layers"
-    }
-
-    static func brandsHeader(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "识别程序与品牌图标" : "Recognized Programs & Brand Icons"
-    }
-
-    static func thresholdsHeader(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "触发阈值与过滤" : "Thresholds & Filtering"
-    }
-
-    static func terminalThresholdTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "普通命令 / Node 最小耗时阈值" : "General / Node Min Duration"
-    }
-
-    static func terminalThresholdDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "仅当进程运行超过设定秒数后才弹出灵动岛，过滤瞬时短命令" : "Only display commands running longer than this threshold"
-    }
-
-    static func agentThresholdTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "AI CLI (Codex / Pi / Antigravity) 阈值" : "AI CLI (Codex / Pi / Antigravity) Threshold"
-    }
-
-    static func applyThreshold(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "同步到 ~/.zshrc" : "Sync to ~/.zshrc"
-    }
-
-    static func installedBadge(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "已接入" : "Connected"
-    }
-
-    static func notInstalledBadge(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "未接入" : "Off"
-    }
-
-    static func targetTitle(_ target: IntegrationTarget, lang: AppLanguage) -> String {
-        switch (target, lang) {
-        case (.iterm2Zsh, .zhHans): return "iTerm2 Zsh Shell Hook"
-        case (.iterm2Zsh, .en): return "iTerm2 Zsh Shell Hook"
-        case (.grok, .zhHans): return "Grok Build CLI 原生 Hook"
-        case (.grok, .en): return "Grok Build CLI Native Hook"
-        case (.claude, .zhHans): return "Claude Code 原生 Hook"
-        case (.claude, .en): return "Claude Code Native Hook"
-        case (.pi, .zhHans): return "Pi Agent 原生扩展"
-        case (.pi, .en): return "Pi Agent Native Extension"
-        }
-    }
-
-    static func targetDesc(_ target: IntegrationTarget, lang: AppLanguage) -> String {
-        switch (target, lang) {
-        case (.iterm2Zsh, .zhHans): return "~/.zshrc 仅 iTerm2 激活，覆盖 Node / Codex / Antigravity / Go / Rust"
-        case (.iterm2Zsh, .en): return "Scoped to iTerm2 in ~/.zshrc for Node, Codex, Antigravity, Go, Rust"
-        case (.grok, .zhHans): return "~/.grok/hooks/notchflow.json · 原生实时同步工具调用与多轮会话"
-        case (.grok, .en): return "~/.grok/hooks/notchflow.json · Native live tool & session sync"
-        case (.claude, .zhHans): return "~/.claude/settings.json · 原生实时同步 PreToolUse / PostToolUse / Stop"
-        case (.claude, .en): return "~/.claude/settings.json · Native PreToolUse / PostToolUse / Stop sync"
-        case (.pi, .zhHans): return "~/.pi/agent/extensions/notchflow.ts · 原生同步 input / tool_execution / settled"
-        case (.pi, .en): return "~/.pi/agent/extensions/notchflow.ts · Native input / tool_execution / settled sync"
-        }
-    }
-
-    static func brandDesc(_ brand: BrandKind, lang: AppLanguage) -> String {
-        switch (brand, lang) {
-        case (.claude, .zhHans): return "通过 Claude Code 原生 Hook 同步实时工具调用"
-        case (.claude, .en): return "Synced via Claude Code native hooks"
-        case (.grok, .zhHans): return "通过 Grok Build 原生 Hook 同步实时工具调用"
-        case (.grok, .en): return "Synced via Grok Build native hooks"
-        case (.codex, .zhHans): return "通过 iTerm2 Zsh 自动识别 codex 命令进程"
-        case (.codex, .en): return "Auto-detected in iTerm2 Zsh for codex commands"
-        case (.antigravity, .zhHans): return "通过 iTerm2 Zsh 自动识别 antigravity / agy 进程"
-        case (.antigravity, .en): return "Auto-detected in iTerm2 Zsh for antigravity / agy"
-        case (.pi, .zhHans): return "通过 Pi 原生扩展 (~/.pi/agent/extensions) 实时同步工具调用"
-        case (.pi, .en): return "Synced via Pi native extension (~/.pi/agent/extensions)"
-        case (.deepseek, .zhHans): return "通过 iTerm2 Zsh 自动识别 deepseek 命令进程"
-        case (.deepseek, .en): return "Auto-detected in iTerm2 Zsh for deepseek commands"
-        case (.node, .zhHans): return "识别 node / npm / pnpm / yarn / vite / next / bun 等进程"
-        case (.node, .en): return "Detects node, npm, pnpm, yarn, vite, next, bun, etc."
-        case (.go, .zhHans): return "识别 go / golangci-lint / dlv 等 Go 编译与测试进程"
-        case (.go, .en): return "Detects go, golangci-lint, dlv processes"
-        case (.rust, .zhHans): return "识别 cargo / rustc / rustup 等 Rust 构建进程"
-        case (.rust, .en): return "Detects cargo, rustc, rustup processes"
-        case (.terminal, .zhHans): return "纯终端通用 Shell（默认关闭，避免日常 ls/git 等干扰）"
-        case (.terminal, .en): return "Generic bare shell tabs (off by default to avoid noise)"
-        }
     }
 }

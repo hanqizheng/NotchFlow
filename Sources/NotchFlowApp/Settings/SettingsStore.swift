@@ -70,6 +70,49 @@ public final class SettingsStore {
         }
     }
 
+    public var terminalSyncMode: TerminalSyncMode {
+        get { settings.terminalSyncMode }
+        set {
+            guard settings.terminalSyncMode != newValue else { return }
+            settings.terminalSyncMode = newValue
+            persist()
+            onTerminalSyncSettingsChanged?()
+        }
+    }
+
+    public var multiWindowPolicy: MultiWindowPolicy {
+        get { settings.multiWindowPolicy }
+        set {
+            guard settings.multiWindowPolicy != newValue else { return }
+            settings.multiWindowPolicy = newValue
+            persist()
+            onTerminalSyncSettingsChanged?()
+        }
+    }
+
+    public var enableWindowAutomation: Bool {
+        get { settings.enableWindowAutomation }
+        set {
+            guard settings.enableWindowAutomation != newValue else { return }
+            settings.enableWindowAutomation = newValue
+            persist()
+            onTerminalSyncSettingsChanged?()
+        }
+    }
+
+    public var ignoredCommands: [String] {
+        get { settings.ignoredCommands }
+        set {
+            settings.ignoredCommands = newValue
+            persist()
+            onTerminalSyncSettingsChanged?()
+        }
+    }
+
+    public func resetIgnoredCommands() {
+        ignoredCommands = NotchFlowSettings.defaultIgnoredCommands
+    }
+
     public var retainCompletedWorkflows: Bool {
         get { settings.retainCompletedWorkflows }
         set {
@@ -124,6 +167,7 @@ public final class SettingsStore {
         set {
             settings.terminalDurationThresholdSeconds = max(0, newValue)
             persist()
+            onTerminalSyncSettingsChanged?()
         }
     }
 
@@ -132,6 +176,7 @@ public final class SettingsStore {
         set {
             settings.agentDurationThresholdSeconds = max(0, newValue)
             persist()
+            onTerminalSyncSettingsChanged?()
         }
     }
 
@@ -141,6 +186,16 @@ public final class SettingsStore {
 
     public func setBrand(_ brand: BrandKind, enabled: Bool) {
         settings.setBrand(brand, enabled: enabled)
+        persist()
+        onTerminalSyncSettingsChanged?()
+    }
+
+    public func isTerminalEnabled(_ terminal: TerminalAppKind) -> Bool {
+        settings.isTerminalEnabled(terminal)
+    }
+
+    public func setTerminal(_ terminal: TerminalAppKind, enabled: Bool) {
+        settings.setTerminal(terminal, enabled: enabled)
         persist()
         onTerminalSyncSettingsChanged?()
     }

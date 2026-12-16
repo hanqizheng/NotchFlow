@@ -208,7 +208,12 @@ struct NotchFlowCLI {
             let saved = SettingsRepository.load()
             let threshold = parsed.options["threshold"].flatMap(Int.init) ?? saved.terminalDurationThresholdSeconds
             let agentThreshold = parsed.options["agent-threshold"].flatMap(Int.init) ?? saved.agentDurationThresholdSeconds
-            print(ZshHookGenerator.script(thresholdSeconds: threshold, agentThresholdSeconds: agentThreshold))
+            print(ZshHookGenerator.script(
+                thresholdSeconds: threshold,
+                agentThresholdSeconds: agentThreshold,
+                enabledTerminals: saved.enabledTerminalSet,
+                ignoredCommands: saved.ignoredCommands
+            ))
 
         case "hook-bridge":
             let rawBrand = parsed.positionals.first ?? "grok"

@@ -27,7 +27,7 @@ NotchFlow 将 MacBook Pro 物理刘海变成一条极简、近零开销（稳态
 ## 两种核心模式
 
 ### 1. 实时 AI CLI 与终端模式（`activity`）
-内置 **Grok Build CLI**、**Claude Code**、**Pi Agent** 原生生命周期 Hook，联动 **iTerm2** 标签页生命周期，并自动识别 **Codex**、**Antigravity**、**DeepSeek**、**Node.js**、**Go**、**Rust**。自动同步真实会话标题、实时工具调用、单轮耗时及等待用户交互状态。
+内置 **Grok Build CLI**、**Claude Code**、**Pi Agent** 原生生命周期 Hook，支持多终端标签页同步（**iTerm2**、**Terminal**、**Ghostty**、**WezTerm**、**Kitty**、**Warp**）、三档同步模式（仅活跃任务 / 镜像全部标签 / 仅 AI Agent）、多窗口分组与点击跳转、自定义命令过滤，并自动识别 **Codex**、**Antigravity**、**DeepSeek**、**Node.js**、**Go**、**Rust**。自动同步真实会话标题、实时工具调用、单轮耗时及等待用户交互状态。
 
 <div align="center">
   <img src="assets/mode-activity.gif" alt="NotchFlow 实时 AI CLI 与终端模式" width="680" />
