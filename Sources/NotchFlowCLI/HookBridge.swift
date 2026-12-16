@@ -95,7 +95,7 @@ enum HookBridge {
                 ?? brand.displayName
 
             let currentActionText = (trimmedPrompt?.isEmpty == false)
-                ? shortText(trimmedPrompt!, limit: 36)
+                ? shortText(trimmedPrompt!, limit: 64)
                 : title
             let def = WorkflowDefinition(
                 id: state.workflowId,
@@ -107,7 +107,7 @@ enum HookBridge {
                 accentColor: brand.defaultAccentHex,
                 autoDismissSeconds: nil,
                 currentAction: currentActionText,
-                currentDetail: (trimmedPrompt != nil && trimmedPrompt != currentActionText) ? shortText(trimmedPrompt!, limit: 64) : nil,
+                currentDetail: nil,
                 steps: []
             )
             push(.start(workflow: def))

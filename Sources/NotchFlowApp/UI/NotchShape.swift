@@ -116,6 +116,7 @@ public struct UnifiedWindowTrayShape: Shape {
         let yMid = rect.minY + tabBarHeight
         let yBot = rect.maxY
 
+        // Two-pass interpolation: avoid degenerate paths when left/right edges cross or touch.
         let minTabW: CGFloat = 24
         let tMin = max(x0, min(activeTabMinX, x1 - minTabW))
         let tMax = max(tMin + minTabW, min(activeTabMaxX, x1))
@@ -124,6 +125,7 @@ public struct UnifiedWindowTrayShape: Shape {
         let bodyR = min(trayCornerRadius, (x1 - x0) / 2, (yBot - yMid) / 2)
         let maxEarR = min(earRadius, max(0, tabBarHeight - topR))
 
+        // Smooth continuous ramp for ears & corners so sliding across x0/x1 never snaps or jitters.
         let leftGap = max(0, tMin - x0)
         let leftScale = min(1.0, leftGap / max(1.0, bodyR + maxEarR))
         let leftEarR = maxEarR * leftScale
@@ -139,27 +141,17 @@ public struct UnifiedWindowTrayShape: Shape {
         // Start at bottom-left corner's vertical entry
         path.move(to: CGPoint(x: x0, y: yBot - bodyR))
 
-        // Left wall up to tray top-left corner
+        // Always emit the same segment topology so Core Animation / SwiftUI path interpolation stays silky.
         path.addLine(to: CGPoint(x: x0, y: yMid + tlR))
-
-        if tlR > 0.01 {
-            path.addQuadCurve(
-                to: CGPoint(x: x0 + tlR, y: yMid),
-                control: CGPoint(x: x0, y: yMid)
-            )
-        }
-
-        // Tray top edge leading to left concave ear of the active window tab
-        if tMin - leftEarR > x0 + tlR + 0.01 {
-            path.addLine(to: CGPoint(x: tMin - leftEarR, y: yMid))
-        }
-
-        if leftEarR > 0.01 {
-            path.addQuadCurve(
-                to: CGPoint(x: tMin, y: yMid - leftEarR),
-                control: CGPoint(x: tMin, y: yMid)
-            )
-        }
+        path.addQuadCurve(
+            to: CGPoint(x: x0 + tlR, y: yMid),
+            control: CGPoint(x: x0, y: yMid)
+        )
+        path.addLine(to: CGPoint(x: max(x0 + tlR, tMin - leftEarR), y: yMid))
+        path.addQuadCurve(
+            to: CGPoint(x: tMin, y: yMid - leftEarR),
+            control: CGPoint(x: tMin, y: yMid)
+        )
 
         // Active tab left wall -> top-left convex corner
         path.addLine(to: CGPoint(x: tMin, y: yTop + topR))
@@ -177,23 +169,17 @@ public struct UnifiedWindowTrayShape: Shape {
 
         // Active tab right wall -> right concave ear flowing into tray top edge
         path.addLine(to: CGPoint(x: tMax, y: yMid - rightEarR))
-        if rightEarR > 0.01 {
-            path.addQuadCurve(
-                to: CGPoint(x: tMax + rightEarR, y: yMid),
-                control: CGPoint(x: tMax, y: yMid)
-            )
-        }
+        path.addQuadCurve(
+            to: CGPoint(x: tMax + rightEarR, y: yMid),
+            control: CGPoint(x: tMax, y: yMid)
+        )
 
         // Tray top edge -> top-right convex corner
-        if x1 - trR > tMax + rightEarR + 0.01 {
-            path.addLine(to: CGPoint(x: x1 - trR, y: yMid))
-        }
-        if trR > 0.01 {
-            path.addQuadCurve(
-                to: CGPoint(x: x1, y: yMid + trR),
-                control: CGPoint(x: x1, y: yMid)
-            )
-        }
+        path.addLine(to: CGPoint(x: max(tMax + rightEarR, x1 - trR), y: yMid))
+        path.addQuadCurve(
+            to: CGPoint(x: x1, y: yMid + trR),
+            control: CGPoint(x: x1, y: yMid)
+        )
 
         // Right wall down to bottom-right corner
         path.addLine(to: CGPoint(x: x1, y: yBot - bodyR))

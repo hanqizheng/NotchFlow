@@ -67,17 +67,12 @@ struct NotchIslandView: View {
                             windowAutomationEnabled: store.settingsStore.enableWindowAutomation,
                             hideShortcutLabel: store.settingsStore.toggleShortcut.displayLabel,
                             onSelectWorkflow: { id in
-                                withAnimation(stateSpring) {
+                                withAnimation(.spring(response: 0.26, dampingFraction: 0.96)) {
                                     store.select(workflowId: id)
                                 }
                             },
                             onFocusTerminalTab: { wf in
                                 store.focusTerminalTab(for: wf)
-                            },
-                            onDismissWorkflow: { id in
-                                withAnimation(stateSpring) {
-                                    store.dismiss(workflowId: id)
-                                }
                             },
                             onHideIsland: {
                                 withAnimation(stateSpring) {

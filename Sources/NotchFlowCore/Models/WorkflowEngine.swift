@@ -468,6 +468,7 @@ public struct WorkflowEngine: Sendable, Equatable {
             }
         }
 
+        reconcileSelection()
         return (added, removed)
     }
 
@@ -526,6 +527,10 @@ public struct WorkflowEngine: Sendable, Equatable {
     public mutating func select(workflowId: String) {
         guard activeWorkflows.contains(where: { $0.id == workflowId }) else { return }
         selectedWorkflowId = workflowId
+    }
+
+    public mutating func ensureValidSelection() {
+        reconcileSelection()
     }
 
     public mutating func dismissCompleted() {

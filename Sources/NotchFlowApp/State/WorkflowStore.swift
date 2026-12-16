@@ -285,6 +285,7 @@ public final class WorkflowStore {
 
     public func toggleExpanded() {
         guard primaryWorkflow != nil else { return }
+        engine.ensureValidSelection()
         cancelHoverTasks()
         isExpanded.toggle()
     }
@@ -315,6 +316,7 @@ public final class WorkflowStore {
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 guard !Task.isCancelled else { return }
                 if let self, self.isHovered, self.settingsStore.islandEnabled, self.primaryWorkflow != nil {
+                    self.engine.ensureValidSelection()
                     self.isExpanded = true
                 }
             }

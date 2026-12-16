@@ -396,14 +396,17 @@ public enum TerminalSessionDiscovery {
             discovered.append(tab)
         }
 
-        // Order tabs by focused window first, then window index, then tab index, then tty
+        // Order tabs by stable windowId first (prevents W1/W2 swapping horizontally when focus shifts),
+        // then tabIndex, then tty.
         return discovered.sorted { lhs, rhs in
-            if lhs.isInFocusedWindow != rhs.isInFocusedWindow {
-                return lhs.isInFocusedWindow && !rhs.isInFocusedWindow
+            let lApp = lhs.terminalApp.rawValue
+            let rApp = rhs.terminalApp.rawValue
+            if lApp != rApp { return lApp < rApp }
+            let lWin = lhs.windowId ?? ""
+            let rWin = rhs.windowId ?? ""
+            if lWin != rWin {
+                return lWin.localizedStandardCompare(rWin) == .orderedAscending
             }
-            let lw = lhs.windowIndex ?? Int.max
-            let rw = rhs.windowIndex ?? Int.max
-            if lw != rw { return lw < rw }
             let lt = lhs.tabIndex ?? Int.max
             let rt = rhs.tabIndex ?? Int.max
             if lt != rt { return lt < rt }

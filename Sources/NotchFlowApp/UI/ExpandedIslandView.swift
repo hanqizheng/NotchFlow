@@ -2,9 +2,9 @@ import AppKit
 import NotchFlowCore
 import SwiftUI
 
-private struct WindowTabFramesKey: PreferenceKey {
-    static let defaultValue: [String: CGRect] = [:]
-    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+private struct WindowTabAnchorKey: PreferenceKey {
+    static let defaultValue: [String: Anchor<CGRect>] = [:]
+    static func reduce(value: inout [String: Anchor<CGRect>], nextValue: () -> [String: Anchor<CGRect>]) {
         value.merge(nextValue(), uniquingKeysWith: { _, new in new })
     }
 }
@@ -20,14 +20,15 @@ struct ExpandedIslandView: View {
     let hideShortcutLabel: String
     let onSelectWorkflow: (String) -> Void
     let onFocusTerminalTab: (WorkflowState) -> Void
-    let onDismissWorkflow: (String) -> Void
     let onHideIsland: () -> Void
     let onCollapse: () -> Void
 
     @State private var showOverflowList = false
+    @State private var showWindowOverflowList = false
     @State private var isTitleHovered = false
-    @State private var windowTabFrames: [String: CGRect] = [:]
     @State private var hoveredWindowId: String?
+
+    private static let windowOverflowAnchorId = "__window_overflow__"
 
     private struct WindowGroup: Identifiable {
         let id: String
@@ -63,14 +64,12 @@ struct ExpandedIslandView: View {
         let distinctApps = Set(allWorkflows.compactMap(\.terminalApp))
         let multiApps = distinctApps.count > 1
 
-        return order.compactMap { key in
+        return order.enumerated().compactMap { idx, key in
             guard let items = buckets[key], let first = items.first else { return nil }
-            let wIdx = first.terminalWindowIndex
+            let stableNum = idx + 1
             let prefix: String
-            if let app = first.terminalApp, let wIdx {
-                prefix = multiApps ? "\(app.displayName) W\(wIdx)" : "W\(wIdx)"
-            } else if let app = first.terminalApp {
-                prefix = app.displayName
+            if let app = first.terminalApp {
+                prefix = multiApps ? "\(app.displayName) W\(stableNum)" : "W\(stableNum)"
             } else {
                 prefix = language == .zhHans ? "其他" : "Other"
             }
@@ -83,19 +82,35 @@ struct ExpandedIslandView: View {
             }.first
             let label: String
             if let contextName, !contextName.isEmpty {
-                let shortCtx = contextName.count > 14 ? String(contextName.prefix(13)) + "…" : contextName
+                let shortCtx = contextName.count > 10 ? String(contextName.prefix(9)) + "…" : contextName
                 label = "\(prefix) · \(shortCtx)"
             } else {
                 label = prefix
             }
             return WindowGroup(
                 id: key,
-                windowIndex: wIdx,
+                windowIndex: stableNum,
                 terminalApp: first.terminalApp,
                 label: label,
                 items: items
             )
         }
+    }
+
+    private var displayedWindowGroups: [WindowGroup] {
+        let maxVisible = 3
+        guard windowGroups.count > maxVisible else { return windowGroups }
+        var visible = Array(windowGroups.prefix(maxVisible))
+        if !visible.contains(where: { $0.id == resolvedActiveWindowKey }),
+           let active = windowGroups.first(where: { $0.id == resolvedActiveWindowKey }) {
+            visible[maxVisible - 1] = active
+        }
+        return visible
+    }
+
+    private var overflowWindowGroups: [WindowGroup] {
+        let shownIds = Set(displayedWindowGroups.map(\.id))
+        return windowGroups.filter { !shownIds.contains($0.id) }
     }
 
     private var hasMultipleWindows: Bool {
@@ -111,9 +126,25 @@ struct ExpandedIslandView: View {
         workflow.terminalWindowId ?? "other"
     }
 
+    /// Always resolves to a real group ID present in `windowGroups` so the active window tab and tray highlight never disappear.
+    private var resolvedActiveWindowKey: String {
+        if windowGroups.contains(where: { $0.id == activeWindowKey }) {
+            return activeWindowKey
+        }
+        return windowGroups.first?.id ?? activeWindowKey
+    }
+
     private var scopedWorkflows: [WorkflowState] {
         guard isTwoLevelWindowMode else { return allWorkflows }
-        return windowGroups.first(where: { $0.id == activeWindowKey })?.items ?? allWorkflows
+        return windowGroups.first(where: { $0.id == resolvedActiveWindowKey })?.items ?? allWorkflows
+    }
+
+    /// Guaranteed active workflow ID within `scopedWorkflows` so a tab is always highlighted in expanded mode.
+    private var activeTabWorkflowId: String {
+        if scopedWorkflows.contains(where: { $0.id == workflow.id }) {
+            return workflow.id
+        }
+        return scopedWorkflows.first?.id ?? workflow.id
     }
 
     private var canJumpToTerminal: Bool {
@@ -174,6 +205,12 @@ struct ExpandedIslandView: View {
             }
             .onChange(of: activeWindowKey) { _, _ in
                 showOverflowList = false
+                showWindowOverflowList = false
+            }
+            .onChange(of: windowGroups.count) { _, newCount in
+                if newCount <= 3 {
+                    showWindowOverflowList = false
+                }
             }
         }
     }
@@ -182,24 +219,29 @@ struct ExpandedIslandView: View {
 
     private func unifiedWindowTray(now: Date) -> some View {
         let tabBarHeight: CGFloat = 26
-        let activeRect = windowTabFrames[activeWindowKey]
-            ?? windowTabFrames[windowGroups.first?.id ?? ""]
-            ?? CGRect(x: 0, y: 0, width: 120, height: tabBarHeight)
+        let visibleWindows = displayedWindowGroups
+        let hiddenWindows = overflowWindowGroups
+        let activeWinKey = resolvedActiveWindowKey
+        let isWindowOverflowOpen = showWindowOverflowList && !hiddenWindows.isEmpty
+        let activeTrayKey = isWindowOverflowOpen ? Self.windowOverflowAnchorId : activeWinKey
+        let windowTabMaxWidth: CGFloat = hiddenWindows.isEmpty ? 132 : 114
 
         return VStack(alignment: .leading, spacing: 0) {
-            // Top window folder-tab row (active window tab is carved out of the unified tray background)
-            HStack(spacing: 4) {
+            // Top window folder-tab row (capped at 3 visible windows + overflow trigger so it never clips off-screen)
+            HStack(spacing: 2) {
                 HStack(spacing: 2) {
-                    ForEach(windowGroups) { group in
-                        let isSelected = group.id == activeWindowKey
+                    ForEach(visibleWindows) { group in
+                        let isWindowActive = group.id == activeWinKey
+                        let isTrayTabActive = group.id == activeTrayKey
                         let isHovered = hoveredWindowId == group.id
                         Button {
-                            guard !isSelected else { return }
-                            let target = group.items.first(where: { $0.status.needsUserAttention })
-                                ?? group.items.first(where: { !$0.status.isTerminal })
-                                ?? group.items.first
-                            if let target {
-                                onSelectWorkflow(target.id)
+                            if isWindowOverflowOpen {
+                                withAnimation(.spring(response: 0.26, dampingFraction: 0.96)) {
+                                    showWindowOverflowList = false
+                                }
+                            }
+                            if !isWindowActive {
+                                selectWindowGroup(group)
                             }
                         } label: {
                             HStack(spacing: 5) {
@@ -208,36 +250,70 @@ struct ExpandedIslandView: View {
                                     .frame(width: 5.5, height: 5.5)
 
                                 Text(group.label)
-                                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                                    .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(
-                                        isSelected
+                                        isTrayTabActive
                                             ? .white
-                                            : .white.opacity(isHovered ? 0.78 : 0.48)
+                                            : (isWindowActive
+                                                ? .white.opacity(isHovered ? 0.85 : 0.70)
+                                                : .white.opacity(isHovered ? 0.78 : 0.48))
                                     )
                                     .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .layoutPriority(1)
 
                                 Text("\(group.items.count)")
                                     .font(.system(size: 10, weight: .semibold, design: .rounded))
                                     .monospacedDigit()
-                                    .foregroundStyle(isSelected ? .white.opacity(0.65) : .white.opacity(0.30))
+                                    .foregroundStyle(isTrayTabActive ? .white.opacity(0.65) : .white.opacity(0.30))
+                                    .fixedSize()
                             }
-                            .padding(.horizontal, 11)
+                            .padding(.horizontal, 9)
+                            .frame(maxWidth: windowTabMaxWidth, alignment: .leading)
                             .frame(height: tabBarHeight)
                             .contentShape(Rectangle())
-                            .background(
-                                GeometryReader { geo in
-                                    Color.clear.preference(
-                                        key: WindowTabFramesKey.self,
-                                        value: [group.id: geo.frame(in: .named("unifiedWindowTray"))]
-                                    )
-                                }
-                            )
+                            .anchorPreference(key: WindowTabAnchorKey.self, value: .bounds) { [group.id: $0] }
                         }
                         .buttonStyle(.plain)
-                        .fixedSize()
                         .onHover { hovering in
                             hoveredWindowId = hovering ? group.id : (hoveredWindowId == group.id ? nil : hoveredWindowId)
                         }
+                    }
+                }
+
+                if !hiddenWindows.isEmpty {
+                    let isOverflowHovered = hoveredWindowId == Self.windowOverflowAnchorId
+                    Button {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.96)) {
+                            showWindowOverflowList.toggle()
+                            if showWindowOverflowList {
+                                showOverflowList = false
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("+\(hiddenWindows.count)")
+                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                .monospacedDigit()
+                            Image(systemName: isWindowOverflowOpen ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 8, weight: .bold))
+                        }
+                        .foregroundStyle(
+                            isWindowOverflowOpen
+                                ? .white
+                                : .white.opacity(isOverflowHovered ? 0.82 : 0.54)
+                        )
+                        .padding(.horizontal, 9)
+                        .frame(height: tabBarHeight)
+                        .contentShape(Rectangle())
+                        .anchorPreference(key: WindowTabAnchorKey.self, value: .bounds) { [Self.windowOverflowAnchorId: $0] }
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .onHover { hovering in
+                        hoveredWindowId = hovering
+                            ? Self.windowOverflowAnchorId
+                            : (hoveredWindowId == Self.windowOverflowAnchorId ? nil : hoveredWindowId)
                     }
                 }
 
@@ -252,58 +328,96 @@ struct ExpandedIslandView: View {
             }
             .frame(height: tabBarHeight)
 
-            // Seamless tab tray body joined to the active window tab via concave ears
+            // Seamless tray body joined to the active folder tab (window or +N overflow) via concave ears
             VStack(alignment: .leading, spacing: 4) {
-                topTabStrip(now: now, showHideButton: false, embeddedInTray: true)
+                if isWindowOverflowOpen {
+                    windowOverflowGrid(hiddenWindows)
+                } else {
+                    topTabStrip(now: now, showHideButton: false, embeddedInTray: true)
 
-                if showOverflowList && scopedWorkflows.count > 3 {
-                    overflowTabGrid(now: now, embeddedInTray: true)
-                        .clipped()
-                        .transition(.opacity)
+                    if showOverflowList && scopedWorkflows.count > 3 {
+                        overflowTabGrid(now: now, embeddedInTray: true)
+                            .clipped()
+                            .transition(.opacity)
+                    }
                 }
             }
             .padding(4)
-        }
-        .coordinateSpace(name: "unifiedWindowTray")
-        .onAppear {
-            // Re-measure cleanly on every fresh expand so no stale transition geometry persists.
-            windowTabFrames = [:]
-        }
-        .onChange(of: windowGroups.map(\.id)) { _, ids in
-            windowTabFrames = windowTabFrames.filter { ids.contains($0.key) }
-        }
-        .onPreferenceChange(WindowTabFramesKey.self) { frames in
-            guard !frames.isEmpty, frames != windowTabFrames else { return }
-            if windowTabFrames.isEmpty {
-                // Apply initial measured tab frames immediately without animating from the fallback rect.
-                var tx = Transaction()
-                tx.disablesAnimations = true
-                withTransaction(tx) {
-                    windowTabFrames = frames
-                }
-            } else {
-                windowTabFrames = frames
+            .transaction { tx in
+                // Keep inner tray swap crisp without horizontal slide/jitter when switching windows or +N.
+                tx.animation = nil
             }
         }
-        .background(
-            UnifiedWindowTrayShape(
-                tabBarHeight: tabBarHeight,
-                activeTabMinX: activeRect.minX,
-                activeTabMaxX: activeRect.maxX,
-                topTabRadius: 9,
-                earRadius: 9,
-                trayCornerRadius: 11
-            )
-            .fill(Color.white.opacity(0.085))
-            .animation(
-                windowTabFrames.isEmpty ? nil : .spring(response: 0.28, dampingFraction: 0.92),
-                value: activeRect.minX
-            )
-            .animation(
-                windowTabFrames.isEmpty ? nil : .spring(response: 0.28, dampingFraction: 0.92),
-                value: activeRect.maxX
-            )
-        )
+        .backgroundPreferenceValue(WindowTabAnchorKey.self) { anchors in
+            GeometryReader { proxy in
+                let activeRect: CGRect? = {
+                    guard let anchor = anchors[activeTrayKey]
+                        ?? anchors[activeWinKey]
+                        ?? visibleWindows.first.flatMap({ anchors[$0.id] }) else {
+                        return nil
+                    }
+                    return proxy[anchor]
+                }()
+                if let activeRect {
+                    UnifiedWindowTrayShape(
+                        tabBarHeight: tabBarHeight,
+                        activeTabMinX: activeRect.minX,
+                        activeTabMaxX: activeRect.maxX,
+                        topTabRadius: 9,
+                        earRadius: 9,
+                        trayCornerRadius: 11
+                    )
+                    .fill(Color.white.opacity(0.085))
+                }
+            }
+            .allowsHitTesting(false)
+        }
+    }
+
+    private func selectWindowGroup(_ group: WindowGroup) {
+        let target = group.items.first(where: { $0.status.needsUserAttention })
+            ?? group.items.first(where: { !$0.status.isTerminal })
+            ?? group.items.first
+        if let target {
+            onSelectWorkflow(target.id)
+        }
+    }
+
+    private func windowOverflowGrid(_ groups: [WindowGroup]) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(groups) { group in
+                Button {
+                    showWindowOverflowList = false
+                    selectWindowGroup(group)
+                } label: {
+                    HStack(spacing: 7) {
+                        Circle()
+                            .fill(group.indicatorColor)
+                            .frame(width: 6, height: 6)
+
+                        Text(group.label)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.86))
+                            .lineLimit(1)
+
+                        Spacer()
+
+                        Text("\(group.items.count)")
+                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.white.opacity(0.42))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(.white.opacity(0.055))
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
     }
 
     // MARK: - Top Workflow Tab Bar
@@ -311,6 +425,8 @@ struct ExpandedIslandView: View {
     private func topTabStrip(now: Date, showHideButton: Bool, embeddedInTray: Bool) -> some View {
         let visibleTabs = displayedTabs
         let overflowCount = max(0, scopedWorkflows.count - visibleTabs.count)
+        let capSingleTabWidth = visibleTabs.count == 1
+        let selectedTabId = activeTabWorkflowId
 
         return HStack(spacing: 6) {
             HStack(spacing: embeddedInTray ? 4 : 5) {
@@ -329,12 +445,16 @@ struct ExpandedIslandView: View {
                     WorkflowTabButton(
                         item: item,
                         now: now,
-                        isSelected: item.id == workflow.id,
+                        isSelected: item.id == selectedTabId,
                         embeddedInTray: embeddedInTray,
-                        onSelect: { onSelectWorkflow(item.id) },
-                        onClose: { onDismissWorkflow(item.id) }
+                        maxWidth: capSingleTabWidth ? 200 : nil,
+                        onSelect: { onSelectWorkflow(item.id) }
                     )
                 }
+            }
+
+            if capSingleTabWidth {
+                Spacer(minLength: 0)
             }
 
             if overflowCount > 0 {
@@ -375,9 +495,10 @@ struct ExpandedIslandView: View {
 
     private var displayedTabs: [WorkflowState] {
         guard scopedWorkflows.count > 3 else { return scopedWorkflows }
+        let selectedTabId = activeTabWorkflowId
         var tabs = Array(scopedWorkflows.prefix(3))
-        if !tabs.contains(where: { $0.id == workflow.id }),
-           let active = scopedWorkflows.first(where: { $0.id == workflow.id }) {
+        if !tabs.contains(where: { $0.id == selectedTabId }),
+           let active = scopedWorkflows.first(where: { $0.id == selectedTabId }) {
             tabs[2] = active
         }
         return tabs
@@ -436,20 +557,6 @@ struct ExpandedIslandView: View {
                         .foregroundStyle(itemColor)
                 }
                 .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                onDismissWorkflow(item.id)
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.5))
-                    .frame(width: 18, height: 18)
-                    .background(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(.white.opacity(0.08))
-                    )
             }
             .buttonStyle(.plain)
         }
@@ -576,21 +683,12 @@ struct ExpandedIslandView: View {
 
                 if allWorkflows.count == 1 {
                     VStack(spacing: 3) {
-                        if workflow.status.isTerminal {
-                            SubtleHeaderActionButton(
-                                symbol: "xmark",
-                                isCaution: false,
-                                tooltip: L10n.close(language),
-                                action: { onDismissWorkflow(workflow.id) }
-                            )
-                        } else {
-                            SubtleHeaderActionButton(
-                                symbol: "chevron.up",
-                                isCaution: false,
-                                tooltip: L10n.collapseTooltip(language),
-                                action: onCollapse
-                            )
-                        }
+                        SubtleHeaderActionButton(
+                            symbol: "chevron.up",
+                            isCaution: false,
+                            tooltip: L10n.collapseTooltip(language),
+                            action: onCollapse
+                        )
 
                         SubtleHeaderActionButton(
                             symbol: "eye.slash",
@@ -634,6 +732,19 @@ struct ExpandedIslandView: View {
         return trimmed
     }
 
+    /// Treats `detail` as redundant when it repeats the same text as `title` (including truncated `"…"` prefixes).
+    private func isRedundantDetail(_ detail: String?, title: String) -> Bool {
+        guard let rawDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines), !rawDetail.isEmpty else {
+            return true
+        }
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawDetail == cleanTitle { return true }
+        let titleStem = cleanTitle.hasSuffix("…") ? String(cleanTitle.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines) : cleanTitle
+        let detailStem = rawDetail.hasSuffix("…") ? String(rawDetail.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines) : rawDetail
+        guard titleStem.count >= 6 && detailStem.count >= 6 else { return false }
+        return detailStem.hasPrefix(titleStem) || titleStem.hasPrefix(detailStem)
+    }
+
     // MARK: - Activity Mode (Clean Live Stream without Indeterminate Bar)
 
     private func activityStreamSection(now: Date) -> some View {
@@ -660,12 +771,12 @@ struct ExpandedIslandView: View {
                     Text(workflow.liveActionTitle)
                         .font(.system(size: 13.5, weight: .bold))
                         .foregroundStyle(.white)
-                        .lineLimit(1)
+                        .lineLimit(workflow.liveActionDetail == nil || isRedundantDetail(workflow.liveActionDetail, title: workflow.liveActionTitle) ? 2 : 1)
                         .truncationMode(.tail)
 
                     if let detail = workflow.liveActionDetail,
                        !detail.isEmpty,
-                       detail != workflow.liveActionTitle,
+                       !isRedundantDetail(detail, title: workflow.liveActionTitle),
                        detail != workflow.tabDisplayTitle,
                        !detail.hasPrefix("ttys") {
                         Text(detail)
@@ -709,7 +820,7 @@ struct ExpandedIslandView: View {
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
 
-                            if let detail = entry.detail, !detail.isEmpty, detail != entry.label {
+                            if let detail = entry.detail, !detail.isEmpty, !isRedundantDetail(detail, title: entry.label) {
                                 Text(detail)
                                     .font(.system(size: 10.5, design: .monospaced))
                                     .foregroundStyle(.white.opacity(0.42))
@@ -790,14 +901,14 @@ private struct WorkflowTabButton: View {
     let now: Date
     let isSelected: Bool
     var embeddedInTray: Bool = false
+    var maxWidth: CGFloat? = nil
     let onSelect: () -> Void
-    let onClose: () -> Void
 
     @State private var hovered = false
 
     private var fillOpacity: Double {
         if embeddedInTray {
-            if isSelected { return 0.11 }
+            if isSelected { return 0.12 }
             return hovered ? 0.055 : 0.0
         }
         if isSelected { return 0.15 }
@@ -807,66 +918,47 @@ private struct WorkflowTabButton: View {
     var body: some View {
         let itemColor = NeonPalette.color(for: item.status, customAccentHex: item.accentColorHex)
 
-        HStack(spacing: 6) {
-            Button(action: onSelect) {
-                HStack(spacing: 6) {
-                    if let brand = item.brand {
-                        BrandIconBadge(
-                            brand: brand,
-                            status: item.status,
-                            statusColor: itemColor,
-                            size: 16,
-                            enableNeon: false
-                        )
+        Button(action: onSelect) {
+            HStack(spacing: 6) {
+                if let brand = item.brand {
+                    BrandIconBadge(
+                        brand: brand,
+                        status: item.status,
+                        statusColor: itemColor,
+                        size: 16,
+                        enableNeon: false
+                    )
+                    .fixedSize()
+                } else {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(itemColor)
+                        .frame(width: 6, height: 6)
+                }
+
+                Text(item.tabDisplayTitle)
+                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? .white : .white.opacity(0.62))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if !item.isActivityMode {
+                    Text("\(Int((item.overallProgress * 100).rounded()))%")
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(isSelected ? itemColor : .white.opacity(0.42))
                         .fixedSize()
-                    } else {
-                        RoundedRectangle(cornerRadius: 2, style: .continuous)
-                            .fill(itemColor)
-                            .frame(width: 6, height: 6)
-                    }
-
-                    Text(item.tabDisplayTitle)
-                        .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                        .foregroundStyle(isSelected ? .white : .white.opacity(0.62))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    if !item.isActivityMode {
-                        Text("\(Int((item.overallProgress * 100).rounded()))%")
-                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(isSelected ? itemColor : .white.opacity(0.42))
-                            .fixedSize()
-                    }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-
-            if item.status.isTerminal || hovered || isSelected {
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 8.5, weight: .bold))
-                        .foregroundStyle(isSelected ? .white.opacity(0.72) : .white.opacity(0.48))
-                        .frame(width: 16, height: 16)
-                        .background(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(.white.opacity(hovered ? 0.14 : 0.07))
-                        )
-                }
-                .buttonStyle(.plain)
-                .fixedSize()
-            }
+            .padding(.horizontal, 9)
+            .frame(minWidth: maxWidth != nil ? 96 : nil, maxWidth: maxWidth ?? .infinity, alignment: .leading)
+            .frame(height: embeddedInTray ? 28 : 30)
+            .background(
+                RoundedRectangle(cornerRadius: embeddedInTray ? 7 : 8, style: .continuous)
+                    .fill(.white.opacity(fillOpacity))
+            )
+            .contentShape(Rectangle())
         }
-        .padding(.leading, 8)
-        .padding(.trailing, 6)
-        .frame(maxWidth: .infinity)
-        .frame(height: embeddedInTray ? 28 : 30)
-        .background(
-            RoundedRectangle(cornerRadius: embeddedInTray ? 7 : 8, style: .continuous)
-                .fill(.white.opacity(fillOpacity))
-        )
+        .buttonStyle(.plain)
         .onHover { isHovering in
             hovered = isHovering
         }
