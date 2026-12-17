@@ -10,9 +10,15 @@
       "layers" : [
         {
           "glass" : true,
-          "hidden" : false,
           "image-name" : "3-wave3.svg",
-          "name" : "wave3"
+          "name" : "wave3",
+          "position" : {
+            "scale" : 1,
+            "translation-in-points" : [
+              0,
+              -105
+            ]
+          }
         }
       ],
       "name" : "wave3",
@@ -31,9 +37,15 @@
         {
           "fill" : "automatic",
           "glass" : true,
-          "hidden" : false,
           "image-name" : "2-wave2.svg",
-          "name" : "wave2"
+          "name" : "wave2",
+          "position" : {
+            "scale" : 1,
+            "translation-in-points" : [
+              0,
+              -48
+            ]
+          }
         }
       ],
       "name" : "wave2",
@@ -51,14 +63,13 @@
       "layers" : [
         {
           "glass" : true,
-          "hidden" : false,
           "image-name" : "1-wave1.svg",
           "name" : "wave1",
           "position" : {
             "scale" : 1,
             "translation-in-points" : [
-              0,
-              0
+              -14.307417475728471,
+              2
             ]
           }
         }
