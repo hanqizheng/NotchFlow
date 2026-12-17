@@ -1112,6 +1112,10 @@ struct SettingsRootView: View {
             PureBrandLogoView(brand: .claude, size: 24)
         case .pi:
             PureBrandLogoView(brand: .pi, size: 24)
+        case .antigravity:
+            PureBrandLogoView(brand: .antigravity, size: 24)
+        case .codex:
+            PureBrandLogoView(brand: .codex, size: 24)
         }
     }
 

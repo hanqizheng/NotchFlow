@@ -54,7 +54,7 @@ public struct TerminalVisibilityPolicy: Sendable, Equatable {
         now: Date
     ) -> Bool {
         // Urgent user-attention prompts always surface regardless of window focus or duration filter.
-        if existingState?.status.needsUserAttention == true {
+        if existingState?.status.needsUserAttention == true || tab.attentionKind != nil {
             return true
         }
 
@@ -286,16 +286,36 @@ public struct WorkflowEngine: Sendable, Equatable {
         state.terminalWindowIndex = tab.windowIndex
         state.terminalTabIndex = tab.tabIndex
         state.isInFocusedWindow = tab.isInFocusedWindow
+        if !tab.recentActivities.isEmpty {
+            state.activityLog = Array(tab.recentActivities.suffix(WorkflowState.maxActivityLogEntries))
+        }
+        if let msg = tab.statusMessage, !msg.isEmpty {
+            state.statusMessage = msg
+        }
         if !tab.isActivelyExecuting {
-            state.status = .succeeded
+            state.status = tab.terminalStatus ?? .succeeded
             state.finishedAt = tab.finishedAt ?? tab.startedAt
-            for idx in state.activityLog.indices {
-                state.activityLog[idx].status = .succeeded
+            let settledStepStatus: StepStatus = (state.status == .cancelled) ? .skipped : (state.status == .failed ? .failed : .succeeded)
+            for idx in state.activityLog.indices where state.activityLog[idx].status == .running || state.activityLog[idx].status == .waitingForInput {
+                state.activityLog[idx].status = settledStepStatus
+            }
+        } else if let attention = tab.attentionKind {
+            state.status = .waitingForInput
+            state.attentionKind = attention
+            if let lastIdx = state.activityLog.indices.last {
+                state.activityLog[lastIdx].status = .waitingForInput
             }
         }
         activeWorkflows.append(state)
         if selectedWorkflowId == nil {
             selectedWorkflowId = state.id
+        } else if tab.attentionKind != nil {
+            let currentNeedsAttention = selectedWorkflowId.flatMap { id in
+                activeWorkflows.first(where: { $0.id == id })?.status.needsUserAttention
+            } ?? false
+            if !currentNeedsAttention {
+                selectedWorkflowId = state.id
+            }
         } else if tab.isActivelyExecuting {
             focusIfCurrentNotRunning(targetId: state.id)
         }
@@ -401,6 +421,25 @@ public struct WorkflowEngine: Sendable, Equatable {
                     activeWorkflows[existingIdx].title = tab.title
                 }
 
+                // Backfill sparse seeded activity details when richer transcript/hook context arrives
+                if activeWorkflows[existingIdx].activityLog.count <= 1 && tab.recentActivities.count > activeWorkflows[existingIdx].activityLog.count {
+                    activeWorkflows[existingIdx].activityLog = Array(tab.recentActivities.suffix(WorkflowState.maxActivityLogEntries))
+                }
+                if activeWorkflows[existingIdx].currentAction == activeWorkflows[existingIdx].subtitle
+                    || activeWorkflows[existingIdx].currentAction == activeWorkflows[existingIdx].title {
+                    if tab.currentAction != activeWorkflows[existingIdx].subtitle && tab.currentAction != activeWorkflows[existingIdx].title {
+                        activeWorkflows[existingIdx].currentAction = tab.currentAction
+                        activeWorkflows[existingIdx].currentDetail = tab.currentDetail
+                    }
+                }
+                if activeWorkflows[existingIdx].status.isTerminal,
+                   activeWorkflows[existingIdx].statusMessage == nil,
+                   let discoveredSummary = tab.statusMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !discoveredSummary.isEmpty {
+                    activeWorkflows[existingIdx].statusMessage = discoveredSummary
+                    activeWorkflows[existingIdx].currentAction = discoveredSummary
+                }
+
                 // For TTY-anchored shell tabs in mirror mode, sync live shell <-> command transitions in place
                 if Self.isTTYAnchoredWorkflowId(tab.workflowId) {
                     if tab.isIdleShell {
@@ -434,19 +473,66 @@ public struct WorkflowEngine: Sendable, Equatable {
                     }
                 }
 
-                // Host idle backstop (e.g. Claude declined AskUserQuestion without firing Stop)
-                if let idleAt = tab.hostIdleAt,
-                   !activeWorkflows[existingIdx].status.isTerminal,
-                   idleAt >= activeWorkflows[existingIdx].updatedAt.addingTimeInterval(-0.5) {
-                    let wasWaiting = activeWorkflows[existingIdx].status == .waitingForInput
-                    activeWorkflows[existingIdx].complete(
-                        status: wasWaiting ? .cancelled : .succeeded,
-                        message: nil,
-                        now: idleAt
-                    )
-                    if selectedWorkflowId == tab.workflowId {
-                        focusNextRunningIfCurrentTerminal()
+                // Reconcile host-published live signals uniformly across all adapters
+                switch tab.liveSignal {
+                case .idle(let idleAt):
+                    if !activeWorkflows[existingIdx].status.isTerminal,
+                       idleAt >= activeWorkflows[existingIdx].updatedAt.addingTimeInterval(-0.5) {
+                        let wasWaiting = activeWorkflows[existingIdx].status == .waitingForInput
+                        activeWorkflows[existingIdx].complete(
+                            status: wasWaiting ? .cancelled : .succeeded,
+                            message: nil,
+                            now: idleAt
+                        )
+                        if selectedWorkflowId == tab.workflowId {
+                            focusNextRunningIfCurrentTerminal()
+                        }
                     }
+
+                case .waiting(let attention, let signalAction, let signalDetail):
+                    if tab.isActivelyExecuting {
+                        let resolvedAction = signalAction?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let nextAction = (resolvedAction?.isEmpty == false) ? resolvedAction! : tab.currentAction
+                        let nextDetail = signalDetail ?? tab.currentDetail
+                        if activeWorkflows[existingIdx].status != .waitingForInput
+                            || activeWorkflows[existingIdx].attentionKind != attention
+                            || activeWorkflows[existingIdx].currentAction != nextAction
+                            || activeWorkflows[existingIdx].currentDetail != nextDetail {
+                            activeWorkflows[existingIdx].status = .waitingForInput
+                            activeWorkflows[existingIdx].attentionKind = attention
+                            activeWorkflows[existingIdx].finishedAt = nil
+                            if !nextAction.isEmpty && nextAction != activeWorkflows[existingIdx].title {
+                                activeWorkflows[existingIdx].currentAction = nextAction
+                                activeWorkflows[existingIdx].currentDetail = nextDetail
+                            }
+                            if let lastIdx = activeWorkflows[existingIdx].activityLog.indices.last,
+                               !activeWorkflows[existingIdx].activityLog[lastIdx].status.isTerminal {
+                                activeWorkflows[existingIdx].activityLog[lastIdx].status = .waitingForInput
+                            }
+                            activeWorkflows[existingIdx].updatedAt = now
+                            let currentNeedsAttention = selectedWorkflowId.flatMap { id in
+                                activeWorkflows.first(where: { $0.id == id })?.status.needsUserAttention
+                            } ?? false
+                            if !currentNeedsAttention {
+                                selectedWorkflowId = tab.workflowId
+                            }
+                        }
+                    }
+
+                case .running:
+                    if tab.isActivelyExecuting,
+                       activeWorkflows[existingIdx].status == .waitingForInput {
+                        activeWorkflows[existingIdx].status = .running
+                        activeWorkflows[existingIdx].attentionKind = nil
+                        if let lastIdx = activeWorkflows[existingIdx].activityLog.indices.last,
+                           activeWorkflows[existingIdx].activityLog[lastIdx].status == .waitingForInput {
+                            activeWorkflows[existingIdx].activityLog[lastIdx].status = .running
+                        }
+                        activeWorkflows[existingIdx].updatedAt = now
+                    }
+
+                case .none:
+                    break
                 }
             } else if seedDiscoveredTab(tab, now: now) {
                 added += 1
@@ -481,9 +567,7 @@ public struct WorkflowEngine: Sendable, Equatable {
             || id.hasPrefix("term-")
             || id.hasPrefix("iterm-tty-")
             || id.hasPrefix("iterm-")
-            || id.hasPrefix("grok-")
-            || id.hasPrefix("claude-")
-            || id.hasPrefix("pi-")
+            || AgentAdapterRegistry.isAdapterWorkflowId(id)
     }
 
     public mutating func focusNextRunningIfCurrentTerminal() {

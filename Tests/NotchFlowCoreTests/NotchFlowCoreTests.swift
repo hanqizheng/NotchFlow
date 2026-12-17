@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import XCTest
 @testable import NotchFlowCore
 
@@ -699,6 +700,467 @@ final class WorkflowEngineTests: XCTestCase {
         // Unique identity & TTY mapping remain intact after reordering
         XCTAssertEqual(sorted.first(where: { $0.id == "tab-3-running-a" })?.terminalTTY, "ttys003")
         XCTAssertEqual(sorted.first(where: { $0.id == "tab-5-waiting" })?.terminalTTY, "ttys005")
+    }
+
+    func testNestedPtyAndBackgroundClaudeWorkerExcludedFromTerminalTabs() {
+        // Real iTerm2 hierarchy: iTerm2(817) -> iTermServer(1845) -> login(90744, ttys006) -> zsh(90745, ttys006) -> claude(91199, ttys006)
+        // Nested background PTY spawned by Claude: claude(91199, ttys006) -> daemon(17325, no tty) -> bg-pty-host(17351, no tty) -> worker(17398, ttys007)
+        let tty6: dev_t = 0x1000_0006
+        let tty7: dev_t = 0x1000_0007
+        let tty1: dev_t = 0x1000_0001
+        let nodes: [TerminalSessionDiscovery.ProcessTreeNode] = [
+            .init(pid: 817, ppid: 1, ttyDev: -1, comm: "iTerm2"),
+            .init(pid: 1845, ppid: 817, ttyDev: -1, comm: "iTermServer-3.7"),
+            .init(pid: 90744, ppid: 1845, ttyDev: tty6, comm: "login"),
+            .init(pid: 90745, ppid: 90744, ttyDev: tty6, comm: "-zsh"),
+            .init(pid: 91199, ppid: 90745, ttyDev: tty6, comm: "claude"),
+            .init(pid: 17325, ppid: 91199, ttyDev: -1, comm: "claude"),
+            .init(pid: 17342, ppid: 17325, ttyDev: -1, comm: "claude"),
+            .init(pid: 17344, ppid: 17342, ttyDev: tty1, comm: "claude"),
+            .init(pid: 17351, ppid: 17325, ttyDev: -1, comm: "claude"),
+            .init(pid: 17398, ppid: 17351, ttyDev: tty7, comm: "2.1.351")
+        ]
+
+        // Interactive tab on ttys006 resolves cleanly to iTerm2
+        XCTAssertEqual(
+            TerminalSessionDiscovery.resolveOwnerTerminal(pid: 91199, ttyDev: tty6, nodes: nodes),
+            .iterm2
+        )
+        // Nested background PTYs on ttys001 and ttys007 have an ancestor owning ttys006 -> must be excluded
+        XCTAssertNil(
+            TerminalSessionDiscovery.resolveOwnerTerminal(pid: 17344, ttyDev: tty1, nodes: nodes)
+        )
+        XCTAssertNil(
+            TerminalSessionDiscovery.resolveOwnerTerminal(pid: 17398, ttyDev: tty7, nodes: nodes)
+        )
+
+        // Claude session JSON background worker classification
+        let interactiveJSON = #"{"pid":91199,"sessionId":"4e455301","kind":"interactive","status":"busy"}"#.data(using: .utf8)!
+        let bgJobJSON = #"{"pid":17398,"sessionId":"874ec69f","kind":"bg","status":"busy"}"#.data(using: .utf8)!
+        let spareJSON = #"{"pid":17344,"sessionId":"4e93018b","kind":"bg","spare":true,"unwatched":true,"status":"idle"}"#.data(using: .utf8)!
+        XCTAssertFalse(TerminalSessionDiscovery.isBackgroundClaudeSessionJSON(interactiveJSON))
+        XCTAssertTrue(TerminalSessionDiscovery.isBackgroundClaudeSessionJSON(bgJobJSON))
+        XCTAssertTrue(TerminalSessionDiscovery.isBackgroundClaudeSessionJSON(spareJSON))
+    }
+
+    func testActivityCompletionSummaryAndSeededRecentHistory() {
+        var engine = WorkflowEngine()
+        let t0 = Date(timeIntervalSince1970: 30_000)
+
+        // Activity mode workflow records tool steps then completes with assistant summary
+        _ = engine.start(WorkflowDefinition(
+            id: "grok-summary",
+            title: "优化路由跳转",
+            subtitle: "AIAIG_Web",
+            brand: .grok,
+            mode: .activity,
+            currentAction: "检查路由配置"
+        ), now: t0)
+        _ = engine.recordActivity(
+            workflowId: "grok-summary",
+            entryId: "tool-1",
+            action: "read_file",
+            detail: "route-feedback.tsx",
+            status: .succeeded,
+            now: t0.addingTimeInterval(2)
+        )
+        let finished = engine.complete(
+            workflowId: "grok-summary",
+            status: .succeeded,
+            message: "已完成审查、提交与 PR #164",
+            now: t0.addingTimeInterval(8)
+        )
+        XCTAssertEqual(finished?.liveActionTitle, "已完成审查、提交与 PR #164")
+        XCTAssertEqual(finished?.statusMessage, "已完成审查、提交与 PR #164")
+        XCTAssertEqual(finished?.activityLog.last?.label, "read_file")
+        XCTAssertEqual(finished?.activityLog.last?.detail, "route-feedback.tsx")
+
+        // Cancellation promotes cancellation message into hero action instead of leaving stale tool call
+        _ = engine.start(WorkflowDefinition(
+            id: "grok-cancel",
+            title: "测试任务",
+            subtitle: "NotchFlow",
+            brand: .grok,
+            mode: .activity,
+            currentAction: "read_file",
+            currentDetail: "HookBridge.swift"
+        ), now: t0.addingTimeInterval(10))
+        let cancelled = engine.complete(
+            workflowId: "grok-cancel",
+            status: .cancelled,
+            message: "Cancelled by user",
+            now: t0.addingTimeInterval(15)
+        )
+        XCTAssertEqual(cancelled?.status, .cancelled)
+        XCTAssertEqual(cancelled?.liveActionTitle, "Cancelled by user")
+        XCTAssertEqual(cancelled?.activityLog.first?.status, .skipped)
+
+        // Seeding a discovered tab restores recentActivities & persisted terminal status
+        let recent = [
+            ActivityEntry(id: "e1", label: "Bash", detail: "git diff --name-only", status: .succeeded, timestamp: t0),
+            ActivityEntry(id: "e2", label: "Bash", detail: "Verify PR body and URL", status: .succeeded, timestamp: t0.addingTimeInterval(4))
+        ]
+        let seededTab = DiscoveredTerminalTab(
+            workflowId: "claude-seed1234",
+            tty: "ttys006",
+            pid: 91199,
+            brand: .claude,
+            title: "aiaig.com 路由跳转卡顿",
+            subtitle: "AIAIG_Web",
+            currentAction: "PR #164 已创建并验证通过",
+            currentDetail: nil,
+            recentActivities: recent,
+            isActivelyExecuting: false,
+            terminalStatus: .succeeded,
+            statusMessage: "PR #164 已创建并验证通过",
+            startedAt: t0,
+            finishedAt: t0.addingTimeInterval(10)
+        )
+        XCTAssertTrue(engine.seedDiscoveredTab(seededTab, now: t0.addingTimeInterval(11)))
+        let seededState = engine.activeWorkflows.first(where: { $0.id == "claude-seed1234" })
+        XCTAssertEqual(seededState?.status, .succeeded)
+        XCTAssertEqual(seededState?.liveActionTitle, "PR #164 已创建并验证通过")
+        XCTAssertEqual(seededState?.activityLog.count, 2)
+        XCTAssertEqual(seededState?.activityLog.last?.detail, "Verify PR body and URL")
+    }
+
+    func testPiTranscriptTailParsingAndSummaryBackfill() {
+        let piJSONL = """
+        {"type":"session","version":3,"id":"sess-1","timestamp":"2026-12-11T09:08:02.501Z","cwd":"/tmp/demo"}
+        {"type":"message","id":"m1","timestamp":"2026-12-11T09:08:02.539Z","message":{"role":"user","content":[{"type":"text","text":"列出当前目录文件并读取 a.txt"}]}}
+        {"type":"message","id":"m2","timestamp":"2026-12-11T09:08:05.847Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_1","name":"bash","arguments":{"command":"ls -la"}},{"type":"toolCall","id":"call_2","name":"read","arguments":{"path":"/tmp/demo/a.txt"}}]}}
+        {"type":"message","id":"m3","timestamp":"2026-12-11T09:08:05.860Z","message":{"role":"toolResult","toolCallId":"call_1","toolName":"bash","isError":false}}
+        {"type":"message","id":"m4","timestamp":"2026-12-11T09:08:05.861Z","message":{"role":"toolResult","toolCallId":"call_2","toolName":"read","isError":true}}
+        {"type":"message","id":"m5","timestamp":"2026-12-11T09:08:09.260Z","message":{"role":"assistant","content":[{"type":"text","text":"当前目录下读取 `a.txt` 失败，文件不存在。"}]}}
+        """
+
+        let parsed = TerminalSessionDiscovery.parsePiTranscriptText(piJSONL)
+        XCTAssertNotNil(parsed)
+        XCTAssertEqual(parsed?.title, "列出当前目录文件并读取 a.txt")
+        XCTAssertEqual(parsed?.summary, "当前目录下读取 a.txt 失败，文件不存在。")
+        XCTAssertEqual(parsed?.activities.count, 2)
+        XCTAssertEqual(parsed?.activities[0].label, "bash")
+        XCTAssertEqual(parsed?.activities[0].detail, "ls -la")
+        XCTAssertEqual(parsed?.activities[0].status, .succeeded)
+        XCTAssertEqual(parsed?.activities[1].label, "read")
+        XCTAssertEqual(parsed?.activities[1].detail, "a.txt")
+        XCTAssertEqual(parsed?.activities[1].status, .failed)
+
+        // Reconciling a settled card without statusMessage backfills summary from discovered tab
+        var engine = WorkflowEngine()
+        let now = Date(timeIntervalSince1970: 40_000)
+        _ = engine.start(WorkflowDefinition(
+            id: "pi-pi-96399",
+            title: "列出当前目录文件",
+            subtitle: "demo",
+            brand: .pi,
+            mode: .activity,
+            currentAction: "read",
+            currentDetail: "a.txt"
+        ), now: now)
+        _ = engine.complete(workflowId: "pi-pi-96399", status: .succeeded, message: nil, now: now.addingTimeInterval(3))
+        XCTAssertNil(engine.activeWorkflows.first?.statusMessage)
+
+        let enrichedTab = DiscoveredTerminalTab(
+            workflowId: "pi-pi-96399",
+            tty: "ttys011",
+            pid: 96399,
+            brand: .pi,
+            title: "列出当前目录文件",
+            subtitle: "demo",
+            currentAction: "当前目录下读取 a.txt 失败，文件不存在。",
+            currentDetail: nil,
+            recentActivities: parsed?.activities ?? [],
+            isActivelyExecuting: false,
+            terminalStatus: .succeeded,
+            statusMessage: "当前目录下读取 a.txt 失败，文件不存在。",
+            startedAt: now,
+            finishedAt: now.addingTimeInterval(3)
+        )
+        _ = engine.reconcileDiscoveredTabs([enrichedTab], enabledBrand: { _ in true }, now: now.addingTimeInterval(5))
+        let updated = engine.activeWorkflows.first(where: { $0.id == "pi-pi-96399" })
+        XCTAssertEqual(updated?.statusMessage, "当前目录下读取 a.txt 失败，文件不存在。")
+        XCTAssertEqual(updated?.liveActionTitle, "当前目录下读取 a.txt 失败，文件不存在。")
+        XCTAssertEqual(updated?.activityLog.count, 2)
+    }
+
+    func testAntigravityAndCodexManagedWorkflowIdsAndIntegrationTargets() {
+        XCTAssertTrue(IntegrationTarget.antigravity.isNativeHook)
+        XCTAssertTrue(IntegrationTarget.codex.isNativeHook)
+        XCTAssertTrue(WorkflowEngine.isManagedTerminalWorkflowId("antigravity-65137a52-e89c-4d"))
+        XCTAssertTrue(WorkflowEngine.isManagedTerminalWorkflowId("codex-01a12f6e-6325-7d"))
+    }
+
+    func testAntigravitySQLiteWaitingPermissionDetectionAndRecovery() throws {
+        // 1. Build a minimal synthetic Antigravity conversation SQLite DB whose latest step is WAITING (status = 9)
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("notchflow-agy-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let convId = "test-conv-1234"
+        let dbURL = tmpDir.appendingPathComponent("\(convId).db")
+
+        // Encode protobuf: field 4 (toolCall) -> { field 1: callId, field 2: "run_command", field 3: argsJSON }
+        func encodeVarint(_ v: Int) -> Data {
+            var val = v
+            var out = Data()
+            repeat {
+                var byte = UInt8(val & 0x7F)
+                val >>= 7
+                if val != 0 { byte |= 0x80 }
+                out.append(byte)
+            } while val != 0
+            return out
+        }
+        func encodeBytesField(_ fieldNum: Int, _ payload: Data) -> Data {
+            var out = encodeVarint((fieldNum << 3) | 2)
+            out.append(encodeVarint(payload.count))
+            out.append(payload)
+            return out
+        }
+        var toolCall = Data()
+        toolCall.append(encodeBytesField(1, Data("call_999".utf8)))
+        toolCall.append(encodeBytesField(2, Data("run_command".utf8)))
+        toolCall.append(encodeBytesField(3, Data(#"{"CommandLine":"git fetch origin && git status"}"#.utf8)))
+        let metadataBlob = encodeBytesField(4, toolCall)
+
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbURL.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);", nil, nil, nil), SQLITE_OK)
+
+        var insertStmt: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(db, "INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, ?, ?, ?);", -1, &insertStmt, nil), SQLITE_OK)
+        sqlite3_bind_int(insertStmt, 1, 2)
+        sqlite3_bind_int(insertStmt, 2, 132)
+        sqlite3_bind_int(insertStmt, 3, 9) // CORTEX_STEP_STATUS_WAITING
+        _ = metadataBlob.withUnsafeBytes { raw in
+            sqlite3_bind_blob(insertStmt, 4, raw.baseAddress, Int32(metadataBlob.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        }
+        XCTAssertEqual(sqlite3_step(insertStmt), SQLITE_DONE)
+        sqlite3_finalize(insertStmt)
+
+        let waiting = TerminalSessionDiscovery.inspectAntigravityWaitingState(
+            conversationId: convId,
+            conversationsDir: tmpDir
+        )
+        XCTAssertNotNil(waiting)
+        XCTAssertEqual(waiting?.kind, .permission)
+        XCTAssertEqual(waiting?.action, "run_command")
+        XCTAssertEqual(waiting?.detail, "git fetch origin && git status")
+
+        // 2. Reconcile transitions existing running Antigravity workflow into `.waitingForInput(.permission)` and auto-focuses it
+        var engine = WorkflowEngine()
+        let t0 = Date(timeIntervalSince1970: 50_000)
+        _ = engine.start(WorkflowDefinition(id: "grok-other", title: "Other Task", brand: .grok, mode: .activity), now: t0)
+        _ = engine.start(WorkflowDefinition(id: "antigravity-test-conv-1234", title: "查看分支", brand: .antigravity, mode: .activity, currentAction: "run_command"), now: t0)
+        engine.select(workflowId: "grok-other")
+
+        let waitingTab = DiscoveredTerminalTab(
+            workflowId: "antigravity-test-conv-1234",
+            tty: "ttys004",
+            pid: 54321,
+            brand: .antigravity,
+            title: "查看分支",
+            subtitle: "repo",
+            currentAction: "run_command",
+            currentDetail: "git fetch origin && git status",
+            isActivelyExecuting: true,
+            attentionKind: .permission,
+            startedAt: t0
+        )
+        _ = engine.reconcileDiscoveredTabs([waitingTab], enabledBrand: { _ in true }, now: t0.addingTimeInterval(2))
+        let paused = engine.activeWorkflows.first(where: { $0.id == "antigravity-test-conv-1234" })
+        XCTAssertEqual(paused?.status, .waitingForInput)
+        XCTAssertEqual(paused?.attentionKind, .permission)
+        XCTAssertEqual(engine.selectedWorkflowId, "antigravity-test-conv-1234")
+
+        // 3. Once user approves and step flips from 9 (WAITING) -> 2 (RUNNING), inspect returns nil and engine recovers to `.running`
+        XCTAssertEqual(sqlite3_exec(db, "UPDATE steps SET status = 2 WHERE idx = 2;", nil, nil, nil), SQLITE_OK)
+        XCTAssertNil(TerminalSessionDiscovery.inspectAntigravityWaitingState(conversationId: convId, conversationsDir: tmpDir))
+
+        let resumedTab = DiscoveredTerminalTab(
+            workflowId: "antigravity-test-conv-1234",
+            tty: "ttys004",
+            pid: 54321,
+            brand: .antigravity,
+            title: "查看分支",
+            subtitle: "repo",
+            currentAction: "run_command",
+            currentDetail: "git fetch origin && git status",
+            isActivelyExecuting: true,
+            liveSignal: .running,
+            startedAt: t0
+        )
+        _ = engine.reconcileDiscoveredTabs([resumedTab], enabledBrand: { _ in true }, now: t0.addingTimeInterval(5))
+        let running = engine.activeWorkflows.first(where: { $0.id == "antigravity-test-conv-1234" })
+        XCTAssertEqual(running?.status, .running)
+        XCTAssertNil(running?.attentionKind)
+    }
+
+    func testHostLiveSignalPriorityAndTransitions() {
+        var engine = WorkflowEngine()
+        let t0 = Date(timeIntervalSince1970: 60_000)
+
+        // Start a brand-agnostic workflow that enters waitingForInput via Hook IPC
+        _ = engine.start(WorkflowDefinition(
+            id: "grok-signal-test",
+            title: "Signal Test",
+            brand: .grok,
+            mode: .activity,
+            currentAction: "Shell"
+        ), now: t0)
+        _ = engine.recordActivity(
+            workflowId: "grok-signal-test",
+            entryId: "perm-1",
+            action: "Shell",
+            detail: "rm -rf build",
+            status: .waitingForInput,
+            attentionKind: .permission,
+            now: t0.addingTimeInterval(1)
+        )
+
+        // 1. `.none` must NOT interfere with Hook IPC `.waitingForInput`
+        let noneTab = DiscoveredTerminalTab(
+            workflowId: "grok-signal-test",
+            tty: "ttys008",
+            pid: 70001,
+            brand: .grok,
+            title: "Signal Test",
+            subtitle: nil,
+            currentAction: "Shell",
+            currentDetail: "rm -rf build",
+            isActivelyExecuting: true,
+            liveSignal: HostLiveSignal.none,
+            startedAt: t0
+        )
+        _ = engine.reconcileDiscoveredTabs([noneTab], enabledBrand: { _ in true }, now: t0.addingTimeInterval(2))
+        XCTAssertEqual(engine.activeWorkflows.first?.status, .waitingForInput)
+        XCTAssertEqual(engine.activeWorkflows.first?.attentionKind, .permission)
+
+        // 2. `.running` authoritatively clears `.waitingForInput` -> `.running` for ANY brand
+        let runningTab = DiscoveredTerminalTab(
+            workflowId: "grok-signal-test",
+            tty: "ttys008",
+            pid: 70001,
+            brand: .grok,
+            title: "Signal Test",
+            subtitle: nil,
+            currentAction: "Shell",
+            currentDetail: "rm -rf build",
+            isActivelyExecuting: true,
+            liveSignal: .running,
+            startedAt: t0
+        )
+        _ = engine.reconcileDiscoveredTabs([runningTab], enabledBrand: { _ in true }, now: t0.addingTimeInterval(3))
+        XCTAssertEqual(engine.activeWorkflows.first?.status, .running)
+        XCTAssertNil(engine.activeWorkflows.first?.attentionKind)
+
+        // 3. `.waiting` elevates `.running` -> `.waitingForInput` with updated action/detail
+        let waitingTab = DiscoveredTerminalTab(
+            workflowId: "grok-signal-test",
+            tty: "ttys008",
+            pid: 70001,
+            brand: .grok,
+            title: "Signal Test",
+            subtitle: nil,
+            currentAction: "Shell",
+            currentDetail: nil,
+            isActivelyExecuting: true,
+            liveSignal: .waiting(kind: .confirmation, action: "SwitchMode", detail: "plan"),
+            startedAt: t0
+        )
+        _ = engine.reconcileDiscoveredTabs([waitingTab], enabledBrand: { _ in true }, now: t0.addingTimeInterval(4))
+        XCTAssertEqual(engine.activeWorkflows.first?.status, .waitingForInput)
+        XCTAssertEqual(engine.activeWorkflows.first?.attentionKind, .confirmation)
+        XCTAssertEqual(engine.activeWorkflows.first?.currentAction, "SwitchMode")
+        XCTAssertEqual(engine.activeWorkflows.first?.currentDetail, "plan")
+
+        // 4. `.idle(since:)` older than updatedAt - 0.5 is ignored; newer settles `.waitingForInput` -> `.cancelled`
+        let staleIdleTab = DiscoveredTerminalTab(
+            workflowId: "grok-signal-test",
+            tty: "ttys008",
+            pid: 70001,
+            brand: .grok,
+            title: "Signal Test",
+            subtitle: nil,
+            currentAction: "SwitchMode",
+            currentDetail: "plan",
+            isActivelyExecuting: true,
+            liveSignal: .idle(since: t0.addingTimeInterval(2)),
+            startedAt: t0
+        )
+        _ = engine.reconcileDiscoveredTabs([staleIdleTab], enabledBrand: { _ in true }, now: t0.addingTimeInterval(5))
+        XCTAssertEqual(engine.activeWorkflows.first?.status, .waitingForInput)
+
+        let freshIdleTab = DiscoveredTerminalTab(
+            workflowId: "grok-signal-test",
+            tty: "ttys008",
+            pid: 70001,
+            brand: .grok,
+            title: "Signal Test",
+            subtitle: nil,
+            currentAction: "SwitchMode",
+            currentDetail: "plan",
+            isActivelyExecuting: true,
+            liveSignal: .idle(since: t0.addingTimeInterval(6)),
+            startedAt: t0
+        )
+        _ = engine.reconcileDiscoveredTabs([freshIdleTab], enabledBrand: { _ in true }, now: t0.addingTimeInterval(6))
+        XCTAssertEqual(engine.activeWorkflows.first?.status, .cancelled)
+    }
+
+    func testAgentAdapterRegistryLookupAndWatchFingerprintShortCircuit() throws {
+        // Registered adapters resolve; non-adapter brands cleanly return nil
+        XCTAssertNotNil(AgentAdapterRegistry.adapter(for: .grok))
+        XCTAssertNotNil(AgentAdapterRegistry.adapter(for: .claude))
+        XCTAssertNotNil(AgentAdapterRegistry.adapter(for: .pi))
+        XCTAssertNotNil(AgentAdapterRegistry.adapter(for: .antigravity))
+        XCTAssertNotNil(AgentAdapterRegistry.adapter(for: .codex))
+        XCTAssertNil(AgentAdapterRegistry.adapter(for: .deepseek))
+        XCTAssertNil(AgentAdapterRegistry.adapter(for: .node))
+        XCTAssertNil(AgentAdapterRegistry.adapter(for: .terminal))
+
+        // Build synthetic home dir with both Claude sessions and Antigravity conversation DBs
+        let tmpHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("notchflow-reg-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: tmpHome.appendingPathComponent(".claude/sessions"),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.createDirectory(
+            at: tmpHome.appendingPathComponent(".gemini/antigravity-cli/conversations"),
+            withIntermediateDirectories: true
+        )
+        defer { try? FileManager.default.removeItem(at: tmpHome) }
+
+        try "{}".write(
+            to: tmpHome.appendingPathComponent(".claude/sessions/1234.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try Data([0x01, 0x02]).write(
+            to: tmpHome.appendingPathComponent(".gemini/antigravity-cli/conversations/conv1.db")
+        )
+
+        // Idle (no active brands) -> zero entries (short-circuited)
+        XCTAssertTrue(AgentAdapterRegistry.watchFingerprints(activeBrands: [], homeDir: tmpHome).isEmpty)
+
+        // Only Claude active -> only `agent:claude:` entries emitted
+        let claudeOnly = AgentAdapterRegistry.watchFingerprints(activeBrands: [.claude], homeDir: tmpHome)
+        XCTAssertEqual(claudeOnly.count, 1)
+        XCTAssertTrue(claudeOnly[0].hasPrefix("agent:claude:1234.json:"))
+
+        // Only Antigravity active -> only `agent:antigravity:` entries emitted
+        let agyOnly = AgentAdapterRegistry.watchFingerprints(activeBrands: [.antigravity], homeDir: tmpHome)
+        XCTAssertEqual(agyOnly.count, 1)
+        XCTAssertTrue(agyOnly[0].hasPrefix("agent:antigravity:conv1.db:"))
+
+        // Process comm matching detects wrapped/native runtimes without scanning unrelated brands
+        XCTAssertEqual(AgentAdapterRegistry.activeBrands(forProcessComms: ["-zsh", "git"]), [])
+        XCTAssertEqual(AgentAdapterRegistry.activeBrands(forProcessComms: ["2.1.351"]), [.claude])
+        XCTAssertEqual(AgentAdapterRegistry.activeBrands(forProcessComms: ["agy"]), [.antigravity])
     }
 }
 

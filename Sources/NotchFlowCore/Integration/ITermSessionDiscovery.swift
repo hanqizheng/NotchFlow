@@ -12,7 +12,14 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
     public let subtitle: String?
     public let currentAction: String
     public let currentDetail: String?
+    public let recentActivities: [ActivityEntry]
     public let isActivelyExecuting: Bool
+    /// Unified host-published real-time signal (`.waiting`, `.running`, `.idle`, or `.none`).
+    public let liveSignal: HostLiveSignal
+    /// Optional terminal completion status persisted from hook state (`.succeeded`, `.failed`, `.cancelled`).
+    public let terminalStatus: WorkflowStatus?
+    /// Optional turn completion/cancellation summary shown when settled.
+    public let statusMessage: String?
     /// True when the foreground process is an idle interactive shell (zsh/bash/fish) or prompt helper.
     public let isIdleShell: Bool
     /// Raw foreground command line (e.g. `git status`, `cargo build --release`), nil for idle shells.
@@ -25,13 +32,26 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
     public let windowIndex: Int?
     public let tabIndex: Int?
     public let isInFocusedWindow: Bool
-    /// When the CLI host itself publishes authoritative session liveness (e.g. Claude `sessions/<pid>.json` `status: "idle"`),
-    /// this timestamp records when the host reported the session settled to idle.
-    public let hostIdleAt: Date?
     /// Start timestamp of the current/last task (not terminal tab open time).
     public let startedAt: Date
     /// End timestamp of the last completed task (nil while actively running).
     public let finishedAt: Date?
+
+    /// Convenience accessor derived from `liveSignal` for callers/tests inspecting waiting attention kind.
+    public var attentionKind: AttentionKind? {
+        if case .waiting(let kind, _, _) = liveSignal {
+            return kind
+        }
+        return nil
+    }
+
+    /// Convenience accessor derived from `liveSignal` for callers/tests inspecting host idle timestamp.
+    public var hostIdleAt: Date? {
+        if case .idle(let since) = liveSignal {
+            return since
+        }
+        return nil
+    }
 
     public init(
         workflowId: String,
@@ -43,7 +63,12 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
         subtitle: String?,
         currentAction: String,
         currentDetail: String?,
+        recentActivities: [ActivityEntry] = [],
         isActivelyExecuting: Bool,
+        liveSignal: HostLiveSignal? = nil,
+        attentionKind: AttentionKind? = nil,
+        terminalStatus: WorkflowStatus? = nil,
+        statusMessage: String? = nil,
         isIdleShell: Bool = false,
         rawCommand: String? = nil,
         terminalApp: TerminalAppKind = .iterm2,
@@ -65,7 +90,19 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
         self.subtitle = subtitle
         self.currentAction = currentAction
         self.currentDetail = currentDetail
+        self.recentActivities = recentActivities
         self.isActivelyExecuting = isActivelyExecuting
+        if let liveSignal {
+            self.liveSignal = liveSignal
+        } else if let attentionKind {
+            self.liveSignal = .waiting(kind: attentionKind, action: currentAction, detail: currentDetail)
+        } else if let hostIdleAt {
+            self.liveSignal = .idle(since: hostIdleAt)
+        } else {
+            self.liveSignal = .none
+        }
+        self.terminalStatus = terminalStatus
+        self.statusMessage = statusMessage
         self.isIdleShell = isIdleShell
         self.rawCommand = rawCommand
         self.terminalApp = terminalApp
@@ -74,7 +111,6 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
         self.windowIndex = windowIndex
         self.tabIndex = tabIndex
         self.isInFocusedWindow = isInFocusedWindow
-        self.hostIdleAt = hostIdleAt
         self.startedAt = startedAt
         self.finishedAt = finishedAt
     }
@@ -91,7 +127,11 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
             subtitle: subtitle,
             currentAction: currentAction,
             currentDetail: currentDetail,
+            recentActivities: recentActivities,
             isActivelyExecuting: isActivelyExecuting,
+            liveSignal: liveSignal,
+            terminalStatus: terminalStatus,
+            statusMessage: statusMessage,
             isIdleShell: isIdleShell,
             rawCommand: rawCommand,
             terminalApp: terminalApp,
@@ -100,7 +140,6 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
             windowIndex: meta.windowIndex,
             tabIndex: meta.tabIndex,
             isInFocusedWindow: meta.isFocusedWindow,
-            hostIdleAt: hostIdleAt,
             startedAt: startedAt,
             finishedAt: finishedAt
         )
@@ -109,6 +148,7 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
 
 /// Discovers open terminal tabs and their foreground processes across supported macOS terminals
 /// directly from the kernel process table (`sysctl` + `libproc`) with zero polling overhead.
+/// Brand-specific session inspection is delegated exclusively to `AgentAdapterRegistry`.
 public enum TerminalSessionDiscovery {
     private struct ProcRecord {
         let pid: pid_t
@@ -120,41 +160,54 @@ public enum TerminalSessionDiscovery {
         let comm: String
     }
 
-    private struct GrokActiveSession: Decodable {
-        let session_id: String
+    /// Lightweight representation used by unit tests to verify nested PTY / background daemon filtering.
+    internal struct ProcessTreeNode: Sendable {
         let pid: pid_t
-        let cwd: String?
-        let opened_at: String?
+        let ppid: pid_t
+        let ttyDev: dev_t
+        let comm: String
     }
 
-    private struct GrokSessionMeta: Decodable {
-        let title: String?
+    internal static func resolveOwnerTerminal(
+        pid: pid_t,
+        ttyDev: dev_t,
+        nodes: [ProcessTreeNode],
+        enabledTerminals: Set<TerminalAppKind> = Set(TerminalAppKind.allCases)
+    ) -> TerminalAppKind? {
+        let now = Date()
+        let procs = nodes.map {
+            ProcRecord(pid: $0.pid, ppid: $0.ppid, pgid: $0.pid, tpgid: $0.pid, ttyDev: $0.ttyDev, startTime: now, comm: $0.comm)
+        }
+        let byPid = Dictionary(uniqueKeysWithValues: procs.map { ($0.pid, $0) })
+        let roots = terminalRootPids(from: procs, enabledTerminals: enabledTerminals)
+        return ancestorTerminal(pid: pid, ttyDev: ttyDev, roots: roots, byPid: byPid)
     }
 
-    private struct ClaudeSessionMeta: Decodable {
-        let pid: pid_t
-        let sessionId: String
-        let cwd: String?
-        let startedAt: Double?
-        let name: String?
-        let status: String?
-        let statusUpdatedAt: Double?
-        let updatedAt: Double?
+    // Internal test-forwarding helpers pointing to adapter implementations
+    internal static func isBackgroundClaudeSessionJSON(_ data: Data) -> Bool {
+        ClaudeAdapter.isBackgroundSessionJSON(data)
     }
 
-    private struct HookBridgeSessionState: Decodable {
-        let turn: Int
-        let workflowId: String
-        let started: Bool
-        let stepSeq: Int
-        let initialTitle: String?
-        let lastTurnStartedAt: Double?
-        let lastTurnFinishedAt: Double?
+    internal static func parsePiTranscriptText(
+        _ text: String,
+        dropLeadingPartialLine: Bool = false
+    ) -> (title: String?, summary: String?, activities: [ActivityEntry])? {
+        PiAdapter.parseTranscriptText(text, dropLeadingPartialLine: dropLeadingPartialLine)
+    }
+
+    internal static func inspectAntigravityWaitingState(
+        conversationId: String,
+        conversationsDir: URL? = nil
+    ) -> AntigravityAdapter.WaitingStep? {
+        AntigravityAdapter.inspectWaitingState(
+            conversationId: conversationId,
+            conversationsDir: conversationsDir
+        )
     }
 
     /// Ultra-lightweight fingerprint of open terminal TTYs and their foreground PIDs (single `sysctl`,
-    /// zero file reads, zero `readProcessArgs`/`readProcessCwd`). Used by `TerminalTabSyncMonitor` to skip
-    /// full discovery whenever no tab opened, closed, or changed foreground process.
+    /// zero file reads, zero `readProcessArgs`/`readProcessCwd`). Adapter watch fingerprints are
+    /// collected ONLY for brands with an active terminal process (short-circuited when idle).
     public static func quickTabFingerprint(
         enabledTerminals: Set<TerminalAppKind> = Set(TerminalAppKind.allCases)
     ) -> [String] {
@@ -166,14 +219,16 @@ public enum TerminalSessionDiscovery {
         guard !roots.isEmpty else { return [] }
 
         var byTTY: [dev_t: (TerminalAppKind, [ProcRecord])] = [:]
+        var activeComms: [String] = []
         for p in procs where p.ttyDev != 0 && p.ttyDev != -1 {
-            if let app = ancestorTerminal(pid: p.pid, roots: roots, byPid: byPid) {
+            if let app = ancestorTerminal(pid: p.pid, ttyDev: p.ttyDev, roots: roots, byPid: byPid) {
                 var entry = byTTY[p.ttyDev] ?? (app, [])
                 entry.1.append(p)
                 byTTY[p.ttyDev] = entry
+                activeComms.append(p.comm)
             }
         }
-        return byTTY.keys.sorted().map { dev in
+        let ttyEntries = byTTY.keys.sorted().map { dev in
             let (app, group) = byTTY[dev]!
             let fgPids = group
                 .filter { $0.tpgid > 0 && $0.pgid == $0.tpgid }
@@ -181,28 +236,10 @@ public enum TerminalSessionDiscovery {
                 .sorted()
                 .joined(separator: ",")
             return "\(app.rawValue)|\(dev)|\(group.count)|\(fgPids)"
-        } + claudeSessionStateFingerprint()
-    }
-
-    /// Lightweight mtime-based fingerprint of `~/.claude/sessions/*.json` so Claude's live status
-    /// transitions (e.g. declining `AskUserQuestion` -> `status: "idle"` without firing Stop)
-    /// trigger reconciliation promptly with negligible I/O (stat-only).
-    private static func claudeSessionStateFingerprint() -> [String] {
-        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/sessions")
-        guard let urls = try? FileManager.default.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
         }
-        return urls
-            .filter { $0.pathExtension == "json" }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
-            .map { url in
-                let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970) ?? 0
-                return "cs:\(url.lastPathComponent):\(Int(mtime * 10))"
-            }
+        let activeBrands = AgentAdapterRegistry.activeBrands(forProcessComms: activeComms)
+        let adapterEntries = AgentAdapterRegistry.watchFingerprints(activeBrands: activeBrands)
+        return ttyEntries + adapterEntries
     }
 
     public static func discoverExistingTabs(
@@ -217,10 +254,9 @@ public enum TerminalSessionDiscovery {
         let roots = terminalRootPids(from: procs, enabledTerminals: enabledTerminals)
         guard !roots.isEmpty else { return [] }
 
-        // Group processes that descend from any enabled terminal app by their controlling TTY
         var byTTY: [dev_t: (TerminalAppKind, [ProcRecord])] = [:]
         for p in procs where p.ttyDev != 0 && p.ttyDev != -1 {
-            if let app = ancestorTerminal(pid: p.pid, roots: roots, byPid: byPid) {
+            if let app = ancestorTerminal(pid: p.pid, ttyDev: p.ttyDev, roots: roots, byPid: byPid) {
                 var entry = byTTY[p.ttyDev] ?? (app, [])
                 entry.1.append(p)
                 byTTY[p.ttyDev] = entry
@@ -228,9 +264,22 @@ public enum TerminalSessionDiscovery {
         }
         guard !byTTY.isEmpty else { return [] }
 
-        let grokSessionsByPid = loadGrokSessionsByPid()
-        let claudeSessionsByPid = loadClaudeSessionsByPid()
-        let homePath = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        var authoritativeTTYsByApp: [TerminalAppKind: Set<String>] = [:]
+        for (tty, meta) in windowMetadata {
+            authoritativeTTYsByApp[meta.terminalApp, default: []].insert(tty)
+        }
+
+        let homeDir = FileManager.default.homeDirectoryForCurrentUser
+        let homePath = homeDir.standardizedFileURL.path
+
+        // Collect known session PIDs across registered adapters once per scan
+        var knownPidToBrand: [pid_t: BrandKind] = [:]
+        for adapter in AgentAdapterRegistry.allAdapters {
+            for pid in adapter.knownSessionPids(homeDir: homeDir) {
+                knownPidToBrand[pid] = adapter.brand
+            }
+        }
+        let allKnownSessionPids = Set(knownPidToBrand.keys)
 
         var discovered: [DiscoveredTerminalTab] = []
         let sortedTTYs = byTTY.keys.sorted()
@@ -239,23 +288,22 @@ public enum TerminalSessionDiscovery {
             guard let (terminalApp, group) = byTTY[ttyDev], !group.isEmpty else { continue }
             let ttyName = formatTTYName(ttyDev)
 
+            if let liveAppTTYs = authoritativeTTYsByApp[terminalApp], !liveAppTTYs.contains(ttyName) {
+                continue
+            }
+
             let shellProc = group.first(where: { isIdleShell($0.comm) })
-            let foreground = selectForegroundProcess(
-                from: group,
-                grokPids: Set(grokSessionsByPid.keys),
-                claudePids: Set(claudeSessionsByPid.keys)
-            )
+            let foreground = selectForegroundProcess(from: group, knownSessionPids: allKnownSessionPids)
             let rawArgs = readProcessArgs(pid: foreground.pid) ?? foreground.comm
 
-            let brand: BrandKind
-            if grokSessionsByPid[foreground.pid] != nil {
-                brand = .grok
-            } else if claudeSessionsByPid[foreground.pid] != nil {
-                brand = .claude
-            } else {
-                brand = BrandKind.detect(fromCommand: rawArgs)
-                    ?? BrandKind.detect(fromCommand: foreground.comm)
-                    ?? .terminal
+            let brand: BrandKind = knownPidToBrand[foreground.pid]
+                ?? BrandKind.detect(fromCommand: rawArgs)
+                ?? BrandKind.detect(fromCommand: foreground.comm)
+                ?? .terminal
+
+            if let adapter = AgentAdapterRegistry.adapter(for: brand),
+               adapter.isBackgroundWorker(pid: foreground.pid, homeDir: homeDir) {
+                continue
             }
 
             let procCwd = readProcessCwd(pid: foreground.pid)
@@ -268,68 +316,44 @@ public enum TerminalSessionDiscovery {
             }()
 
             let now = Date()
-            // Stable workflowId: native hooks match their session ID; general terminal tabs stay anchored by TTY.
+            let isShell = isIdleShell(foreground.comm) || isShellPromptHelper(comm: foreground.comm, rawArgs: rawArgs)
+
             var workflowId = "term-tty-\(ttyName)"
             var isExecuting = false
-            var hostIdleAt: Date? = nil
+            var liveSignal: HostLiveSignal = .none
             var taskStartedAt = now
             var taskFinishedAt: Date? = now
             var sessionTitle: String? = nil
             var sessionSummary: String? = nil
+            var sessionDetail: String? = nil
+            var sessionActivities: [ActivityEntry] = []
+            var sessionTerminalStatus: WorkflowStatus? = nil
+            var sessionStatusMessage: String? = nil
 
-            let isShell = isIdleShell(foreground.comm) || isShellPromptHelper(comm: foreground.comm, rawArgs: rawArgs)
-
-            if brand == .grok, let session = grokSessionsByPid[foreground.pid] {
-                workflowId = "grok-\(String(session.session_id.prefix(16)))"
-                let meta = loadGrokSessionTitleAndSummary(sessionId: session.session_id)
-                sessionTitle = meta.title
-                sessionSummary = meta.summary
-                if let hookState = loadHookSessionState(brand: .grok, sessionId: session.session_id) {
-                    isExecuting = hookState.started
-                    if sessionTitle == nil {
-                        sessionTitle = hookState.initialTitle
-                    }
-                    if let s = hookState.lastTurnStartedAt {
-                        taskStartedAt = Date(timeIntervalSince1970: s)
-                        taskFinishedAt = hookState.started ? nil : hookState.lastTurnFinishedAt.map { Date(timeIntervalSince1970: $0) } ?? now
-                    }
+            if let adapter = AgentAdapterRegistry.adapter(for: brand) {
+                let ctx = AgentProcessObservationContext(
+                    pid: foreground.pid,
+                    startTime: foreground.startTime,
+                    cwd: normalizedCwd,
+                    homeDir: homeDir,
+                    now: now
+                )
+                let obs = adapter.observeTab(context: ctx)
+                if let wid = obs.workflowId, !wid.isEmpty {
+                    workflowId = wid
                 }
-            } else if brand == .claude, let session = claudeSessionsByPid[foreground.pid] {
-                workflowId = "claude-\(String(session.sessionId.prefix(16)))"
-                if let name = session.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
-                    sessionTitle = name
+                isExecuting = obs.isActivelyExecuting
+                liveSignal = obs.liveSignal
+                if let s = obs.startedAt {
+                    taskStartedAt = s
+                    taskFinishedAt = obs.finishedAt
                 }
-                let claudeStatus = session.status?.lowercased()
-                let claudeStatusDate: Date? = (session.statusUpdatedAt ?? session.updatedAt).map {
-                    Date(timeIntervalSince1970: $0 > 10_000_000_000 ? $0 / 1000.0 : $0)
-                }
-                if claudeStatus == "idle" {
-                    hostIdleAt = claudeStatusDate ?? now
-                }
-                if let hookState = loadHookSessionState(brand: .claude, sessionId: session.sessionId) {
-                    isExecuting = hookState.started
-                    if sessionTitle == nil {
-                        sessionTitle = hookState.initialTitle
-                    }
-                    if let s = hookState.lastTurnStartedAt {
-                        taskStartedAt = Date(timeIntervalSince1970: s)
-                        taskFinishedAt = hookState.started ? nil : hookState.lastTurnFinishedAt.map { Date(timeIntervalSince1970: $0) } ?? now
-                    }
-                    if isExecuting, let idleAt = hostIdleAt, idleAt >= taskStartedAt {
-                        isExecuting = false
-                        taskFinishedAt = idleAt
-                    }
-                }
-            } else if brand == .pi {
-                workflowId = "pi-pi-\(foreground.pid)"
-                if let hookState = loadHookSessionState(brand: .pi, sessionId: "pi-\(foreground.pid)") {
-                    isExecuting = hookState.started
-                    sessionTitle = hookState.initialTitle
-                    if let s = hookState.lastTurnStartedAt {
-                        taskStartedAt = Date(timeIntervalSince1970: s)
-                        taskFinishedAt = hookState.started ? nil : hookState.lastTurnFinishedAt.map { Date(timeIntervalSince1970: $0) } ?? now
-                    }
-                }
+                sessionTitle = obs.title
+                sessionSummary = obs.summary
+                sessionDetail = obs.detail
+                sessionActivities = obs.activities
+                sessionTerminalStatus = obs.terminalStatus
+                sessionStatusMessage = obs.statusMessage
             } else if !isShell {
                 isExecuting = true
                 taskStartedAt = foreground.startTime
@@ -352,8 +376,8 @@ public enum TerminalSessionDiscovery {
 
                 let cleanSummary = sessionSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
                 if let cleanSummary, !cleanSummary.isEmpty {
-                    actionText = shortText(cleanSummary, limit: 48)
-                    detailText = nil
+                    actionText = AgentParsingHelpers.shortText(cleanSummary, limit: 72)
+                    detailText = sessionDetail
                 } else {
                     actionText = dirName ?? displayTitle
                     detailText = nil
@@ -364,8 +388,8 @@ public enum TerminalSessionDiscovery {
                 actionText = shellName
                 detailText = dirName
             } else {
-                displayTitle = shortText(rawArgs, limit: 30)
-                actionText = shortText(rawArgs, limit: 30)
+                displayTitle = AgentParsingHelpers.shortText(rawArgs, limit: 30)
+                actionText = AgentParsingHelpers.shortText(rawArgs, limit: 30)
                 detailText = rawArgs != displayTitle ? rawArgs : dirName
             }
 
@@ -380,7 +404,11 @@ public enum TerminalSessionDiscovery {
                 subtitle: (dirName != nil && dirName != displayTitle) ? dirName : nil,
                 currentAction: actionText,
                 currentDetail: detailText,
+                recentActivities: sessionActivities,
                 isActivelyExecuting: isExecuting,
+                liveSignal: liveSignal,
+                terminalStatus: sessionTerminalStatus,
+                statusMessage: sessionStatusMessage,
                 isIdleShell: isShell,
                 rawCommand: isShell ? nil : rawArgs,
                 terminalApp: terminalApp,
@@ -389,7 +417,6 @@ public enum TerminalSessionDiscovery {
                 windowIndex: winMeta?.windowIndex,
                 tabIndex: winMeta?.tabIndex,
                 isInFocusedWindow: winMeta?.isFocusedWindow ?? true,
-                hostIdleAt: hostIdleAt,
                 startedAt: taskStartedAt,
                 finishedAt: taskFinishedAt
             )
@@ -452,6 +479,7 @@ public enum TerminalSessionDiscovery {
 
     private static func ancestorTerminal(
         pid: pid_t,
+        ttyDev: dev_t,
         roots: [pid_t: TerminalAppKind],
         byPid: [pid_t: ProcRecord]
     ) -> TerminalAppKind? {
@@ -460,6 +488,11 @@ public enum TerminalSessionDiscovery {
         while hops < 16 {
             if let app = roots[current] { return app }
             guard let rec = byPid[current], rec.ppid > 1, rec.ppid != current else {
+                return nil
+            }
+            // If an ancestor owns a *different* controlling TTY, `pid` belongs to a nested pseudo-terminal
+            // spawned by a child tool rather than a top-level terminal tab owned by the terminal app.
+            if rec.pid != pid && rec.ttyDev != 0 && rec.ttyDev != -1 && rec.ttyDev != ttyDev {
                 return nil
             }
             current = rec.ppid
@@ -517,8 +550,7 @@ public enum TerminalSessionDiscovery {
 
     private static func selectForegroundProcess(
         from group: [ProcRecord],
-        grokPids: Set<pid_t>,
-        claudePids: Set<pid_t>
+        knownSessionPids: Set<pid_t>
     ) -> ProcRecord {
         let candidates = group.filter { p in
             let low = p.comm.lowercased()
@@ -529,7 +561,7 @@ public enum TerminalSessionDiscovery {
         let fgGroup = pool.filter { $0.tpgid > 0 && $0.pgid == $0.tpgid }
         let activePool = fgGroup.isEmpty ? pool : fgGroup
 
-        if let knownSession = activePool.last(where: { grokPids.contains($0.pid) || claudePids.contains($0.pid) }) {
+        if let knownSession = activePool.last(where: { knownSessionPids.contains($0.pid) }) {
             return knownSession
         }
 
@@ -632,84 +664,6 @@ public enum TerminalSessionDiscovery {
     private static func formatTTYName(_ dev: dev_t) -> String {
         let minorNum = Int(dev & 0xFF_FFFF)
         return String(format: "ttys%03d", minorNum)
-    }
-
-    // MARK: - CLI Session Metadata Alignment
-
-    private static func loadGrokSessionsByPid() -> [pid_t: GrokActiveSession] {
-        let url = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".grok/active_sessions.json")
-        guard let data = try? Data(contentsOf: url),
-              let list = try? JSONDecoder().decode([GrokActiveSession].self, from: data) else {
-            return [:]
-        }
-        var map: [pid_t: GrokActiveSession] = [:]
-        for item in list {
-            if let existing = map[item.pid] {
-                if (item.opened_at ?? "") >= (existing.opened_at ?? "") {
-                    map[item.pid] = item
-                }
-            } else {
-                map[item.pid] = item
-            }
-        }
-        return map
-    }
-
-    private static func loadGrokSessionTitleAndSummary(sessionId: String) -> (title: String?, summary: String?) {
-        let sessionDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".grok/agent-host/sessions/\(sessionId)")
-        var title: String?
-        if let data = try? Data(contentsOf: sessionDir.appendingPathComponent("meta.json")),
-           let meta = try? JSONDecoder().decode(GrokSessionMeta.self, from: data),
-           let raw = meta.title?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !raw.isEmpty {
-            title = raw
-        }
-        var summary: String?
-        if let rawSummary = try? String(contentsOf: sessionDir.appendingPathComponent("grok-last-turn-summary"), encoding: .utf8) {
-            let cleaned = rawSummary
-                .replacingOccurrences(of: "\n", with: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleaned.isEmpty {
-                summary = cleaned
-            }
-        }
-        return (title, summary)
-    }
-
-    private static func loadClaudeSessionsByPid() -> [pid_t: ClaudeSessionMeta] {
-        let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".claude/sessions")
-        guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
-            return [:]
-        }
-        var map: [pid_t: ClaudeSessionMeta] = [:]
-        for file in files where file.pathExtension == "json" {
-            if let data = try? Data(contentsOf: file),
-               let meta = try? JSONDecoder().decode(ClaudeSessionMeta.self, from: data) {
-                map[meta.pid] = meta
-            }
-        }
-        return map
-    }
-
-    private static func loadHookSessionState(brand: BrandKind, sessionId: String) -> HookBridgeSessionState? {
-        let rawKey = "\(brand.rawValue)-\(sessionId)"
-        let safe = String(rawKey.map { ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") ? $0 : "_" }.prefix(56))
-        let url = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Caches/NotchFlow/agent-sessions/\(safe).json")
-        guard let data = try? Data(contentsOf: url),
-              let state = try? JSONDecoder().decode(HookBridgeSessionState.self, from: data) else {
-            return nil
-        }
-        return state
-    }
-
-    private static func shortText(_ text: String, limit: Int) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count > limit else { return trimmed }
-        return String(trimmed.prefix(max(1, limit - 1))) + "…"
     }
 }
 

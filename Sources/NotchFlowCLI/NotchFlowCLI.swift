@@ -294,7 +294,7 @@ struct NotchFlowCLI {
             } else if let target = IntegrationTarget(rawValue: targetArg) {
                 print("✓ \(try IntegrationManager.install(target: target, cliBinaryPath: currentBinary))")
             } else {
-                throw CLIError.invalidArgument("Unknown target '\(targetArg)'. Use: all | iterm2-zsh | grok | claude | pi")
+                throw CLIError.invalidArgument("Unknown target '\(targetArg)'. Use: all | iterm2-zsh | grok | claude | pi | antigravity | codex")
             }
 
         case "uninstall":
@@ -306,11 +306,11 @@ struct NotchFlowCLI {
             } else if let target = IntegrationTarget(rawValue: targetArg) {
                 print("✓ \(try IntegrationManager.uninstall(target: target))")
             } else {
-                throw CLIError.invalidArgument("Unknown target '\(targetArg)'. Use: all | iterm2-zsh | grok | claude | pi")
+                throw CLIError.invalidArgument("Unknown target '\(targetArg)'. Use: all | iterm2-zsh | grok | claude | pi | antigravity | codex")
             }
 
         default:
-            throw CLIError.invalidArgument("Usage: notchflow integrate <status|install|uninstall> [all|iterm2-zsh|grok|claude|pi]")
+            throw CLIError.invalidArgument("Usage: notchflow integrate <status|install|uninstall> [all|iterm2-zsh|grok|claude|pi|antigravity|codex]")
         }
     }
 

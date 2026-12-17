@@ -1,0 +1,200 @@
+import Foundation
+
+public struct GrokAdapter: AgentAdapter {
+    public let brand: BrandKind = .grok
+
+    public init() {}
+
+    private struct ActiveSession: Decodable {
+        let session_id: String
+        let pid: pid_t
+        let cwd: String?
+        let opened_at: String?
+    }
+
+    private struct SessionMeta: Decodable {
+        let title: String?
+    }
+
+    public func normalizeHook(event: [String: Any], context: HookBridgeContext) -> HookNormalizationResult {
+        if let sub = (event["subagentType"] as? String) ?? (event["subagent_type"] as? String), !sub.isEmpty {
+            return .ignored()
+        }
+
+        let rawEvent = ((event["hookEventName"] as? String) ?? (event["hook_event_name"] as? String) ?? "").lowercased()
+        let sessionId = (event["sessionId"] as? String)
+            ?? (event["session_id"] as? String)
+            ?? context.environment["GROK_SESSION_ID"]
+            ?? "default"
+        let promptId = (event["promptId"] as? String) ?? (event["prompt_id"] as? String)
+        let workspaceRoot = (event["workspaceRoot"] as? String) ?? (event["cwd"] as? String)
+        let prompt = AgentParsingHelpers.extractPromptText(from: event, keys: ["prompt", "userPrompt"])
+
+        let normalized: NormalizedHookEvent
+        switch rawEvent {
+        case "sessionstart", "session_start":
+            normalized = .sessionStarted(prompt: prompt)
+
+        case "userpromptsubmit", "user_prompt_submit":
+            normalized = .turnStarted(prompt: prompt, promptId: promptId, onlyIfNotStarted: false)
+
+        case "pretooluse", "pre_tool_use":
+            let id = (event["toolUseId"] as? String) ?? (event["tool_use_id"] as? String)
+            let name = (event["toolName"] as? String) ?? (event["tool_name"] as? String) ?? "tool"
+            let input = (event["toolInput"] as? [String: Any]) ?? (event["tool_input"] as? [String: Any]) ?? [:]
+            if let attention = AgentParsingHelpers.detectInteractiveToolAttention(toolName: name, input: input, event: event) {
+                normalized = .attentionRequested(
+                    entryId: id,
+                    action: attention.action,
+                    detail: attention.detail,
+                    kind: attention.kind,
+                    prompt: prompt
+                )
+            } else {
+                let (action, detail) = AgentParsingHelpers.extractRawToolInfo(name: name, input: input, event: event)
+                normalized = .toolStarted(id: id, action: action, detail: detail, prompt: prompt)
+            }
+
+        case "posttooluse", "post_tool_use":
+            let id = (event["toolUseId"] as? String) ?? (event["tool_use_id"] as? String)
+            let name = (event["toolName"] as? String) ?? (event["tool_name"] as? String) ?? "tool"
+            let input = (event["toolInput"] as? [String: Any]) ?? (event["tool_input"] as? [String: Any]) ?? [:]
+            normalized = AgentParsingHelpers.normalizeToolFinished(id: id, name: name, input: input, event: event)
+
+        case "posttoolusefailure", "post_tool_use_failure":
+            let id = (event["toolUseId"] as? String) ?? (event["tool_use_id"] as? String)
+            let name = (event["toolName"] as? String) ?? (event["tool_name"] as? String) ?? "tool"
+            let input = (event["toolInput"] as? [String: Any]) ?? (event["tool_input"] as? [String: Any]) ?? [:]
+            normalized = AgentParsingHelpers.normalizeToolFailure(id: id, name: name, input: input, event: event)
+
+        case "notification":
+            normalized = AgentParsingHelpers.normalizeNotification(event: event)
+
+        case "permissiondenied", "permission_denied":
+            let id = (event["toolUseId"] as? String) ?? (event["tool_use_id"] as? String)
+            let name = (event["toolName"] as? String) ?? (event["tool_name"] as? String) ?? "Permission"
+            let input = (event["toolInput"] as? [String: Any]) ?? (event["tool_input"] as? [String: Any]) ?? [:]
+            let (rawAction, rawDetail) = AgentParsingHelpers.extractRawToolInfo(name: name, input: input, event: event)
+            let reason = (event["reason"] as? String) ?? (event["message"] as? String)
+            let detail = reason.map { AgentParsingHelpers.shortText($0, limit: 64) } ?? rawDetail
+            normalized = .toolFinished(id: id, action: rawAction, detail: detail, failed: true)
+
+        case "stop":
+            let stopReason = (event["reason"] as? String)?.lowercased()
+            if stopReason == "channel_closed" || stopReason == "shutdown" {
+                normalized = .turnCancelled(
+                    message: AgentParsingHelpers.formatCancellationMessage(from: event),
+                    promptId: promptId
+                )
+            } else {
+                normalized = .turnFinished(
+                    summary: AgentParsingHelpers.extractCompletionSummary(from: event),
+                    promptId: promptId
+                )
+            }
+
+        case "stopfailure", "stop_failure":
+            normalized = .turnFailed(
+                message: AgentParsingHelpers.formatFailureMessage(from: event),
+                promptId: promptId
+            )
+
+        case "stopcancelled", "stop_cancelled", "interrupt":
+            normalized = .turnCancelled(
+                message: AgentParsingHelpers.formatCancellationMessage(from: event) ?? "Cancelled by user",
+                promptId: promptId
+            )
+
+        default:
+            normalized = .ignore
+        }
+
+        return HookNormalizationResult(sessionId: sessionId, workspaceRoot: workspaceRoot, event: normalized)
+    }
+
+    public func resolveNativeSessionTitle(sessionId: String, homeDir: URL) -> String? {
+        let metaURL = homeDir.appendingPathComponent(".grok/agent-host/sessions/\(sessionId)/meta.json")
+        guard let data = try? Data(contentsOf: metaURL),
+              let meta = try? JSONDecoder().decode(SessionMeta.self, from: data),
+              let raw = meta.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    public func knownSessionPids(homeDir: URL) -> Set<pid_t> {
+        Set(Self.loadSessionsByPid(homeDir: homeDir).keys)
+    }
+
+    public func observeTab(context: AgentProcessObservationContext) -> AgentTabObservation {
+        var obs = AgentTabObservation()
+        let sessionsByPid = Self.loadSessionsByPid(homeDir: context.homeDir)
+        guard let session = sessionsByPid[context.pid] else {
+            return obs
+        }
+
+        obs.workflowId = "grok-\(String(session.session_id.prefix(16)))"
+        let meta = Self.loadTitleAndSummary(sessionId: session.session_id, homeDir: context.homeDir)
+        obs.title = meta.title
+        obs.summary = meta.summary
+
+        if let hookState = AgentParsingHelpers.loadHookSessionState(
+            brand: .grok,
+            sessionId: session.session_id,
+            in: context.stateDir
+        ) {
+            obs.applyHookState(hookState, now: context.now)
+        }
+        if !obs.isActivelyExecuting, let summary = meta.summary, !summary.isEmpty, obs.statusMessage == nil {
+            obs.statusMessage = summary
+            obs.summary = summary
+        }
+        return obs
+    }
+
+    private static func loadSessionsByPid(homeDir: URL) -> [pid_t: ActiveSession] {
+        let url = homeDir.appendingPathComponent(".grok/active_sessions.json")
+        guard let data = try? Data(contentsOf: url),
+              let list = try? JSONDecoder().decode([ActiveSession].self, from: data) else {
+            return [:]
+        }
+        var map: [pid_t: ActiveSession] = [:]
+        for item in list {
+            if let existing = map[item.pid] {
+                if (item.opened_at ?? "") >= (existing.opened_at ?? "") {
+                    map[item.pid] = item
+                }
+            } else {
+                map[item.pid] = item
+            }
+        }
+        return map
+    }
+
+    private static func loadTitleAndSummary(sessionId: String, homeDir: URL) -> (title: String?, summary: String?) {
+        let sessionDir = homeDir.appendingPathComponent(".grok/agent-host/sessions/\(sessionId)")
+        var title: String?
+        if let data = try? Data(contentsOf: sessionDir.appendingPathComponent("meta.json")),
+           let meta = try? JSONDecoder().decode(SessionMeta.self, from: data),
+           let raw = meta.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            title = raw
+        }
+        var summary: String?
+        if let rawSummary = try? String(contentsOf: sessionDir.appendingPathComponent("grok-last-turn-summary"), encoding: .utf8) {
+            let cleaned = rawSummary
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty {
+                summary = cleaned
+            }
+        }
+        if summary == nil,
+           let rawRecap = try? String(contentsOf: sessionDir.appendingPathComponent("grok-last-recap"), encoding: .utf8),
+           let firstLine = AgentParsingHelpers.extractMeaningfulSummaryLine(rawRecap) {
+            summary = firstLine
+        }
+        return (title, summary)
+    }
+}

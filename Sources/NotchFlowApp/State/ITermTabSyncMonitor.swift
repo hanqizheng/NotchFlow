@@ -140,13 +140,15 @@ public final class ITermTabSyncMonitor {
         if !forceApply && !topologyChanged && !refreshWindows && !hasPendingThresholdCommand {
             return
         }
+        let ttyTopologyChanged = !stateBox.isSameTTYTopology(fp)
         stateBox.setFingerprint(fp)
 
-        // Event-driven window metadata query: ONLY when user opted in AND (topology changed, window focus changed, or forced)
+        // Event-driven window metadata query: ONLY when user opted in AND (TTY topology changed, window focus changed, or forced).
+        // Claude session file mtime updates alone must not spawn AppleScript `osascript` polls.
         let windowMeta: [String: TerminalWindowTabMeta]
         if settings.enableWindowAutomation {
             let automationApps = enabledTerminals.filter(\.supportsWindowAutomation)
-            if !automationApps.isEmpty && (topologyChanged || refreshWindows || forceApply) {
+            if !automationApps.isEmpty && (ttyTopologyChanged || refreshWindows || forceApply) {
                 let fresh = TerminalWindowInspector.inspectWindows(for: automationApps)
                 stateBox.setWindowMeta(fresh)
                 windowMeta = fresh
@@ -174,12 +176,22 @@ public final class ITermTabSyncMonitor {
         stateBox.setNextPendingMaturity(nextMaturity)
 
         let signature = tabs.map { tab in
-            let idleStamp = tab.hostIdleAt.map { Int($0.timeIntervalSince1970) } ?? 0
+            let signalStamp: String
+            switch tab.liveSignal {
+            case .none:
+                signalStamp = "none"
+            case .running:
+                signalStamp = "run"
+            case .waiting(let kind, let action, let detail):
+                signalStamp = "wait:\(kind.rawValue):\(action ?? ""):\(detail ?? "")"
+            case .idle(let since):
+                signalStamp = "idle:\(Int(since.timeIntervalSince1970))"
+            }
             let matureFlag = (!tab.brand.isAIAgent && !tab.isIdleShell && tab.isActivelyExecuting)
                 ? (now.timeIntervalSince(tab.startedAt) >= threshold ? "1" : "0")
                 : "1"
             let winPart = "\(tab.windowId ?? ""):\(tab.windowIndex ?? 0):\(tab.tabIndex ?? 0):\(tab.isInFocusedWindow)"
-            return "\(tab.workflowId)|\(tab.terminalApp.rawValue)|\(tab.brand.rawValue)|\(tab.title)|\(tab.pid)|\(tab.shellPid)|\(tab.isActivelyExecuting)|\(tab.isIdleShell)|\(matureFlag)|\(winPart)|\(idleStamp)"
+            return "\(tab.workflowId)|\(tab.terminalApp.rawValue)|\(tab.brand.rawValue)|\(tab.title)|\(tab.pid)|\(tab.shellPid)|\(tab.isActivelyExecuting)|\(tab.isIdleShell)|\(matureFlag)|\(winPart)|\(signalStamp)"
         }
 
         Task { @MainActor [weak monitor] in
@@ -257,6 +269,23 @@ private final class ScanStateBox: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return fingerprint == candidate
+    }
+
+    /// Compares only the TTY set (terminal app + tty dev) so subprocess churn or Claude session JSON
+    /// mtime updates do not needlessly re-invoke AppleScript window inspection.
+    func isSameTTYTopology(_ candidate: [String]) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return Self.ttyKeys(from: fingerprint) == Self.ttyKeys(from: candidate)
+    }
+
+    private static func ttyKeys(from fp: [String]) -> [String] {
+        fp.compactMap { entry in
+            guard !entry.hasPrefix("agent:") else { return nil }
+            let parts = entry.split(separator: "|", maxSplits: 2)
+            guard parts.count >= 2 else { return nil }
+            return "\(parts[0])|\(parts[1])"
+        }
     }
 
     func setFingerprint(_ newValue: [String]) {

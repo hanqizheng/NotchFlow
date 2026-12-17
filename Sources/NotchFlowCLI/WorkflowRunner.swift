@@ -466,8 +466,20 @@ enum ZshHookGenerator {
                 echo "pi:shell"
               fi
               ;;
-            codex|codex-cli)         echo "codex:shell" ;;
-            antigravity|agy)         echo "antigravity:shell" ;;
+            codex|codex-cli)
+              if [[ -f "$HOME/.codex/hooks.json" ]] && grep -q "hook-bridge codex" "$HOME/.codex/hooks.json" 2>/dev/null; then
+                echo "codex:native"
+              else
+                echo "codex:shell"
+              fi
+              ;;
+            antigravity|agy)
+              if [[ -f "$HOME/.gemini/config/hooks.json" ]] && grep -q "hook-bridge antigravity" "$HOME/.gemini/config/hooks.json" 2>/dev/null; then
+                echo "antigravity:native"
+              else
+                echo "antigravity:shell"
+              fi
+              ;;
             deepseek|deepseek-cli)   echo "deepseek:shell" ;;
             node|npm|pnpm|yarn|npx|tsx|ts-node|bun|vite|next|nuxt|vitest|jest)
                                      echo "node:shell" ;;

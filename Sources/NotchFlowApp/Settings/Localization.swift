@@ -504,6 +504,10 @@ enum L10n {
         case (.claude, .en): return "Claude Code Native Hook"
         case (.pi, .zhHans): return "Pi Agent 原生扩展"
         case (.pi, .en): return "Pi Agent Native Extension"
+        case (.antigravity, .zhHans): return "Antigravity 原生 Hook"
+        case (.antigravity, .en): return "Antigravity Native Hook"
+        case (.codex, .zhHans): return "Codex CLI 原生 Hook"
+        case (.codex, .en): return "Codex CLI Native Hook"
         }
     }
 
@@ -517,6 +521,10 @@ enum L10n {
         case (.claude, .en): return "~/.claude/settings.json · Live tools & prompts"
         case (.pi, .zhHans): return "~/.pi/agent/extensions/notchflow.ts · 实时对话与弹窗"
         case (.pi, .en): return "~/.pi/agent/extensions/notchflow.ts · Live turns & prompts"
+        case (.antigravity, .zhHans): return "~/.gemini/config/hooks.json · 实时工具与对话状态"
+        case (.antigravity, .en): return "~/.gemini/config/hooks.json · Live tools & turn status"
+        case (.codex, .zhHans): return "~/.codex/hooks.json · 实时工具、审批与中断状态"
+        case (.codex, .en): return "~/.codex/hooks.json · Live tools, approvals & interrupts"
         }
     }
 

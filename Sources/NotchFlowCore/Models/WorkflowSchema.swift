@@ -784,8 +784,9 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
     public mutating func complete(status terminalStatus: WorkflowStatus, message: String?, now: Date) {
         self.status = terminalStatus
         self.attentionKind = nil
-        if let message {
-            self.statusMessage = message
+        let trimmedMessage = message?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmedMessage, !trimmedMessage.isEmpty {
+            self.statusMessage = trimmedMessage
         }
         self.finishedAt = now
         self.updatedAt = now
@@ -803,19 +804,30 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
             for idx in activityLog.indices where activityLog[idx].status == .running || activityLog[idx].status == .waitingForInput {
                 activityLog[idx].status = .succeeded
             }
+            if isActivityMode, let trimmedMessage, !trimmedMessage.isEmpty {
+                let prevAction = currentAction
+                self.currentAction = trimmedMessage
+                if let prevAction, !prevAction.isEmpty, prevAction != trimmedMessage {
+                    self.currentDetail = currentDetail.map { "\(prevAction) · \($0)" } ?? prevAction
+                }
+            }
         case .failed:
             if let runningIdx = steps.firstIndex(where: { $0.status == .running || $0.status == .waitingForInput }) {
                 steps[runningIdx].status = .failed
                 steps[runningIdx].finishedAt = now
-                if let message {
-                    steps[runningIdx].detail = message
+                if let trimmedMessage, !trimmedMessage.isEmpty {
+                    steps[runningIdx].detail = trimmedMessage
                 }
             }
             if let runningAct = activityLog.lastIndex(where: { $0.status == .running || $0.status == .waitingForInput }) {
                 activityLog[runningAct].status = .failed
-                if let message {
-                    activityLog[runningAct].detail = message
+                if let trimmedMessage, !trimmedMessage.isEmpty {
+                    activityLog[runningAct].detail = trimmedMessage
                 }
+            }
+            if isActivityMode, let trimmedMessage, !trimmedMessage.isEmpty {
+                self.currentAction = trimmedMessage
+                self.currentDetail = nil
             }
         case .cancelled:
             for idx in steps.indices where steps[idx].status == .running || steps[idx].status == .waitingForInput {
@@ -824,6 +836,10 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
             }
             for idx in activityLog.indices where activityLog[idx].status == .running || activityLog[idx].status == .waitingForInput {
                 activityLog[idx].status = .skipped
+            }
+            if isActivityMode, let trimmedMessage, !trimmedMessage.isEmpty {
+                self.currentAction = trimmedMessage
+                self.currentDetail = nil
             }
         case .running, .waitingForInput:
             break

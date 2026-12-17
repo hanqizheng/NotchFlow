@@ -1,0 +1,318 @@
+import Foundation
+import SQLite3
+
+public struct AntigravityAdapter: AgentAdapter {
+    public let brand: BrandKind = .antigravity
+
+    /// Antigravity parses hook stdout strictly with protojson and expects a valid JSON object (`{}`).
+    public var defaultStdout: String? { "{}\n" }
+
+    public init() {}
+
+    public func normalizeHook(event: [String: Any], context: HookBridgeContext) -> HookNormalizationResult {
+        // Subagent conversations set `rootConversationId != conversationId`.
+        if let rootConv = event["rootConversationId"] as? String,
+           let conv = event["conversationId"] as? String,
+           !rootConv.isEmpty, !conv.isEmpty, rootConv != conv {
+            return .ignored(stdoutText: defaultStdout)
+        }
+        if let sub = (event["subagentType"] as? String) ?? (event["subagent_type"] as? String), !sub.isEmpty {
+            return .ignored(stdoutText: defaultStdout)
+        }
+
+        let rawEvent = ((event["hookEventName"] as? String) ?? (event["hook_event_name"] as? String) ?? "").lowercased()
+        let sessionId = (event["conversationId"] as? String)
+            ?? (event["conversation_id"] as? String)
+            ?? "default"
+        let workspaceRoot = (event["cwd"] as? String)
+            ?? (event["workspacePaths"] as? [String])?.first
+            ?? (event["workspace_roots"] as? [String])?.first
+        let prompt = AgentParsingHelpers.extractPromptText(
+            from: event,
+            keys: ["lastUserInput", "last_user_input", "prompt", "userPrompt"]
+        )
+
+        let normalized: NormalizedHookEvent
+        switch rawEvent {
+        case "sessionstart", "session_start":
+            normalized = .sessionStarted(prompt: prompt)
+
+        case "preinvocation", "pre_invocation":
+            // Antigravity fires PreInvocation before every model call within a turn (`invocationNum == 0` starts a new turn).
+            let invocationNum = (event["invocationNum"] as? Int) ?? (event["invocation_num"] as? Int) ?? 0
+            normalized = .turnStarted(prompt: prompt, promptId: nil, onlyIfNotStarted: invocationNum != 0)
+
+        case "pretooluse", "pre_tool_use":
+            let (id, name, input) = Self.extractNestedToolCall(from: event)
+            if let attention = AgentParsingHelpers.detectInteractiveToolAttention(toolName: name, input: input, event: event) {
+                normalized = .attentionRequested(
+                    entryId: id,
+                    action: attention.action,
+                    detail: attention.detail,
+                    kind: attention.kind,
+                    prompt: prompt
+                )
+            } else {
+                let (action, detail) = AgentParsingHelpers.extractRawToolInfo(name: name, input: input, event: event)
+                normalized = .toolStarted(id: id, action: action, detail: detail, prompt: prompt)
+            }
+
+        case "posttooluse", "post_tool_use":
+            let (id, name, input) = Self.extractNestedToolCall(from: event)
+            normalized = AgentParsingHelpers.normalizeToolFinished(id: id, name: name, input: input, event: event)
+
+        case "stop":
+            let terminationReason = ((event["terminationReason"] as? String)
+                ?? (event["termination_reason"] as? String))?.uppercased()
+            let stopError = (event["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if terminationReason == "USER_CANCELED" || terminationReason == "USER_CANCELLED"
+                || terminationReason == "TERMINAL_CUSTOM_HOOK" {
+                normalized = .turnCancelled(
+                    message: AgentParsingHelpers.formatCancellationMessage(from: event),
+                    promptId: nil
+                )
+            } else if terminationReason == "ERROR"
+                || terminationReason == "MAX_TOKEN_BUDGET_EXCEEDED"
+                || (stopError?.isEmpty == false) {
+                normalized = .turnFailed(
+                    message: AgentParsingHelpers.formatFailureMessage(from: event),
+                    promptId: nil
+                )
+            } else {
+                let summary = AgentParsingHelpers.extractCompletionSummary(from: event)
+                    ?? ((terminationReason == "MAX_INVOCATIONS" || terminationReason == "MAX_FORCED_INVOCATIONS") ? "Reached turn limit" : nil)
+                normalized = .turnFinished(summary: summary, promptId: nil)
+            }
+
+        default:
+            normalized = .ignore
+        }
+
+        return HookNormalizationResult(
+            sessionId: sessionId,
+            workspaceRoot: workspaceRoot,
+            event: normalized,
+            stdoutText: defaultStdout
+        )
+    }
+
+    public func observeTab(context: AgentProcessObservationContext) -> AgentTabObservation {
+        var obs = AgentTabObservation()
+        guard let match = AgentParsingHelpers.findMatchingHookSessionState(
+            brand: .antigravity,
+            cwd: context.cwd,
+            processStartTime: context.startTime,
+            in: context.stateDir
+        ) else {
+            return obs
+        }
+
+        obs.workflowId = match.state.workflowId
+        obs.applyHookState(match.state, now: context.now)
+
+        // Antigravity CLI does not emit a PermissionRequest hook when pausing for user approval
+        // in non-auto mode, but writes `status = 9` (CORTEX_STEP_STATUS_WAITING) directly into
+        // `~/.gemini/antigravity-cli/conversations/<conversationId>.db`.
+        if obs.isActivelyExecuting {
+            let convDir = context.homeDir.appendingPathComponent(".gemini/antigravity-cli/conversations")
+            if let waiting = Self.inspectWaitingState(conversationId: match.sessionId, conversationsDir: convDir) {
+                obs.liveSignal = .waiting(kind: waiting.kind, action: waiting.action, detail: waiting.detail)
+                if let action = waiting.action, !action.isEmpty {
+                    obs.summary = action
+                }
+                if let detail = waiting.detail, !detail.isEmpty {
+                    obs.detail = detail
+                }
+            } else {
+                // Authoritative confirmation from SQLite that the active turn is NOT blocked in WAITING.
+                obs.liveSignal = .running
+            }
+        }
+        return obs
+    }
+
+    public func matchesProcessComm(_ commLower: String) -> Bool {
+        commLower == "agy" || commLower.contains("antigravity") || commLower == "node"
+    }
+
+    public func watchFingerprint(homeDir: URL) -> [String] {
+        let dir = homeDir.appendingPathComponent(".gemini/antigravity-cli/conversations")
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        return urls
+            .filter { $0.pathExtension == "db" || $0.lastPathComponent.hasSuffix(".db-wal") }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            .map { url in
+                let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                let mtime = vals?.contentModificationDate?.timeIntervalSince1970 ?? 0
+                let size = vals?.fileSize ?? 0
+                return "\(url.lastPathComponent):\(Int(mtime * 10)):\(size)"
+            }
+    }
+
+    // MARK: - Antigravity Payload & SQLite Waiting Step Inspection
+
+    private static func extractNestedToolCall(from event: [String: Any]) -> (id: String?, name: String, input: [String: Any]) {
+        let nested = (event["toolCall"] as? [String: Any]) ?? (event["tool_call"] as? [String: Any])
+        let id = (nested?["id"] as? String) ?? (event["toolUseId"] as? String)
+        let name = (nested?["name"] as? String) ?? (event["toolName"] as? String) ?? "tool"
+        let input = (nested?["args"] as? [String: Any])
+            ?? (nested?["arguments"] as? [String: Any])
+            ?? (nested?["input"] as? [String: Any])
+            ?? (event["toolInput"] as? [String: Any])
+            ?? [:]
+        return (id, name, input)
+    }
+
+    internal struct WaitingStep: Equatable, Sendable {
+        let kind: AttentionKind
+        let action: String?
+        let detail: String?
+    }
+
+    internal static func inspectWaitingState(
+        conversationId: String,
+        conversationsDir: URL? = nil
+    ) -> WaitingStep? {
+        guard !conversationId.isEmpty,
+              !conversationId.contains("/"),
+              !conversationId.contains("..") else {
+            return nil
+        }
+        let baseDir = conversationsDir ?? FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".gemini/antigravity-cli/conversations")
+        let dbURL = baseDir.appendingPathComponent("\(conversationId).db")
+        guard FileManager.default.fileExists(atPath: dbURL.path) else {
+            return nil
+        }
+
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+              let db else {
+            if let db { sqlite3_close(db) }
+            return nil
+        }
+        defer { sqlite3_close(db) }
+
+        sqlite3_busy_timeout(db, 100)
+        sqlite3_exec(db, "PRAGMA query_only = ON;", nil, nil, nil)
+
+        var stmt: OpaquePointer?
+        let sql = "SELECT status, metadata FROM steps ORDER BY idx DESC LIMIT 1;"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
+              let stmt else {
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        guard sqlite3_step(stmt) == SQLITE_ROW else {
+            return nil
+        }
+        let status = Int(sqlite3_column_int(stmt, 0))
+        // `CORTEX_STEP_STATUS_WAITING == 9` in Antigravity's CortexStepStatus protobuf enum.
+        guard status == 9 else {
+            return nil
+        }
+
+        var metadataData: Data?
+        if let blob = sqlite3_column_blob(stmt, 1) {
+            let count = Int(sqlite3_column_bytes(stmt, 1))
+            if count > 0 {
+                metadataData = Data(bytes: blob, count: count)
+            }
+        }
+        return parseWaitingMetadata(metadataData)
+    }
+
+    internal static func parseWaitingMetadata(_ data: Data?) -> WaitingStep {
+        guard let data, !data.isEmpty,
+              let toolCall = extractProtobufBytesField(from: data, targetFieldNumber: 4) else {
+            return WaitingStep(kind: .permission, action: nil, detail: nil)
+        }
+        let toolName = extractProtobufStringField(from: toolCall, targetFieldNumber: 2)
+        let argsJSON = extractProtobufStringField(from: toolCall, targetFieldNumber: 3)
+
+        let lowerName = (toolName ?? "").lowercased()
+        let kind: AttentionKind
+        if lowerName.contains("ask") || lowerName.contains("question") || lowerName.contains("user_input") {
+            kind = .question
+        } else if lowerName == "notify_user" || lowerName.contains("plan") || lowerName.contains("mode") {
+            kind = .confirmation
+        } else {
+            kind = .permission
+        }
+
+        var detail: String?
+        if let argsJSON,
+           let raw = argsJSON.data(using: .utf8),
+           let obj = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any] {
+            let (_, extracted) = AgentParsingHelpers.extractRawToolInfo(name: toolName ?? "tool", input: obj)
+            detail = extracted
+        }
+        let action = toolName.flatMap { name -> String? in
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : AgentParsingHelpers.shortText(trimmed, limit: 22)
+        }
+        return WaitingStep(kind: kind, action: action, detail: detail)
+    }
+
+    private static func readProtobufVarint(from data: Data, index: inout Int) -> UInt64? {
+        var result: UInt64 = 0
+        var shift: UInt64 = 0
+        while index < data.count {
+            let byte = data[index]
+            index += 1
+            result |= UInt64(byte & 0x7F) << shift
+            if (byte & 0x80) == 0 {
+                return result
+            }
+            shift += 7
+            if shift >= 64 { return nil }
+        }
+        return nil
+    }
+
+    private static func extractProtobufBytesField(from data: Data, targetFieldNumber: Int) -> Data? {
+        var idx = 0
+        while idx < data.count {
+            guard let tag = readProtobufVarint(from: data, index: &idx) else { return nil }
+            let fieldNumber = Int(tag >> 3)
+            let wireType = Int(tag & 0x07)
+            switch wireType {
+            case 0:
+                guard readProtobufVarint(from: data, index: &idx) != nil else { return nil }
+            case 1:
+                guard idx + 8 <= data.count else { return nil }
+                idx += 8
+            case 2:
+                guard let lenU64 = readProtobufVarint(from: data, index: &idx),
+                      lenU64 <= UInt64(data.count - idx) else { return nil }
+                let len = Int(lenU64)
+                let slice = data[idx..<(idx + len)]
+                idx += len
+                if fieldNumber == targetFieldNumber {
+                    return Data(slice)
+                }
+            case 5:
+                guard idx + 4 <= data.count else { return nil }
+                idx += 4
+            default:
+                return nil
+            }
+        }
+        return nil
+    }
+
+    private static func extractProtobufStringField(from data: Data, targetFieldNumber: Int) -> String? {
+        guard let bytes = extractProtobufBytesField(from: data, targetFieldNumber: targetFieldNumber) else {
+            return nil
+        }
+        return String(data: bytes, encoding: .utf8)
+    }
+}
