@@ -607,7 +607,8 @@ struct ExpandedIslandView: View {
                     status: workflow.status,
                     statusColor: neonColor,
                     size: 34,
-                    enableNeon: true
+                    enableNeon: true,
+                    showStatusDot: false
                 )
                 .fixedSize()
             } else {
@@ -746,7 +747,17 @@ struct ExpandedIslandView: View {
     }
 
     private var filteredSubtitle: String? {
-        guard let raw = workflow.statusMessage ?? workflow.subtitle else { return nil }
+        // Keep header subtitle strictly for workspace/context when activity card already displays statusMessage.
+        let raw: String?
+        if workflow.isActivityMode,
+           let statusMsg = workflow.statusMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !statusMsg.isEmpty,
+           (statusMsg == workflow.liveActionTitle || statusMsg == workflow.liveActionDetail) {
+            raw = workflow.subtitle
+        } else {
+            raw = workflow.statusMessage ?? workflow.subtitle
+        }
+        guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         if workflow.isActivityMode {
@@ -831,10 +842,14 @@ struct ExpandedIslandView: View {
                     .fill(.white.opacity(0.075))
             )
 
-            let historyEntries = Array(workflow.activityLog.suffix(5).reversed())
-            if historyEntries.count > 1 {
+            let reversedLog = Array(workflow.activityLog.suffix(6).reversed())
+            let heroShowsLatestLog = reversedLog.first.map {
+                $0.label == workflow.liveActionTitle && $0.detail == workflow.liveActionDetail
+            } ?? false
+            let historyRows = Array((heroShowsLatestLog ? reversedLog.dropFirst() : ArraySlice(reversedLog)).prefix(4))
+            if !historyRows.isEmpty {
                 VStack(alignment: .leading, spacing: 3) {
-                    ForEach(historyEntries.dropFirst()) { entry in
+                    ForEach(historyRows) { entry in
                         HStack(spacing: 10) {
                             AnimatedStepLogo(
                                 status: entry.status,

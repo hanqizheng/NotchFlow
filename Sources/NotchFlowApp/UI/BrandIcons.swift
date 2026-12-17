@@ -42,6 +42,7 @@ struct BrandIconBadge: View {
     let statusColor: Color
     let size: CGFloat
     var enableNeon: Bool = false
+    var showStatusDot: Bool = true
 
     var body: some View {
         let brandColor = Self.brandPrimaryColor(for: brand)
@@ -74,12 +75,14 @@ struct BrandIconBadge: View {
             }
             .frame(width: size, height: size)
 
-            SubduedCornerStatusDot(
-                status: status,
-                color: statusColor,
-                size: badgeSize
-            )
-            .offset(x: badgeSize * 0.24, y: badgeSize * 0.22)
+            if showStatusDot {
+                SubduedCornerStatusDot(
+                    status: status,
+                    color: statusColor,
+                    size: badgeSize
+                )
+                .offset(x: badgeSize * 0.24, y: badgeSize * 0.22)
+            }
         }
         .frame(width: size, height: size)
     }
