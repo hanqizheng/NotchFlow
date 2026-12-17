@@ -5,16 +5,63 @@ import NotchFlowCore
 
 @MainActor
 final class GlobalHotKeyManager {
-    private var hotKeyRef: EventHotKeyRef?
+    enum Action: UInt32, CaseIterable {
+        case toggleIsland = 1
+        case toggleExpand = 2
+        case jumpToTerminal = 3
+        case switchWindowPrev = 4
+        case switchWindowNext = 5
+        case switchTabPrev = 6
+        case switchTabNext = 7
+    }
+
+    private var hotKeyRefs: [Action: EventHotKeyRef] = [:]
+    private var handlers: [Action: () -> Void] = [:]
     private var eventHandlerRef: EventHandlerRef?
-    private var onTrigger: (() -> Void)?
 
     private static let signature: OSType = 0x4E464C57 // 'NFLW'
-    private static let hotKeyID: UInt32 = 1
 
-    func register(binding: ShortcutBinding, onTrigger: @escaping () -> Void) {
-        unregister()
-        self.onTrigger = onTrigger
+    func register(action: Action, binding: ShortcutBinding, onTrigger: @escaping () -> Void) {
+        unregister(action: action)
+        handlers[action] = onTrigger
+        ensureEventHandlerInstalled()
+
+        let hkID = EventHotKeyID(signature: Self.signature, id: action.rawValue)
+        var ref: EventHotKeyRef?
+        let status = RegisterEventHotKey(
+            binding.keyCode,
+            binding.carbonModifiers,
+            hkID,
+            GetApplicationEventTarget(),
+            0,
+            &ref
+        )
+        if status == noErr, let ref {
+            hotKeyRefs[action] = ref
+        }
+    }
+
+    func unregister(action: Action) {
+        if let ref = hotKeyRefs.removeValue(forKey: action) {
+            UnregisterEventHotKey(ref)
+        }
+        handlers.removeValue(forKey: action)
+    }
+
+    func unregisterAll() {
+        for ref in hotKeyRefs.values {
+            UnregisterEventHotKey(ref)
+        }
+        hotKeyRefs.removeAll()
+        handlers.removeAll()
+        if let eventHandlerRef {
+            RemoveEventHandler(eventHandlerRef)
+            self.eventHandlerRef = nil
+        }
+    }
+
+    private func ensureEventHandlerInstalled() {
+        guard eventHandlerRef == nil else { return }
 
         var eventType = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
@@ -22,7 +69,7 @@ final class GlobalHotKeyManager {
         )
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        let installStatus = InstallEventHandler(
+        InstallEventHandler(
             GetApplicationEventTarget(),
             { _, event, userData -> OSStatus in
                 guard let userData, let event else { return OSStatus(eventNotHandledErr) }
@@ -36,12 +83,14 @@ final class GlobalHotKeyManager {
                     nil,
                     &hkID
                 )
-                guard err == noErr, hkID.signature == GlobalHotKeyManager.signature else {
+                guard err == noErr,
+                      hkID.signature == GlobalHotKeyManager.signature,
+                      let action = Action(rawValue: hkID.id) else {
                     return OSStatus(eventNotHandledErr)
                 }
                 let manager = Unmanaged<GlobalHotKeyManager>.fromOpaque(userData).takeUnretainedValue()
                 Task { @MainActor in
-                    manager.onTrigger?()
+                    manager.handlers[action]?()
                 }
                 return noErr
             },
@@ -50,29 +99,6 @@ final class GlobalHotKeyManager {
             selfPtr,
             &eventHandlerRef
         )
-
-        guard installStatus == noErr else { return }
-
-        let hkID = EventHotKeyID(signature: Self.signature, id: Self.hotKeyID)
-        RegisterEventHotKey(
-            binding.keyCode,
-            binding.carbonModifiers,
-            hkID,
-            GetApplicationEventTarget(),
-            0,
-            &hotKeyRef
-        )
-    }
-
-    func unregister() {
-        if let hotKeyRef {
-            UnregisterEventHotKey(hotKeyRef)
-            self.hotKeyRef = nil
-        }
-        if let eventHandlerRef {
-            RemoveEventHandler(eventHandlerRef)
-            self.eventHandlerRef = nil
-        }
     }
 
     static func binding(from event: NSEvent) -> ShortcutBinding? {
@@ -115,7 +141,8 @@ final class GlobalHotKeyManager {
             18: "1", 19: "2", 20: "3", 21: "4", 22: "6", 23: "5", 24: "=", 25: "9", 26: "7",
             27: "-", 28: "8", 29: "0", 30: "]", 31: "O", 32: "U", 33: "[", 34: "I", 35: "P",
             37: "L", 38: "J", 40: "K", 45: "N", 46: "M",
-            49: "Space", 50: "`",
+            48: "Tab", 49: "Space", 50: "`",
+            123: "←", 124: "→", 125: "↓", 126: "↑",
             122: "F1", 120: "F2", 99: "F3", 118: "F4", 96: "F5", 97: "F6",
             98: "F7", 100: "F8", 101: "F9", 109: "F10", 103: "F11", 111: "F12"
         ]

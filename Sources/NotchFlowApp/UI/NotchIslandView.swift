@@ -66,6 +66,7 @@ struct NotchIslandView: View {
                             multiWindowPolicy: store.settingsStore.multiWindowPolicy,
                             windowAutomationEnabled: store.settingsStore.enableWindowAutomation,
                             hideShortcutLabel: store.settingsStore.toggleShortcut.displayLabel,
+                            jumpShortcutLabel: store.settingsStore.jumpShortcut.displayLabel,
                             onSelectWorkflow: { id in
                                 withAnimation(.spring(response: 0.26, dampingFraction: 0.96)) {
                                     store.select(workflowId: id)

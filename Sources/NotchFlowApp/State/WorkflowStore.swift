@@ -15,6 +15,7 @@ public final class WorkflowStore {
     public private(set) var engine = WorkflowEngine(maxHistoryCount: 10)
     public private(set) var isExpanded = false
     public private(set) var isHovered = false
+    public private(set) var isPinnedExpanded = false
     public private(set) var socketStatus: String = "未启动"
     public private(set) var lastError: String?
     public var measuredExpandedHeight: CGFloat?
@@ -197,6 +198,7 @@ public final class WorkflowStore {
         _ = engine.dismiss(workflowId: workflowId)
         if engine.activeWorkflows.isEmpty {
             isExpanded = false
+            isPinnedExpanded = false
             isHovered = false
             cancelHoverTasks()
         }
@@ -213,6 +215,7 @@ public final class WorkflowStore {
         engine.dismissCompleted()
         if engine.activeWorkflows.isEmpty {
             isExpanded = false
+            isPinnedExpanded = false
             isHovered = false
             cancelHoverTasks()
         }
@@ -228,6 +231,7 @@ public final class WorkflowStore {
         dismissTasks.removeAll()
         engine.clearAll()
         isExpanded = false
+        isPinnedExpanded = false
         isHovered = false
         cancelHoverTasks()
     }
@@ -265,6 +269,7 @@ public final class WorkflowStore {
         )
         if engine.activeWorkflows.isEmpty {
             isExpanded = false
+            isPinnedExpanded = false
             isHovered = false
             cancelHoverTasks()
         }
@@ -278,21 +283,109 @@ public final class WorkflowStore {
               let tty = workflow.terminalTTY, !tty.isEmpty else {
             return
         }
+        if isPinnedExpanded {
+            collapse()
+        }
         DispatchQueue.global(qos: .userInitiated).async {
             _ = TerminalWindowInspector.focusTab(app: app, tty: tty)
         }
     }
 
+    public func canFocusTerminalTab(for workflow: WorkflowState?) -> Bool {
+        guard settingsStore.enableWindowAutomation,
+              let workflow,
+              let app = workflow.terminalApp,
+              app.supportsWindowAutomation,
+              let tty = workflow.terminalTTY, !tty.isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    public func focusPrimaryTerminalTab() {
+        engine.ensureValidSelection()
+        if let primary = primaryWorkflow, canFocusTerminalTab(for: primary) {
+            focusTerminalTab(for: primary)
+            return
+        }
+        if let fallback = WorkflowState.prioritizedForDisplay(activeWorkflows).first(where: { canFocusTerminalTab(for: $0) }) {
+            focusTerminalTab(for: fallback)
+        }
+    }
+
+    public func cycleTabViaShortcut(step: Int) {
+        guard !activeWorkflows.isEmpty else { return }
+        if !settingsStore.islandEnabled {
+            settingsStore.islandEnabled = true
+        }
+        engine.ensureValidSelection()
+        if let targetId = WorkflowState.adjacentTabWorkflowId(
+            in: activeWorkflows,
+            currentId: selectedWorkflowId ?? primaryWorkflow?.id,
+            multiWindowPolicy: settingsStore.multiWindowPolicy,
+            step: step
+        ) {
+            engine.select(workflowId: targetId)
+        }
+        // Keep the island pinned open across shortcut navigation even if the newly selected
+        // tab is shorter than the previous one and moves the pointer below the bottom edge.
+        cancelHoverTasks()
+        isPinnedExpanded = true
+        isExpanded = true
+    }
+
+    public func cycleWindowViaShortcut(step: Int) {
+        guard !activeWorkflows.isEmpty else { return }
+        if !settingsStore.islandEnabled {
+            settingsStore.islandEnabled = true
+        }
+        engine.ensureValidSelection()
+        if let targetId = WorkflowState.adjacentWindowWorkflowId(
+            in: activeWorkflows,
+            currentId: selectedWorkflowId ?? primaryWorkflow?.id,
+            step: step
+        ) {
+            engine.select(workflowId: targetId)
+        }
+        cancelHoverTasks()
+        isPinnedExpanded = true
+        isExpanded = true
+    }
+
     public func toggleExpanded() {
         guard primaryWorkflow != nil else { return }
+        if !settingsStore.islandEnabled {
+            settingsStore.islandEnabled = true
+        }
         engine.ensureValidSelection()
         cancelHoverTasks()
-        isExpanded.toggle()
+        if isExpanded {
+            collapse()
+        } else {
+            isPinnedExpanded = false
+            isExpanded = true
+        }
+    }
+
+    public func toggleExpandedViaShortcut() {
+        guard primaryWorkflow != nil else { return }
+        if !settingsStore.islandEnabled {
+            settingsStore.islandEnabled = true
+        }
+        engine.ensureValidSelection()
+        cancelHoverTasks()
+        if isExpanded {
+            collapse()
+        } else {
+            isPinnedExpanded = true
+            isExpanded = true
+        }
     }
 
     public func collapse() {
         cancelHoverTasks()
         isExpanded = false
+        isPinnedExpanded = false
         if settingsStore.autoFocusRunningWorkflow {
             engine.focusNextRunningIfCurrentTerminal()
         }
@@ -302,6 +395,7 @@ public final class WorkflowStore {
         guard settingsStore.islandEnabled, primaryWorkflow != nil else {
             isHovered = false
             isExpanded = false
+            isPinnedExpanded = false
             cancelHoverTasks()
             return
         }
@@ -310,6 +404,11 @@ public final class WorkflowStore {
         cancelHoverTasks()
 
         if hovering {
+            if isExpanded && isPinnedExpanded {
+                // Once the user moves the pointer into a shortcut-expanded island,
+                // leaving the island can naturally auto-collapse it again.
+                isPinnedExpanded = false
+            }
             guard settingsStore.hoverToExpand, !isExpanded else { return }
             let delayMs = max(0, settingsStore.hoverExpandDelayMs)
             hoverExpandTask = Task { [weak self] in
@@ -317,15 +416,16 @@ public final class WorkflowStore {
                 guard !Task.isCancelled else { return }
                 if let self, self.isHovered, self.settingsStore.islandEnabled, self.primaryWorkflow != nil {
                     self.engine.ensureValidSelection()
+                    self.isPinnedExpanded = false
                     self.isExpanded = true
                 }
             }
         } else {
-            guard isExpanded else { return }
+            guard isExpanded, !isPinnedExpanded else { return }
             hoverCollapseTask = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(260))
                 guard !Task.isCancelled else { return }
-                if let self, !self.isHovered {
+                if let self, !self.isHovered, !self.isPinnedExpanded {
                     self.isExpanded = false
                     if self.settingsStore.autoFocusRunningWorkflow {
                         self.engine.focusNextRunningIfCurrentTerminal()

@@ -142,12 +142,54 @@ public struct ShortcutBinding: Codable, Equatable, Sendable {
         carbonModifiers: 2048 | 512, // optionKey | shiftKey (⌥⇧N)
         displayLabel: "⌥⇧N"
     )
+
+    public static let defaultToggleExpand = ShortcutBinding(
+        keyCode: 14, // kVK_ANSI_E
+        carbonModifiers: 2048 | 512, // optionKey | shiftKey (⌥⇧E)
+        displayLabel: "⌥⇧E"
+    )
+
+    public static let defaultJumpToTerminal = ShortcutBinding(
+        keyCode: 38, // kVK_ANSI_J
+        carbonModifiers: 2048 | 512, // optionKey | shiftKey (⌥⇧J)
+        displayLabel: "⌥⇧J"
+    )
+
+    public static let defaultSwitchWindowPrev = ShortcutBinding(
+        keyCode: 123, // kVK_LeftArrow
+        carbonModifiers: 256 | 512, // cmdKey | shiftKey (⇧⌘←)
+        displayLabel: "⇧⌘←"
+    )
+
+    public static let defaultSwitchWindowNext = ShortcutBinding(
+        keyCode: 124, // kVK_RightArrow
+        carbonModifiers: 256 | 512, // cmdKey | shiftKey (⇧⌘→)
+        displayLabel: "⇧⌘→"
+    )
+
+    public static let defaultSwitchTabPrev = ShortcutBinding(
+        keyCode: 123, // kVK_LeftArrow
+        carbonModifiers: 2048 | 512, // optionKey | shiftKey (⌥⇧←)
+        displayLabel: "⌥⇧←"
+    )
+
+    public static let defaultSwitchTabNext = ShortcutBinding(
+        keyCode: 124, // kVK_RightArrow
+        carbonModifiers: 2048 | 512, // optionKey | shiftKey (⌥⇧→)
+        displayLabel: "⌥⇧→"
+    )
 }
 
 public struct NotchFlowSettings: Codable, Equatable, Sendable {
     public var language: AppLanguage
     public var islandEnabled: Bool
     public var toggleShortcut: ShortcutBinding
+    public var expandShortcut: ShortcutBinding
+    public var jumpShortcut: ShortcutBinding
+    public var switchWindowPrevShortcut: ShortcutBinding
+    public var switchWindowNextShortcut: ShortcutBinding
+    public var switchTabPrevShortcut: ShortcutBinding
+    public var switchTabNextShortcut: ShortcutBinding
 
     // Workflow integration settings
     public var retainCompletedWorkflows: Bool
@@ -202,6 +244,12 @@ public struct NotchFlowSettings: Codable, Equatable, Sendable {
         language: AppLanguage = .zhHans,
         islandEnabled: Bool = true,
         toggleShortcut: ShortcutBinding = .defaultToggleIsland,
+        expandShortcut: ShortcutBinding = .defaultToggleExpand,
+        jumpShortcut: ShortcutBinding = .defaultJumpToTerminal,
+        switchWindowPrevShortcut: ShortcutBinding = .defaultSwitchWindowPrev,
+        switchWindowNextShortcut: ShortcutBinding = .defaultSwitchWindowNext,
+        switchTabPrevShortcut: ShortcutBinding = .defaultSwitchTabPrev,
+        switchTabNextShortcut: ShortcutBinding = .defaultSwitchTabNext,
         retainCompletedWorkflows: Bool = true,
         defaultAutoDismissSeconds: Double = 6.0,
         autoFocusRunningWorkflow: Bool = true,
@@ -223,6 +271,12 @@ public struct NotchFlowSettings: Codable, Equatable, Sendable {
         self.language = language
         self.islandEnabled = islandEnabled
         self.toggleShortcut = toggleShortcut
+        self.expandShortcut = expandShortcut
+        self.jumpShortcut = jumpShortcut
+        self.switchWindowPrevShortcut = switchWindowPrevShortcut
+        self.switchWindowNextShortcut = switchWindowNextShortcut
+        self.switchTabPrevShortcut = switchTabPrevShortcut
+        self.switchTabNextShortcut = switchTabNextShortcut
         self.retainCompletedWorkflows = retainCompletedWorkflows
         self.defaultAutoDismissSeconds = defaultAutoDismissSeconds
         self.autoFocusRunningWorkflow = autoFocusRunningWorkflow
@@ -243,7 +297,8 @@ public struct NotchFlowSettings: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case language, islandEnabled, toggleShortcut
+        case language, islandEnabled, toggleShortcut, expandShortcut, jumpShortcut
+        case switchWindowPrevShortcut, switchWindowNextShortcut, switchTabPrevShortcut, switchTabNextShortcut
         case retainCompletedWorkflows, defaultAutoDismissSeconds, autoFocusRunningWorkflow
         case hoverToExpand, hoverExpandDelayMs, maxHistoryCount
         case terminalTrackingEnabled, autoConnectNativeHooks, syncExistingTerminalTabsOnLaunch
@@ -256,6 +311,12 @@ public struct NotchFlowSettings: Codable, Equatable, Sendable {
         self.language = try c.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .zhHans
         self.islandEnabled = try c.decodeIfPresent(Bool.self, forKey: .islandEnabled) ?? true
         self.toggleShortcut = try c.decodeIfPresent(ShortcutBinding.self, forKey: .toggleShortcut) ?? .defaultToggleIsland
+        self.expandShortcut = try c.decodeIfPresent(ShortcutBinding.self, forKey: .expandShortcut) ?? .defaultToggleExpand
+        self.jumpShortcut = try c.decodeIfPresent(ShortcutBinding.self, forKey: .jumpShortcut) ?? .defaultJumpToTerminal
+        self.switchWindowPrevShortcut = try c.decodeIfPresent(ShortcutBinding.self, forKey: .switchWindowPrevShortcut) ?? .defaultSwitchWindowPrev
+        self.switchWindowNextShortcut = try c.decodeIfPresent(ShortcutBinding.self, forKey: .switchWindowNextShortcut) ?? .defaultSwitchWindowNext
+        self.switchTabPrevShortcut = try c.decodeIfPresent(ShortcutBinding.self, forKey: .switchTabPrevShortcut) ?? .defaultSwitchTabPrev
+        self.switchTabNextShortcut = try c.decodeIfPresent(ShortcutBinding.self, forKey: .switchTabNextShortcut) ?? .defaultSwitchTabNext
         self.retainCompletedWorkflows = try c.decodeIfPresent(Bool.self, forKey: .retainCompletedWorkflows) ?? true
         self.defaultAutoDismissSeconds = try c.decodeIfPresent(Double.self, forKey: .defaultAutoDismissSeconds) ?? 6.0
         self.autoFocusRunningWorkflow = try c.decodeIfPresent(Bool.self, forKey: .autoFocusRunningWorkflow) ?? true

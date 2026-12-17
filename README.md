@@ -20,7 +20,7 @@
 
 When you run AI coding agents or long builds across multiple terminal tabs, switching back just to check *"is it still running, finished, or waiting for my approval?"* breaks focus.
 
-NotchFlow turns the MacBook Pro physical notch into a quiet, ultra-lightweight (`0.0%–0.4%` CPU) ambient status bar. It stays compact until you hover or click, surfaces prompts that need your decision, and hides instantly with **`⌥⇧N`**.
+NotchFlow turns the MacBook Pro physical notch into a quiet, ultra-lightweight (`0.0%–0.4%` CPU) ambient status bar. It stays compact until you hover, click, or press **`⌥⇧E`**, surfaces prompts that need your decision, prioritizes running tabs first, navigates tabs/windows (`⌥⇧←/→`, `⇧⌘←/→`) and jumps straight to the active terminal tab (`⌥⇧J`), and hides instantly with **`⌥⇧N`**.
 
 ---
 

@@ -114,7 +114,7 @@ struct SettingsRootView: View {
         return SettingsSection.allCases.filter { sec in
             sec.title(lang: lang).lowercased().contains(q)
                 || sec.rawValue.lowercased().contains(q)
-                || (sec == .general && (q.contains("hot") || q.contains("key") || q.contains("lang") || q.contains("login") || q.contains("hover") || q.contains("快捷") || q.contains("语言") || q.contains("开机") || q.contains("悬停") || q.contains("保留")))
+                || (sec == .general && (q.contains("hot") || q.contains("key") || q.contains("expand") || q.contains("jump") || q.contains("switch") || q.contains("window") || q.contains("tab") || q.contains("lang") || q.contains("login") || q.contains("hover") || q.contains("快捷") || q.contains("展开") || q.contains("跳转") || q.contains("切换") || q.contains("窗口") || q.contains("标签") || q.contains("语言") || q.contains("开机") || q.contains("悬停") || q.contains("保留")))
                 || (sec == .terminalSync && (q.contains("term") || q.contains("iterm") || q.contains("ghostty") || q.contains("wez") || q.contains("kitty") || q.contains("warp") || q.contains("window") || q.contains("tab") || q.contains("窗口") || q.contains("标签") || q.contains("模式") || q.contains("同步")))
                 || (sec == .filters && (q.contains("filter") || q.contains("ignore") || q.contains("threshold") || q.contains("brand") || q.contains("claude") || q.contains("grok") || q.contains("node") || q.contains("过滤") || q.contains("忽略") || q.contains("阈值") || q.contains("图标")))
                 || (sec == .integrations && (q.contains("hook") || q.contains("socket") || q.contains("ipc") || q.contains("cli") || q.contains("zsh") || q.contains("接入") || q.contains("协议")))
@@ -880,6 +880,94 @@ struct SettingsRootView: View {
                 SettingsRowDivider()
 
                 SettingsRow(
+                    icon: "arrow.up.left.and.arrow.down.right",
+                    iconBg: Color(red: 0.24, green: 0.66, blue: 0.98),
+                    title: L10n.expandShortcutTitle(lang),
+                    subtitle: L10n.expandShortcutDesc(lang)
+                ) {
+                    HStack(spacing: 8) {
+                        ShortcutRecorderButton(
+                            binding: $settingsStore.expandShortcut,
+                            language: lang
+                        )
+                        Button(L10n.resetDefault(lang)) {
+                            settingsStore.resetExpandShortcut()
+                        }
+                        .buttonStyle(RaycastPillButtonStyle())
+                    }
+                }
+
+                SettingsRowDivider()
+
+                SettingsRow(
+                    icon: "arrow.up.forward.app.fill",
+                    iconBg: Color(red: 0.28, green: 0.78, blue: 0.54),
+                    title: L10n.jumpShortcutTitle(lang),
+                    subtitle: L10n.jumpShortcutDesc(lang)
+                ) {
+                    HStack(spacing: 8) {
+                        ShortcutRecorderButton(
+                            binding: $settingsStore.jumpShortcut,
+                            language: lang
+                        )
+                        Button(L10n.resetDefault(lang)) {
+                            settingsStore.resetJumpShortcut()
+                        }
+                        .buttonStyle(RaycastPillButtonStyle())
+                    }
+                }
+
+                SettingsRowDivider()
+
+                SettingsRow(
+                    icon: "rectangle.stack",
+                    iconBg: Color(red: 0.92, green: 0.56, blue: 0.22),
+                    title: L10n.switchTabShortcutTitle(lang),
+                    subtitle: L10n.switchTabShortcutDesc(lang)
+                ) {
+                    HStack(spacing: 6) {
+                        ShortcutRecorderButton(
+                            binding: $settingsStore.switchTabPrevShortcut,
+                            language: lang
+                        )
+                        ShortcutRecorderButton(
+                            binding: $settingsStore.switchTabNextShortcut,
+                            language: lang
+                        )
+                        Button(L10n.resetDefault(lang)) {
+                            settingsStore.resetSwitchTabShortcuts()
+                        }
+                        .buttonStyle(RaycastPillButtonStyle())
+                    }
+                }
+
+                SettingsRowDivider()
+
+                SettingsRow(
+                    icon: "macwindow.on.rectangle",
+                    iconBg: Color(red: 0.42, green: 0.56, blue: 0.96),
+                    title: L10n.switchWindowShortcutTitle(lang),
+                    subtitle: L10n.switchWindowShortcutDesc(lang)
+                ) {
+                    HStack(spacing: 6) {
+                        ShortcutRecorderButton(
+                            binding: $settingsStore.switchWindowPrevShortcut,
+                            language: lang
+                        )
+                        ShortcutRecorderButton(
+                            binding: $settingsStore.switchWindowNextShortcut,
+                            language: lang
+                        )
+                        Button(L10n.resetDefault(lang)) {
+                            settingsStore.resetSwitchWindowShortcuts()
+                        }
+                        .buttonStyle(RaycastPillButtonStyle())
+                    }
+                }
+
+                SettingsRowDivider()
+
+                SettingsRow(
                     icon: "globe",
                     iconBg: Color(red: 0.24, green: 0.74, blue: 0.56),
                     title: L10n.languageTitle(lang),
@@ -1097,6 +1185,7 @@ private struct LiquidGlassCapsuleModifier: ViewModifier {
     var interactive: Bool = false
 
     func body(content: Content) -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             if interactive {
                 content.glassEffect(.regular.interactive(), in: .capsule)
@@ -1109,6 +1198,12 @@ private struct LiquidGlassCapsuleModifier: ViewModifier {
                     .fill(Color.white.opacity(fallbackOpacity))
             )
         }
+        #else
+        content.background(
+            Capsule()
+                .fill(Color.white.opacity(fallbackOpacity))
+        )
+        #endif
     }
 }
 
@@ -1254,6 +1349,7 @@ private struct RaycastPillButtonStyle: ButtonStyle {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
 
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             label
                 .glassEffect(
@@ -1273,6 +1369,17 @@ private struct RaycastPillButtonStyle: ButtonStyle {
                         )
                 )
         }
+        #else
+        label
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(
+                        emphasized
+                            ? Color.white.opacity(configuration.isPressed ? 0.22 : 0.16)
+                            : Color.white.opacity(configuration.isPressed ? 0.16 : 0.10)
+                    )
+            )
+        #endif
     }
 }
 

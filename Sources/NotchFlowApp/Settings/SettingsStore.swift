@@ -7,6 +7,12 @@ import Observation
 public final class SettingsStore {
     public var settings: NotchFlowSettings
     public var onShortcutChanged: ((ShortcutBinding) -> Void)?
+    public var onExpandShortcutChanged: ((ShortcutBinding) -> Void)?
+    public var onJumpShortcutChanged: ((ShortcutBinding) -> Void)?
+    public var onSwitchWindowPrevShortcutChanged: ((ShortcutBinding) -> Void)?
+    public var onSwitchWindowNextShortcutChanged: ((ShortcutBinding) -> Void)?
+    public var onSwitchTabPrevShortcutChanged: ((ShortcutBinding) -> Void)?
+    public var onSwitchTabNextShortcutChanged: ((ShortcutBinding) -> Void)?
     public var onIslandVisibilityChanged: ((Bool) -> Void)?
     public var onTerminalSyncSettingsChanged: (() -> Void)?
 
@@ -42,6 +48,60 @@ public final class SettingsStore {
             settings.toggleShortcut = newValue
             persist()
             onShortcutChanged?(newValue)
+        }
+    }
+
+    public var expandShortcut: ShortcutBinding {
+        get { settings.expandShortcut }
+        set {
+            settings.expandShortcut = newValue
+            persist()
+            onExpandShortcutChanged?(newValue)
+        }
+    }
+
+    public var jumpShortcut: ShortcutBinding {
+        get { settings.jumpShortcut }
+        set {
+            settings.jumpShortcut = newValue
+            persist()
+            onJumpShortcutChanged?(newValue)
+        }
+    }
+
+    public var switchWindowPrevShortcut: ShortcutBinding {
+        get { settings.switchWindowPrevShortcut }
+        set {
+            settings.switchWindowPrevShortcut = newValue
+            persist()
+            onSwitchWindowPrevShortcutChanged?(newValue)
+        }
+    }
+
+    public var switchWindowNextShortcut: ShortcutBinding {
+        get { settings.switchWindowNextShortcut }
+        set {
+            settings.switchWindowNextShortcut = newValue
+            persist()
+            onSwitchWindowNextShortcutChanged?(newValue)
+        }
+    }
+
+    public var switchTabPrevShortcut: ShortcutBinding {
+        get { settings.switchTabPrevShortcut }
+        set {
+            settings.switchTabPrevShortcut = newValue
+            persist()
+            onSwitchTabPrevShortcutChanged?(newValue)
+        }
+    }
+
+    public var switchTabNextShortcut: ShortcutBinding {
+        get { settings.switchTabNextShortcut }
+        set {
+            settings.switchTabNextShortcut = newValue
+            persist()
+            onSwitchTabNextShortcutChanged?(newValue)
         }
     }
 
@@ -202,6 +262,24 @@ public final class SettingsStore {
 
     public func resetShortcut() {
         toggleShortcut = .defaultToggleIsland
+    }
+
+    public func resetExpandShortcut() {
+        expandShortcut = .defaultToggleExpand
+    }
+
+    public func resetJumpShortcut() {
+        jumpShortcut = .defaultJumpToTerminal
+    }
+
+    public func resetSwitchWindowShortcuts() {
+        switchWindowPrevShortcut = .defaultSwitchWindowPrev
+        switchWindowNextShortcut = .defaultSwitchWindowNext
+    }
+
+    public func resetSwitchTabShortcuts() {
+        switchTabPrevShortcut = .defaultSwitchTabPrev
+        switchTabNextShortcut = .defaultSwitchTabNext
     }
 
     private func persist() {

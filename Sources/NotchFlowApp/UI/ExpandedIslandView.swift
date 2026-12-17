@@ -18,6 +18,7 @@ struct ExpandedIslandView: View {
     let multiWindowPolicy: MultiWindowPolicy
     let windowAutomationEnabled: Bool
     let hideShortcutLabel: String
+    let jumpShortcutLabel: String
     let onSelectWorkflow: (String) -> Void
     let onFocusTerminalTab: (WorkflowState) -> Void
     let onHideIsland: () -> Void
@@ -49,6 +50,10 @@ struct ExpandedIslandView: View {
             }
             return .white.opacity(0.32)
         }
+
+        var displaySortPriority: Int {
+            items.map(\.status.displaySortPriority).min() ?? WorkflowStatus.succeeded.displaySortPriority
+        }
     }
 
     private var windowGroups: [WindowGroup] {
@@ -64,8 +69,9 @@ struct ExpandedIslandView: View {
         let distinctApps = Set(allWorkflows.compactMap(\.terminalApp))
         let multiApps = distinctApps.count > 1
 
-        return order.enumerated().compactMap { idx, key in
-            guard let items = buckets[key], let first = items.first else { return nil }
+        let rawGroups: [WindowGroup] = order.enumerated().compactMap { idx, key in
+            guard let rawItems = buckets[key], let first = rawItems.first else { return nil }
+            let items = WorkflowState.prioritizedForDisplay(rawItems)
             let stableNum = idx + 1
             let prefix: String
             if let app = first.terminalApp {
@@ -73,7 +79,7 @@ struct ExpandedIslandView: View {
             } else {
                 prefix = language == .zhHans ? "其他" : "Other"
             }
-            let contextName = items.compactMap { item -> String? in
+            let contextName = rawItems.compactMap { item -> String? in
                 if let sub = item.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines), !sub.isEmpty {
                     return sub
                 }
@@ -95,6 +101,16 @@ struct ExpandedIslandView: View {
                 items: items
             )
         }
+
+        // Prioritize windows containing active/waiting tasks ahead of idle windows while preserving stable W1/W2 numbering.
+        return rawGroups.enumerated().sorted { lhs, rhs in
+            let lp = lhs.element.displaySortPriority
+            let rp = rhs.element.displaySortPriority
+            if lp != rp {
+                return lp < rp
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
     }
 
     private var displayedWindowGroups: [WindowGroup] {
@@ -135,8 +151,11 @@ struct ExpandedIslandView: View {
     }
 
     private var scopedWorkflows: [WorkflowState] {
-        guard isTwoLevelWindowMode else { return allWorkflows }
-        return windowGroups.first(where: { $0.id == resolvedActiveWindowKey })?.items ?? allWorkflows
+        guard isTwoLevelWindowMode else {
+            return WorkflowState.prioritizedForDisplay(allWorkflows)
+        }
+        return windowGroups.first(where: { $0.id == resolvedActiveWindowKey })?.items
+            ?? WorkflowState.prioritizedForDisplay(allWorkflows)
     }
 
     /// Guaranteed active workflow ID within `scopedWorkflows` so a tab is always highlighted in expanded mode.
@@ -603,35 +622,22 @@ struct ExpandedIslandView: View {
             }
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(workflow.tabDisplayTitle)
-                    .font(.system(size: 15.5, weight: .bold))
-                    .foregroundStyle(canJumpToTerminal && isTitleHovered ? .white.opacity(0.84) : .white)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .onHover { hovering in
-                        guard canJumpToTerminal else { return }
-                        if hovering != isTitleHovered {
-                            isTitleHovered = hovering
-                            if hovering {
-                                NSCursor.pointingHand.push()
-                            } else {
-                                NSCursor.pop()
-                            }
-                        }
+                HStack(spacing: 5) {
+                    Text(workflow.tabDisplayTitle)
+                        .font(.system(size: 15.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
+
+                    if canJumpToTerminal {
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white.opacity(isTitleHovered ? 0.85 : 0.24))
+                            .fixedSize()
                     }
-                    .onDisappear {
-                        if isTitleHovered {
-                            isTitleHovered = false
-                            NSCursor.pop()
-                        }
-                    }
-                    .onTapGesture {
-                        if canJumpToTerminal {
-                            onFocusTerminalTab(workflow)
-                        }
-                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 let subText = displayedSubtitle
                 let showSteps = !workflow.isActivityMode && !workflow.steps.isEmpty
@@ -640,7 +646,7 @@ struct ExpandedIslandView: View {
                         if let sub = subText {
                             Text(sub)
                                 .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.56))
+                                .foregroundStyle(.white.opacity(canJumpToTerminal && isTitleHovered ? 0.78 : 0.56))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                         }
@@ -655,6 +661,30 @@ struct ExpandedIslandView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(canJumpToTerminal && isTitleHovered ? Color.white.opacity(0.11) : Color.clear)
+            )
+            .padding(.horizontal, -7)
+            .padding(.vertical, -4)
+            .contentShape(Rectangle())
+            .help(canJumpToTerminal ? L10n.jumpToTerminalHint(jumpShortcutLabel, language) : "")
+            .onHover { hovering in
+                guard canJumpToTerminal else { return }
+                withAnimation(.easeOut(duration: 0.14)) {
+                    isTitleHovered = hovering
+                }
+            }
+            .onDisappear {
+                isTitleHovered = false
+            }
+            .onTapGesture {
+                if canJumpToTerminal {
+                    onFocusTerminalTab(workflow)
+                }
+            }
 
             HStack(alignment: .center, spacing: 10) {
                 if workflow.isActivityMode {
@@ -803,7 +833,7 @@ struct ExpandedIslandView: View {
 
             let historyEntries = Array(workflow.activityLog.suffix(5).reversed())
             if historyEntries.count > 1 {
-                VStack(spacing: 3) {
+                VStack(alignment: .leading, spacing: 3) {
                     ForEach(historyEntries.dropFirst()) { entry in
                         HStack(spacing: 10) {
                             AnimatedStepLogo(
@@ -818,7 +848,8 @@ struct ExpandedIslandView: View {
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.76))
                                 .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
+                                .truncationMode(.tail)
+                                .layoutPriority(1)
 
                             if let detail = entry.detail, !detail.isEmpty, !isRedundantDetail(detail, title: entry.label) {
                                 Text(detail)
@@ -836,10 +867,12 @@ struct ExpandedIslandView: View {
                                 .foregroundStyle(.white.opacity(0.35))
                                 .fixedSize()
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 4)
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
@@ -1006,7 +1039,8 @@ private struct StepRowView: View {
                         .font(.system(size: step.status == .running ? 13.5 : 12.5, weight: step.status == .running ? .bold : .medium))
                         .foregroundStyle(titleColor(stepNeon: stepNeon))
                         .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
 
                     if let detail = step.detail, !detail.isEmpty {
                         Text(detail)

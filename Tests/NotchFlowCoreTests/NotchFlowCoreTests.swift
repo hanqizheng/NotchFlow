@@ -586,6 +586,120 @@ final class WorkflowEngineTests: XCTestCase {
         XCTAssertTrue(settings.isCommandIgnored("/usr/bin/pytest tests/"))
         XCTAssertFalse(settings.isCommandIgnored("git commit -m 'hi'"))
     }
+
+    func testExpandShortcutDefaultAndBackwardCompatibleDecoding() throws {
+        // Legacy settings JSON without newer shortcut keys decodes cleanly with defaults
+        let legacyJSON = #"{"language":"zh-Hans","islandEnabled":true}"#.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(NotchFlowSettings.self, from: legacyJSON)
+        XCTAssertEqual(decodedLegacy.toggleShortcut, .defaultToggleIsland)
+        XCTAssertEqual(decodedLegacy.expandShortcut, .defaultToggleExpand)
+        XCTAssertEqual(decodedLegacy.expandShortcut.displayLabel, "⌥⇧E")
+        XCTAssertEqual(decodedLegacy.jumpShortcut, .defaultJumpToTerminal)
+        XCTAssertEqual(decodedLegacy.jumpShortcut.displayLabel, "⌥⇧J")
+        XCTAssertEqual(decodedLegacy.switchTabPrevShortcut, .defaultSwitchTabPrev)
+        XCTAssertEqual(decodedLegacy.switchTabPrevShortcut.displayLabel, "⌥⇧←")
+        XCTAssertEqual(decodedLegacy.switchTabNextShortcut, .defaultSwitchTabNext)
+        XCTAssertEqual(decodedLegacy.switchTabNextShortcut.displayLabel, "⌥⇧→")
+        XCTAssertEqual(decodedLegacy.switchWindowPrevShortcut, .defaultSwitchWindowPrev)
+        XCTAssertEqual(decodedLegacy.switchWindowPrevShortcut.displayLabel, "⇧⌘←")
+        XCTAssertEqual(decodedLegacy.switchWindowNextShortcut, .defaultSwitchWindowNext)
+        XCTAssertEqual(decodedLegacy.switchWindowNextShortcut.displayLabel, "⇧⌘→")
+
+        // Round-trip custom shortcuts
+        var custom = NotchFlowSettings()
+        custom.expandShortcut = ShortcutBinding(keyCode: 49, carbonModifiers: 2048, displayLabel: "⌥Space")
+        custom.jumpShortcut = ShortcutBinding(keyCode: 17, carbonModifiers: 2048 | 512, displayLabel: "⌥⇧T")
+        custom.switchWindowPrevShortcut = ShortcutBinding(keyCode: 123, carbonModifiers: 4096 | 256, displayLabel: "⌃⌘←")
+        custom.switchWindowNextShortcut = ShortcutBinding(keyCode: 124, carbonModifiers: 4096 | 256, displayLabel: "⌃⌘→")
+        custom.switchTabPrevShortcut = ShortcutBinding(keyCode: 33, carbonModifiers: 2048 | 512, displayLabel: "⌥⇧[")
+        custom.switchTabNextShortcut = ShortcutBinding(keyCode: 30, carbonModifiers: 2048 | 512, displayLabel: "⌥⇧]")
+        let encoded = try JSONEncoder().encode(custom)
+        let roundTripped = try JSONDecoder().decode(NotchFlowSettings.self, from: encoded)
+        XCTAssertEqual(roundTripped.expandShortcut, custom.expandShortcut)
+        XCTAssertEqual(roundTripped.jumpShortcut, custom.jumpShortcut)
+        XCTAssertEqual(roundTripped.switchWindowPrevShortcut, custom.switchWindowPrevShortcut)
+        XCTAssertEqual(roundTripped.switchWindowNextShortcut, custom.switchWindowNextShortcut)
+        XCTAssertEqual(roundTripped.switchTabPrevShortcut, custom.switchTabPrevShortcut)
+        XCTAssertEqual(roundTripped.switchTabNextShortcut, custom.switchTabNextShortcut)
+    }
+
+    func testWindowAndTabCyclingShortcutsRespectPrioritizedOrder() {
+        let now = Date(timeIntervalSince1970: 25_000)
+
+        func makeState(id: String, win: String, status: WorkflowStatus) -> WorkflowState {
+            var state = WorkflowState(from: WorkflowDefinition(id: id, title: id, brand: .grok, mode: .activity), now: now)
+            state.terminalApp = .iterm2
+            state.terminalWindowId = win
+            state.status = status
+            return state
+        }
+
+        // Window 1 has two completed tabs; Window 2 has a running tab and a completed tab; Window 3 has one completed tab
+        let workflows = [
+            makeState(id: "w1-t1", win: "win-1", status: .succeeded),
+            makeState(id: "w1-t2", win: "win-1", status: .succeeded),
+            makeState(id: "w2-t1", win: "win-2", status: .succeeded),
+            makeState(id: "w2-t2", win: "win-2", status: .running),
+            makeState(id: "w3-t1", win: "win-3", status: .succeeded)
+        ]
+
+        // Prioritized windows put win-2 (has running) ahead of win-1 and win-3
+        let groups = WorkflowState.prioritizedWindowGroups(workflows)
+        XCTAssertEqual(groups.map(\.key), ["win-2", "win-1", "win-3"])
+        XCTAssertEqual(groups[0].items.map(\.id), ["w2-t2", "w2-t1"])
+
+        // Right (+1) and left (-1) window switching
+        XCTAssertEqual(WorkflowState.adjacentWindowWorkflowId(in: workflows, currentId: "w2-t2", step: 1), "w1-t1")
+        XCTAssertEqual(WorkflowState.adjacentWindowWorkflowId(in: workflows, currentId: "w2-t2", step: -1), "w3-t1")
+        XCTAssertEqual(WorkflowState.adjacentWindowWorkflowId(in: workflows, currentId: "w1-t1", step: -1), "w2-t2")
+
+        // In groupByWindow mode, left/right tab switching stays within the active window
+        XCTAssertEqual(WorkflowState.adjacentTabWorkflowId(in: workflows, currentId: "w2-t2", multiWindowPolicy: .groupByWindow, step: 1), "w2-t1")
+        XCTAssertEqual(WorkflowState.adjacentTabWorkflowId(in: workflows, currentId: "w2-t2", multiWindowPolicy: .groupByWindow, step: -1), "w2-t1")
+        XCTAssertEqual(WorkflowState.adjacentTabWorkflowId(in: workflows, currentId: "w2-t1", multiWindowPolicy: .groupByWindow, step: -1), "w2-t2")
+
+        // In flattenAll mode, left/right tab switching traverses all prioritized tabs across windows
+        XCTAssertEqual(WorkflowState.adjacentTabWorkflowId(in: workflows, currentId: "w2-t2", multiWindowPolicy: .flattenAll, step: 1), "w1-t1")
+        XCTAssertEqual(WorkflowState.adjacentTabWorkflowId(in: workflows, currentId: "w2-t2", multiWindowPolicy: .flattenAll, step: -1), "w3-t1")
+    }
+
+    func testPrioritizedForDisplayPutsActiveAndWaitingTabsFirst() {
+        let now = Date(timeIntervalSince1970: 20_000)
+
+        func makeState(id: String, status: WorkflowStatus, tty: String) -> WorkflowState {
+            var state = WorkflowState(from: WorkflowDefinition(id: id, title: id, brand: .grok, mode: .activity), now: now)
+            state.terminalTTY = tty
+            state.status = status
+            return state
+        }
+
+        let input = [
+            makeState(id: "tab-1-done", status: .succeeded, tty: "ttys001"),
+            makeState(id: "tab-2-cancelled", status: .cancelled, tty: "ttys002"),
+            makeState(id: "tab-3-running-a", status: .running, tty: "ttys003"),
+            makeState(id: "tab-4-done-b", status: .succeeded, tty: "ttys004"),
+            makeState(id: "tab-5-waiting", status: .waitingForInput, tty: "ttys005"),
+            makeState(id: "tab-6-running-b", status: .running, tty: "ttys006"),
+            makeState(id: "tab-7-failed", status: .failed, tty: "ttys007")
+        ]
+
+        let sorted = WorkflowState.prioritizedForDisplay(input)
+        XCTAssertEqual(
+            sorted.map(\.id),
+            [
+                "tab-5-waiting",
+                "tab-3-running-a",
+                "tab-6-running-b",
+                "tab-7-failed",
+                "tab-1-done",
+                "tab-4-done-b",
+                "tab-2-cancelled"
+            ]
+        )
+        // Unique identity & TTY mapping remain intact after reordering
+        XCTAssertEqual(sorted.first(where: { $0.id == "tab-3-running-a" })?.terminalTTY, "ttys003")
+        XCTAssertEqual(sorted.first(where: { $0.id == "tab-5-waiting" })?.terminalTTY, "ttys005")
+    }
 }
 
 final class UnixSocketIPCTests: XCTestCase {

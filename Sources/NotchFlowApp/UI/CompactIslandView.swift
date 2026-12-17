@@ -112,7 +112,7 @@ struct CompactIslandView: View {
     }
 
     private var workflowPagerDots: some View {
-        let visible = Array(allWorkflows.prefix(5))
+        let visible = Array(WorkflowState.prioritizedForDisplay(allWorkflows).prefix(5))
         return HStack(spacing: 3) {
             ForEach(visible) { item in
                 let isSelected = item.id == workflow.id

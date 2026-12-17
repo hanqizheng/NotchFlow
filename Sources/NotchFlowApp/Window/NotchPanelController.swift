@@ -44,9 +44,11 @@ public final class NotchPanelController {
     private var metrics: NotchMetrics
     private var screenObserver: NSObjectProtocol?
     private var globalMouseMonitor: Any?
+    private var globalClickMonitor: Any?
     private var localMouseMonitor: Any?
     private var lastHitState = false
     private var lastPointerCheckTime: TimeInterval = 0
+    private var lastPointerLocation: NSPoint?
 
     public init(store: WorkflowStore) {
         self.store = store
@@ -125,6 +127,16 @@ public final class NotchPanelController {
             }
         }
 
+        if globalClickMonitor == nil {
+            globalClickMonitor = NSEvent.addGlobalMonitorForEvents(
+                matching: [.leftMouseDown, .rightMouseDown]
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleOutsideClickIfPinned()
+                }
+            }
+        }
+
         if localMouseMonitor == nil {
             localMouseMonitor = NSEvent.addLocalMonitorForEvents(
                 matching: [.mouseMoved, .leftMouseDown]
@@ -147,10 +159,47 @@ public final class NotchPanelController {
             NSEvent.removeMonitor(globalMouseMonitor)
             self.globalMouseMonitor = nil
         }
+        if let globalClickMonitor {
+            NSEvent.removeMonitor(globalClickMonitor)
+            self.globalClickMonitor = nil
+        }
         if let localMouseMonitor {
             NSEvent.removeMonitor(localMouseMonitor)
             self.localMouseMonitor = nil
         }
+    }
+
+    public func syncPointerStateImmediately() {
+        updatePointerHitState(throttled: false)
+    }
+
+    private func handleOutsideClickIfPinned() {
+        guard store.isExpanded && store.isPinnedExpanded,
+              let primary = store.primaryWorkflow else {
+            return
+        }
+        let mouse = NSEvent.mouseLocation
+        let hitRect = activeHitRect(for: primary)
+        if !hitRect.contains(mouse) {
+            store.collapse()
+            if let panel, !panel.ignoresMouseEvents {
+                panel.ignoresMouseEvents = true
+            }
+            lastHitState = false
+        }
+    }
+
+    private func activeHitRect(for workflow: WorkflowState) -> CGRect {
+        let islandSize = currentIslandSize(for: workflow)
+        let centerX = metrics.notchCenterX
+        let screenTop = metrics.screenFrame.maxY
+        let padding: CGFloat = store.isExpanded ? 10 : 6
+        return CGRect(
+            x: centerX - (islandSize.width / 2.0) - padding,
+            y: screenTop - islandSize.height - padding,
+            width: islandSize.width + padding * 2,
+            height: islandSize.height + padding * 2
+        )
     }
 
     private func updatePointerHitState(throttled: Bool = false) {
@@ -179,17 +228,13 @@ public final class NotchPanelController {
             return
         }
 
-        let islandSize = currentIslandSize(for: primary)
-        let centerX = metrics.notchCenterX
-        let padding: CGFloat = store.isExpanded ? 10 : 6
-        let hitRect = CGRect(
-            x: centerX - (islandSize.width / 2.0) - padding,
-            y: screenTop - islandSize.height - padding,
-            width: islandSize.width + padding * 2,
-            height: islandSize.height + padding * 2
-        )
-
+        let hitRect = activeHitRect(for: primary)
         let inside = hitRect.contains(mouse)
+        let pointerActuallyMoved: Bool = {
+            defer { lastPointerLocation = mouse }
+            guard let prev = lastPointerLocation else { return false }
+            return abs(mouse.x - prev.x) > 1.0 || abs(mouse.y - prev.y) > 1.0
+        }()
 
         // Pass clicks through transparent canvas outside the active island area.
         if panel.ignoresMouseEvents != !inside {
@@ -198,6 +243,11 @@ public final class NotchPanelController {
 
         if inside != lastHitState {
             lastHitState = inside
+            // Do not unpin a shortcut-expanded island simply because the stationary cursor
+            // happened to sit inside the hit rect when the shortcut fired.
+            if inside && store.isPinnedExpanded && !pointerActuallyMoved {
+                return
+            }
             store.setHovered(inside)
         }
     }

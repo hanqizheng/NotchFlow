@@ -57,6 +57,10 @@ enum L10n {
         lang == .zhHans ? "隐藏灵动岛 (\(shortcut))" : "Hide Island (\(shortcut))"
     }
 
+    static func jumpToTerminalHint(_ shortcut: String, _ lang: AppLanguage) -> String {
+        lang == .zhHans ? "跳转终端 (\(shortcut))" : "Open Terminal (\(shortcut))"
+    }
+
     static func relativeTime(deltaSeconds: Int, lang: AppLanguage) -> String {
         if deltaSeconds < 2 { return lang == .zhHans ? "刚刚" : "now" }
         if deltaSeconds < 60 { return lang == .zhHans ? "\(deltaSeconds)s前" : "\(deltaSeconds)s ago" }
@@ -71,6 +75,27 @@ enum L10n {
         case (false, .zhHans): return "显示灵动岛"
         case (false, .en): return "Show Island"
         }
+    }
+
+    static func menuToggleExpand(expanded: Bool, lang: AppLanguage) -> String {
+        switch (expanded, lang) {
+        case (true, .zhHans): return "收起灵动岛"
+        case (true, .en): return "Collapse Island"
+        case (false, .zhHans): return "展开灵动岛"
+        case (false, .en): return "Expand Island"
+        }
+    }
+
+    static func menuJumpToTerminal(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "跳转当前终端" : "Jump to Active Terminal"
+    }
+
+    static func menuSwitchWindow(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "切换终端窗口" : "Switch Terminal Window"
+    }
+
+    static func menuSwitchTab(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "切换任务标签" : "Switch Tab"
     }
 
     static func menuSettings(_ lang: AppLanguage) -> String {
@@ -176,6 +201,38 @@ enum L10n {
 
     static func globalShortcutDesc(_ lang: AppLanguage) -> String {
         lang == .zhHans ? "任意界面快速隐藏或呼出灵动岛" : "Show or hide the island from any app"
+    }
+
+    static func expandShortcutTitle(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "展开快捷键" : "Expand Shortcut"
+    }
+
+    static func expandShortcutDesc(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "任意界面快速展开或收起灵动岛详情" : "Expand or collapse the island from any app"
+    }
+
+    static func jumpShortcutTitle(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "跳转终端快捷键" : "Jump to Terminal Shortcut"
+    }
+
+    static func jumpShortcutDesc(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "任意界面一键切到当前任务的终端标签页" : "Focus the active task's terminal tab from any app"
+    }
+
+    static func switchWindowShortcutTitle(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "切换窗口快捷键" : "Switch Window Shortcuts"
+    }
+
+    static func switchWindowShortcutDesc(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "在多个终端窗口之间左右切换" : "Switch left or right across terminal windows"
+    }
+
+    static func switchTabShortcutTitle(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "切换标签快捷键" : "Switch Tab Shortcuts"
+    }
+
+    static func switchTabShortcutDesc(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "在当前窗口的任务标签之间左右切换" : "Switch left or right across tabs in the active window"
     }
 
     static func recordingPrompt(_ lang: AppLanguage) -> String {

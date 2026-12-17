@@ -38,7 +38,7 @@ final class AppCoordinator {
 
     func stop() {
         tabSyncMonitor.stop()
-        hotKeyManager.unregister()
+        hotKeyManager.unregisterAll()
         socketServer?.stop()
         socketServer = nil
         panelController.close()
@@ -61,14 +61,83 @@ final class AppCoordinator {
     }
 
     private func bindGlobalHotKey() {
-        let register: (ShortcutBinding) -> Void = { [weak self] binding in
+        let registerToggleIsland: (ShortcutBinding) -> Void = { [weak self] binding in
             guard let self else { return }
-            self.hotKeyManager.register(binding: binding) { [weak self] in
+            self.hotKeyManager.register(action: .toggleIsland, binding: binding) { [weak self] in
                 self?.settingsStore.toggleIslandEnabled()
+                self?.panelController.syncPointerStateImmediately()
             }
         }
-        settingsStore.onShortcutChanged = register
-        register(settingsStore.toggleShortcut)
+        let registerToggleExpand: (ShortcutBinding) -> Void = { [weak self] binding in
+            guard let self else { return }
+            self.hotKeyManager.register(action: .toggleExpand, binding: binding) { [weak self] in
+                guard let self else { return }
+                self.store.toggleExpandedViaShortcut()
+                self.panelController.syncPointerStateImmediately()
+            }
+        }
+        let registerJumpToTerminal: (ShortcutBinding) -> Void = { [weak self] binding in
+            guard let self else { return }
+            self.hotKeyManager.register(action: .jumpToTerminal, binding: binding) { [weak self] in
+                guard let self else { return }
+                self.store.focusPrimaryTerminalTab()
+                self.panelController.syncPointerStateImmediately()
+            }
+        }
+        let registerSwitchWindowPrev: (ShortcutBinding) -> Void = { [weak self] binding in
+            guard let self else { return }
+            self.hotKeyManager.register(action: .switchWindowPrev, binding: binding) { [weak self] in
+                guard let self else { return }
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.96)) {
+                    self.store.cycleWindowViaShortcut(step: -1)
+                }
+                self.panelController.syncPointerStateImmediately()
+            }
+        }
+        let registerSwitchWindowNext: (ShortcutBinding) -> Void = { [weak self] binding in
+            guard let self else { return }
+            self.hotKeyManager.register(action: .switchWindowNext, binding: binding) { [weak self] in
+                guard let self else { return }
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.96)) {
+                    self.store.cycleWindowViaShortcut(step: 1)
+                }
+                self.panelController.syncPointerStateImmediately()
+            }
+        }
+        let registerSwitchTabPrev: (ShortcutBinding) -> Void = { [weak self] binding in
+            guard let self else { return }
+            self.hotKeyManager.register(action: .switchTabPrev, binding: binding) { [weak self] in
+                guard let self else { return }
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.96)) {
+                    self.store.cycleTabViaShortcut(step: -1)
+                }
+                self.panelController.syncPointerStateImmediately()
+            }
+        }
+        let registerSwitchTabNext: (ShortcutBinding) -> Void = { [weak self] binding in
+            guard let self else { return }
+            self.hotKeyManager.register(action: .switchTabNext, binding: binding) { [weak self] in
+                guard let self else { return }
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.96)) {
+                    self.store.cycleTabViaShortcut(step: 1)
+                }
+                self.panelController.syncPointerStateImmediately()
+            }
+        }
+        settingsStore.onShortcutChanged = registerToggleIsland
+        settingsStore.onExpandShortcutChanged = registerToggleExpand
+        settingsStore.onJumpShortcutChanged = registerJumpToTerminal
+        settingsStore.onSwitchWindowPrevShortcutChanged = registerSwitchWindowPrev
+        settingsStore.onSwitchWindowNextShortcutChanged = registerSwitchWindowNext
+        settingsStore.onSwitchTabPrevShortcutChanged = registerSwitchTabPrev
+        settingsStore.onSwitchTabNextShortcutChanged = registerSwitchTabNext
+        registerToggleIsland(settingsStore.toggleShortcut)
+        registerToggleExpand(settingsStore.expandShortcut)
+        registerJumpToTerminal(settingsStore.jumpShortcut)
+        registerSwitchWindowPrev(settingsStore.switchWindowPrevShortcut)
+        registerSwitchWindowNext(settingsStore.switchWindowNextShortcut)
+        registerSwitchTabPrev(settingsStore.switchTabPrevShortcut)
+        registerSwitchTabNext(settingsStore.switchTabNextShortcut)
     }
 
     private func startIPCServer() {
@@ -221,6 +290,34 @@ private struct MenuBarContentView: View {
 
             Button("\(L10n.menuToggleIsland(visible: settingsStore.islandEnabled, lang: lang))  (\(settingsStore.toggleShortcut.displayLabel))") {
                 settingsStore.toggleIslandEnabled()
+            }
+
+            if store.primaryWorkflow != nil {
+                Button("\(L10n.menuToggleExpand(expanded: store.isExpanded, lang: lang))  (\(settingsStore.expandShortcut.displayLabel))") {
+                    store.toggleExpandedViaShortcut()
+                }
+            }
+
+            if store.canFocusTerminalTab(for: store.primaryWorkflow) {
+                Button("\(L10n.menuJumpToTerminal(lang))  (\(settingsStore.jumpShortcut.displayLabel))") {
+                    store.focusPrimaryTerminalTab()
+                }
+            }
+
+            if Set(store.activeWorkflows.compactMap(\.terminalWindowId)).count > 1 {
+                Button("\(L10n.menuSwitchWindow(lang))  (\(settingsStore.switchWindowPrevShortcut.displayLabel) / \(settingsStore.switchWindowNextShortcut.displayLabel))") {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.96)) {
+                        store.cycleWindowViaShortcut(step: 1)
+                    }
+                }
+            }
+
+            if store.activeWorkflows.count > 1 {
+                Button("\(L10n.menuSwitchTab(lang))  (\(settingsStore.switchTabPrevShortcut.displayLabel) / \(settingsStore.switchTabNextShortcut.displayLabel))") {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.96)) {
+                        store.cycleTabViaShortcut(step: 1)
+                    }
+                }
             }
 
             if !store.activeWorkflows.isEmpty {
