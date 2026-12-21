@@ -17,18 +17,68 @@ public struct GrokAdapter: AgentAdapter {
     }
 
     public func normalizeHook(event: [String: Any], context: HookBridgeContext) -> HookNormalizationResult {
-        if let sub = (event["subagentType"] as? String) ?? (event["subagent_type"] as? String), !sub.isEmpty {
-            return .ignored()
-        }
-
         let rawEvent = ((event["hookEventName"] as? String) ?? (event["hook_event_name"] as? String) ?? "").lowercased()
-        let sessionId = (event["sessionId"] as? String)
+        let sessionId = (event["parentConversationId"] as? String)
+            ?? (event["parent_conversation_id"] as? String)
+            ?? (event["sessionId"] as? String)
             ?? (event["session_id"] as? String)
             ?? context.environment["GROK_SESSION_ID"]
             ?? "default"
         let promptId = (event["promptId"] as? String) ?? (event["prompt_id"] as? String)
         let workspaceRoot = (event["workspaceRoot"] as? String) ?? (event["cwd"] as? String)
         let prompt = AgentParsingHelpers.extractPromptText(from: event, keys: ["prompt", "userPrompt"])
+
+        // Explicit SubagentStart / SubagentStop lifecycle events
+        if rawEvent == "subagentstart" || rawEvent == "subagent_start" {
+            let subType = ((event["subagentType"] as? String) ?? (event["subagent_type"] as? String) ?? (event["agent_type"] as? String) ?? "subagent")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let subId = ((event["subagentId"] as? String) ?? (event["subagent_id"] as? String) ?? (event["agent_id"] as? String) ?? subType)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawLabel = (event["task"] as? String)
+                ?? (event["description"] as? String)
+                ?? (event["name"] as? String)
+                ?? subType
+            let label = AgentParsingHelpers.shortText(rawLabel, limit: 40)
+            return HookNormalizationResult(
+                sessionId: sessionId,
+                workspaceRoot: workspaceRoot,
+                event: .subagentStarted(id: subId, agentType: subType, label: label, prompt: prompt)
+            )
+        }
+        if rawEvent == "subagentstop" || rawEvent == "subagent_stop" || rawEvent == "subagentend" || rawEvent == "subagent_end" {
+            let subType = ((event["subagentType"] as? String) ?? (event["subagent_type"] as? String) ?? (event["agent_type"] as? String))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let subId = ((event["subagentId"] as? String) ?? (event["subagent_id"] as? String) ?? (event["agent_id"] as? String) ?? subType ?? "subagent")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let summary = AgentParsingHelpers.extractCompletionSummary(from: event)
+            return HookNormalizationResult(
+                sessionId: sessionId,
+                workspaceRoot: workspaceRoot,
+                event: .subagentFinished(id: subId, agentType: subType, summary: summary, status: .succeeded)
+            )
+        }
+
+        // Subagent-scoped hooks carry `subagentType` — never overwrite parent session turn state,
+        // only forward tool activity to the subagent row.
+        if let subTypeRaw = (event["subagentType"] as? String) ?? (event["subagent_type"] as? String),
+           !subTypeRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let subType = subTypeRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let subId = ((event["subagentId"] as? String) ?? (event["subagent_id"] as? String) ?? (event["agent_id"] as? String) ?? subType)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            switch rawEvent {
+            case "pretooluse", "pre_tool_use", "posttooluse", "post_tool_use":
+                let name = (event["toolName"] as? String) ?? (event["tool_name"] as? String) ?? "tool"
+                let input = (event["toolInput"] as? [String: Any]) ?? (event["tool_input"] as? [String: Any]) ?? [:]
+                let (action, detail) = AgentParsingHelpers.extractRawToolInfo(name: name, input: input, event: event)
+                return HookNormalizationResult(
+                    sessionId: sessionId,
+                    workspaceRoot: workspaceRoot,
+                    event: .subagentActivity(id: subId, agentType: subType, label: nil, action: action, detail: detail, status: .running)
+                )
+            default:
+                return .ignored()
+            }
+        }
 
         let normalized: NormalizedHookEvent
         switch rawEvent {
@@ -196,5 +246,86 @@ public struct GrokAdapter: AgentAdapter {
             summary = firstLine
         }
         return (title, summary)
+    }
+}
+
+extension GrokAdapter: NativeHookInstallable {
+    public var integrationTarget: IntegrationTarget { .grok }
+
+    public func hookConfigPath(in homeDir: URL) -> String {
+        homeDir.appendingPathComponent(".grok/hooks/notchflow.json").path
+    }
+
+    public func checkIntegration(context: IntegrationInstallContext) -> IntegrationStatusItem {
+        let fm = FileManager.default
+        let dir = context.homeDir.appendingPathComponent(".grok").path
+        let exe = IntegrationManager.findExecutable(names: ["grok", "grok-build"], homeDir: context.homeDir)
+        let detectedPath = exe ?? (fm.fileExists(atPath: dir) ? dir : nil)
+        let path = hookConfigPath(in: context.homeDir)
+        let raw = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+        let installed = fm.fileExists(atPath: path)
+            && raw.contains("\"Notification\"")
+            && raw.contains("\"SubagentStart\"")
+        return IntegrationStatusItem(
+            target: .grok,
+            detected: detectedPath != nil,
+            installed: installed,
+            detail: installed ? "~/.grok/hooks/notchflow.json" : "Not installed",
+            detectedPath: detectedPath
+        )
+    }
+
+    public func installIntegration(context: IntegrationInstallContext) throws -> String {
+        let fm = FileManager.default
+        let path = hookConfigPath(in: context.homeDir)
+        let hooksDir = URL(fileURLWithPath: path).deletingLastPathComponent()
+        try fm.createDirectory(at: hooksDir, withIntermediateDirectories: true)
+
+        let legacyPy = hooksDir.appendingPathComponent("notchflow-bridge.py").path
+        if fm.fileExists(atPath: legacyPy) {
+            try? fm.removeItem(atPath: legacyPy)
+        }
+
+        let events = [
+            "UserPromptSubmit",
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolUseFailure",
+            "Notification",
+            "PermissionDenied",
+            "SubagentStart",
+            "SubagentStop",
+            "Stop",
+            "StopFailure",
+            "StopCancelled"
+        ]
+        var hooksDict: [String: Any] = [:]
+        for ev in events {
+            hooksDict[ev] = [
+                [
+                    "hooks": [
+                        [
+                            "type": "command",
+                            "command": context.hookCommandPath,
+                            "args": ["hook-bridge", "grok"],
+                            "timeout": 2
+                        ]
+                    ]
+                ]
+            ]
+        }
+        let payload: [String: Any] = ["hooks": hooksDict]
+        let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
+        try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+        return "Grok Build: installed ~/.grok/hooks/notchflow.json"
+    }
+
+    public func uninstallIntegration(context: IntegrationInstallContext) throws -> String {
+        let fm = FileManager.default
+        let path = hookConfigPath(in: context.homeDir)
+        if fm.fileExists(atPath: path) {
+            try fm.removeItem(atPath: path)
+        }
+        return "Grok Build: removed ~/.grok/hooks/notchflow.json"
     }
 }

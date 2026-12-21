@@ -29,12 +29,22 @@ public struct NotchMetrics: Equatable, Sendable {
         76
     }
 
-    public func compactWingWidth(isActivityMode: Bool) -> CGFloat {
-        isActivityMode ? 62 : compactWingWidth
+    public func compactWingWidth(isActivityMode: Bool, stackedCount: Int = 1) -> CGFloat {
+        if !isActivityMode {
+            return compactWingWidth
+        }
+        switch stackedCount {
+        case ...1:
+            return 62
+        case 2:
+            return 66
+        default:
+            return 74
+        }
     }
 
-    public func compactWidth(isActivityMode: Bool) -> CGFloat {
-        let wing = compactWingWidth(isActivityMode: isActivityMode)
+    public func compactWidth(isActivityMode: Bool, stackedCount: Int = 1) -> CGFloat {
+        let wing = compactWingWidth(isActivityMode: isActivityMode, stackedCount: stackedCount)
         let natural = notchWidth + (wing * 2) + (compactEarRadius * 2)
         return min(max(natural, notchWidth + 96), screenFrame.width - 80)
     }

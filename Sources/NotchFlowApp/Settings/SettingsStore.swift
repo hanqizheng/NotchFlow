@@ -260,6 +260,26 @@ public final class SettingsStore {
         onTerminalSyncSettingsChanged?()
     }
 
+    public func isHostAppEnabled(_ hostApp: HostAppKind) -> Bool {
+        settings.isHostAppEnabled(hostApp)
+    }
+
+    public func setHostApp(_ hostApp: HostAppKind, enabled: Bool) {
+        settings.setHostApp(hostApp, enabled: enabled)
+        persist()
+        onTerminalSyncSettingsChanged?()
+    }
+
+    public func resetAllShortcuts() {
+        toggleShortcut = .defaultToggleIsland
+        expandShortcut = .defaultToggleExpand
+        jumpShortcut = .defaultJumpToTerminal
+        switchWindowPrevShortcut = .defaultSwitchWindowPrev
+        switchWindowNextShortcut = .defaultSwitchWindowNext
+        switchTabPrevShortcut = .defaultSwitchTabPrev
+        switchTabNextShortcut = .defaultSwitchTabNext
+    }
+
     public func resetShortcut() {
         toggleShortcut = .defaultToggleIsland
     }

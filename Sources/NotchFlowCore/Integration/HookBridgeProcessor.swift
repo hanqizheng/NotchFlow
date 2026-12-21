@@ -14,7 +14,9 @@ public struct HookBridgeSessionState: Codable, Sendable, Equatable {
     public var lastStatus: WorkflowStatus?
     public var lastMessage: String?
     public var recentActivities: [ActivityEntry]?
+    public var subagents: [SubagentState]?
     public var workspaceRoot: String?
+    public var hostApp: HostAppKind?
 
     public init(
         turn: Int = 0,
@@ -30,7 +32,9 @@ public struct HookBridgeSessionState: Codable, Sendable, Equatable {
         lastStatus: WorkflowStatus? = nil,
         lastMessage: String? = nil,
         recentActivities: [ActivityEntry]? = nil,
-        workspaceRoot: String? = nil
+        subagents: [SubagentState]? = nil,
+        workspaceRoot: String? = nil,
+        hostApp: HostAppKind? = nil
     ) {
         self.turn = turn
         self.workflowId = workflowId
@@ -45,7 +49,9 @@ public struct HookBridgeSessionState: Codable, Sendable, Equatable {
         self.lastStatus = lastStatus
         self.lastMessage = lastMessage
         self.recentActivities = recentActivities
+        self.subagents = subagents
         self.workspaceRoot = workspaceRoot
+        self.hostApp = hostApp
     }
 }
 
@@ -160,6 +166,9 @@ public enum HookBridgeProcessor {
             ? nil
             : URL(fileURLWithPath: normalizedRoot).lastPathComponent
         state.workspaceRoot = normalizedRoot
+        if let detectedHost = HostAppKind.detect(environment: context.environment, workspaceRoot: normalizedRoot) {
+            state.hostApp = detectedHost
+        }
 
         var emitted: [IPCRequest] = []
         func push(_ req: IPCRequest) {
@@ -192,6 +201,67 @@ public enum HookBridgeProcessor {
             state.recentActivities = list
         }
 
+        func recordSubagent(
+            id: String,
+            agentType: String?,
+            label: String?,
+            action: String?,
+            detail: String?,
+            status: StepStatus
+        ) {
+            let now = context.now
+            let resolvedType = (agentType?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? agentType!.trimmingCharacters(in: .whitespacesAndNewlines)
+                : "subagent"
+            let resolvedLabel = (label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? label!.trimmingCharacters(in: .whitespacesAndNewlines)
+                : resolvedType
+            var list = state.subagents ?? []
+            if let idx = list.firstIndex(where: { $0.id == id }) {
+                if let agentType, !agentType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    list[idx].agentType = resolvedType
+                }
+                if let label, !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    list[idx].label = resolvedLabel
+                }
+                if let action, !action.isEmpty {
+                    list[idx].currentAction = action
+                }
+                if let detail {
+                    list[idx].currentDetail = detail
+                } else if status.isTerminal && action != nil {
+                    list[idx].currentDetail = nil
+                }
+                list[idx].status = status
+                list[idx].updatedAt = now
+                if status.isTerminal {
+                    list[idx].finishedAt = list[idx].finishedAt ?? now
+                } else {
+                    list[idx].finishedAt = nil
+                }
+            } else {
+                list.append(SubagentState(
+                    id: id,
+                    agentType: resolvedType,
+                    label: resolvedLabel,
+                    status: status,
+                    currentAction: action,
+                    currentDetail: detail,
+                    startedAt: now,
+                    updatedAt: now,
+                    finishedAt: status.isTerminal ? now : nil
+                ))
+                if list.count > WorkflowState.maxSubagents {
+                    if let oldestDone = list.firstIndex(where: { $0.status.isTerminal }) {
+                        list.remove(at: oldestDone)
+                    } else {
+                        list.removeFirst(list.count - WorkflowState.maxSubagents)
+                    }
+                }
+            }
+            state.subagents = list
+        }
+
         func settleRecent(status: WorkflowStatus, message: String?) {
             state.lastStatus = status
             state.lastMessage = message
@@ -199,12 +269,21 @@ public enum HookBridgeProcessor {
                 state.lastAction = message
                 state.lastDetail = nil
             }
-            guard var list = state.recentActivities else { return }
             let settledStep: StepStatus = (status == .cancelled) ? .skipped : (status == .failed ? .failed : .succeeded)
-            for idx in list.indices where list[idx].status == .running || list[idx].status == .waitingForInput {
-                list[idx].status = settledStep
+            if var list = state.recentActivities {
+                for idx in list.indices where list[idx].status == .running || list[idx].status == .waitingForInput {
+                    list[idx].status = settledStep
+                }
+                state.recentActivities = list
             }
-            state.recentActivities = list
+            if var subs = state.subagents {
+                for idx in subs.indices where !subs[idx].status.isTerminal {
+                    subs[idx].status = settledStep
+                    subs[idx].finishedAt = context.now
+                    subs[idx].updatedAt = context.now
+                }
+                state.subagents = subs
+            }
         }
 
         func isStaleStop(promptId: String?) -> Bool {
@@ -252,6 +331,7 @@ public enum HookBridgeProcessor {
                 autoDismissSeconds: nil,
                 currentAction: currentActionText,
                 currentDetail: nil,
+                hostApp: state.hostApp,
                 steps: []
             )
             push(.start(workflow: def))
@@ -283,6 +363,7 @@ public enum HookBridgeProcessor {
             state.started = false
             state.stepSeq = 0
             state.lastPromptId = promptId
+            state.subagents = state.subagents?.filter { !$0.status.isTerminal }
             _ = ensureStarted(prompt: prompt)
             saveState(state, for: stateKey, in: context.stateDir)
 
@@ -348,6 +429,70 @@ public enum HookBridgeProcessor {
                 status: stepStatus
             ))
             recordRecent(id: entryId, action: action, detail: detail, status: stepStatus)
+            saveState(state, for: stateKey, in: context.stateDir)
+
+        case .subagentStarted(let subId, let agentType, let label, let prompt):
+            let wid = ensureStarted(prompt: prompt)
+            let resolvedLabel = (label?.isEmpty == false) ? label! : agentType
+            push(.subagent(
+                workflowId: wid,
+                subagentId: subId,
+                agentType: agentType,
+                label: resolvedLabel,
+                action: nil,
+                detail: nil,
+                status: .running
+            ))
+            recordSubagent(
+                id: subId,
+                agentType: agentType,
+                label: resolvedLabel,
+                action: nil,
+                detail: nil,
+                status: .running
+            )
+            saveState(state, for: stateKey, in: context.stateDir)
+
+        case .subagentActivity(let subId, let agentType, let label, let action, let detail, let status):
+            let wid = ensureStarted()
+            push(.subagent(
+                workflowId: wid,
+                subagentId: subId,
+                agentType: agentType,
+                label: label,
+                action: action,
+                detail: detail,
+                status: status
+            ))
+            recordSubagent(
+                id: subId,
+                agentType: agentType,
+                label: label,
+                action: action,
+                detail: detail,
+                status: status
+            )
+            saveState(state, for: stateKey, in: context.stateDir)
+
+        case .subagentFinished(let subId, let agentType, let summary, let status):
+            guard state.started || (state.subagents?.contains(where: { $0.id == subId }) == true) else { break }
+            push(.subagent(
+                workflowId: state.workflowId,
+                subagentId: subId,
+                agentType: agentType,
+                label: nil,
+                action: summary,
+                detail: nil,
+                status: status
+            ))
+            recordSubagent(
+                id: subId,
+                agentType: agentType,
+                label: nil,
+                action: summary,
+                detail: nil,
+                status: status
+            )
             saveState(state, for: stateKey, in: context.stateDir)
 
         case .turnFinished(let summary, let promptId):

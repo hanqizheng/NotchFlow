@@ -36,6 +36,54 @@ enum BrandSVGLoader {
     }
 }
 
+enum HostAppIconLoader {
+    @MainActor
+    private static var cache: [HostAppKind: NSImage] = [:]
+
+    @MainActor
+    static func image(for hostApp: HostAppKind) -> NSImage? {
+        if let cached = cache[hostApp] {
+            return cached
+        }
+        let fm = FileManager.default
+        var appPath = hostApp.appPaths.first(where: { fm.fileExists(atPath: $0) })
+        if appPath == nil {
+            for bundleId in hostApp.bundleIdentifiers {
+                if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+                    appPath = url.path
+                    break
+                }
+            }
+        }
+        guard let resolvedPath = appPath else { return nil }
+        let icon = NSWorkspace.shared.icon(forFile: resolvedPath)
+        icon.size = NSSize(width: 32, height: 32)
+        cache[hostApp] = icon
+        return icon
+    }
+}
+
+struct HostAppBadgeIcon: View {
+    let hostApp: HostAppKind
+    let size: CGFloat
+
+    var body: some View {
+        if let icon = HostAppIconLoader.image(for: hostApp) {
+            Image(nsImage: icon)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
+        } else {
+            Image(systemName: "app.dashed")
+                .font(.system(size: size * 0.78, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.75))
+                .frame(width: size, height: size)
+        }
+    }
+}
+
 struct BrandIconBadge: View {
     let brand: BrandKind
     let status: WorkflowStatus
@@ -43,6 +91,7 @@ struct BrandIconBadge: View {
     let size: CGFloat
     var enableNeon: Bool = false
     var showStatusDot: Bool = true
+    var opaqueCutout: Bool = false
 
     var body: some View {
         let brandColor = Self.brandPrimaryColor(for: brand)
@@ -65,6 +114,12 @@ struct BrandIconBadge: View {
                             )
                         )
                         .frame(width: size * 1.18, height: size * 1.18)
+                }
+
+                if opaqueCutout {
+                    RoundedRectangle(cornerRadius: size * 0.29, style: .continuous)
+                        .fill(Color.black)
+                        .frame(width: size + 2.5, height: size + 2.5)
                 }
 
                 RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)

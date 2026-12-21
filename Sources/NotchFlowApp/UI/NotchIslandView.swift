@@ -73,7 +73,9 @@ struct NotchIslandView: View {
                                 }
                             },
                             onFocusTerminalTab: { wf in
-                                store.focusTerminalTab(for: wf)
+                                withAnimation(stateSpring) {
+                                    store.focusTerminalTab(for: wf)
+                                }
                             },
                             onHideIsland: {
                                 withAnimation(stateSpring) {
@@ -148,7 +150,12 @@ struct NotchIslandView: View {
             return CGSize(width: metrics.notchWidth, height: metrics.notchHeight)
         case .compact:
             let isActivity = workflow?.isActivityMode ?? false
-            return CGSize(width: metrics.compactWidth(isActivityMode: isActivity), height: max(metrics.notchHeight, metrics.compactHeight))
+            let stackCandidates = store.activeWorkflows.filter { !$0.status.isTerminal || $0.status == .failed }
+            let stackedCount = max(1, min(stackCandidates.count, 3))
+            return CGSize(
+                width: metrics.compactWidth(isActivityMode: isActivity, stackedCount: stackedCount),
+                height: max(metrics.notchHeight, metrics.compactHeight)
+            )
         case .expanded:
             let stepCount = workflow?.steps.count ?? 1
             let hasMultiBar = store.activeWorkflows.count > 1

@@ -7,6 +7,7 @@ public struct TerminalVisibilityPolicy: Sendable, Equatable {
     public let agentMinDurationSeconds: Int
     public let ignoredCommands: [String]
     public let enabledBrands: [String: Bool]
+    public let enabledHostApps: [String: Bool]
 
     public init(
         syncMode: TerminalSyncMode = .activeTasksOnly,
@@ -14,7 +15,8 @@ public struct TerminalVisibilityPolicy: Sendable, Equatable {
         minDurationSeconds: Int = 3,
         agentMinDurationSeconds: Int = 1,
         ignoredCommands: [String] = NotchFlowSettings.defaultIgnoredCommands,
-        enabledBrands: [String: Bool] = NotchFlowSettings.defaultEnabledBrands
+        enabledBrands: [String: Bool] = NotchFlowSettings.defaultEnabledBrands,
+        enabledHostApps: [String: Bool] = NotchFlowSettings.defaultEnabledHostApps
     ) {
         self.syncMode = syncMode
         self.multiWindowPolicy = multiWindowPolicy
@@ -22,6 +24,7 @@ public struct TerminalVisibilityPolicy: Sendable, Equatable {
         self.agentMinDurationSeconds = max(0, agentMinDurationSeconds)
         self.ignoredCommands = ignoredCommands
         self.enabledBrands = enabledBrands
+        self.enabledHostApps = enabledHostApps
     }
 
     public init(settings: NotchFlowSettings) {
@@ -31,12 +34,17 @@ public struct TerminalVisibilityPolicy: Sendable, Equatable {
             minDurationSeconds: settings.terminalDurationThresholdSeconds,
             agentMinDurationSeconds: settings.agentDurationThresholdSeconds,
             ignoredCommands: settings.ignoredCommands,
-            enabledBrands: settings.enabledBrands
+            enabledBrands: settings.enabledBrands,
+            enabledHostApps: settings.enabledHostApps
         )
     }
 
     public func isBrandEnabled(_ brand: BrandKind) -> Bool {
         enabledBrands[brand.rawValue] ?? (NotchFlowSettings.defaultEnabledBrands[brand.rawValue] ?? true)
+    }
+
+    public func isHostAppEnabled(_ hostApp: HostAppKind) -> Bool {
+        enabledHostApps[hostApp.rawValue] ?? (NotchFlowSettings.defaultEnabledHostApps[hostApp.rawValue] ?? true)
     }
 
     public func isCommandIgnored(_ command: String?) -> Bool {
@@ -53,6 +61,10 @@ public struct TerminalVisibilityPolicy: Sendable, Equatable {
         hasWindowFocusInfo: Bool,
         now: Date
     ) -> Bool {
+        if let hostApp = tab.hostApp, !isHostAppEnabled(hostApp) {
+            return false
+        }
+
         // Urgent user-attention prompts always surface regardless of window focus or duration filter.
         if existingState?.status.needsUserAttention == true || tab.attentionKind != nil {
             return true
@@ -230,6 +242,32 @@ public struct WorkflowEngine: Sendable, Equatable {
     }
 
     @discardableResult
+    public mutating func upsertSubagent(
+        workflowId: String,
+        subagentId: String,
+        agentType: String?,
+        label: String?,
+        action: String?,
+        detail: String?,
+        status: StepStatus,
+        now: Date = Date()
+    ) -> WorkflowState? {
+        guard let idx = activeWorkflows.firstIndex(where: { $0.id == workflowId }) else {
+            return nil
+        }
+        activeWorkflows[idx].upsertSubagent(
+            subagentId: subagentId,
+            agentType: agentType,
+            label: label,
+            action: action,
+            detail: detail,
+            status: status,
+            now: now
+        )
+        return activeWorkflows[idx]
+    }
+
+    @discardableResult
     public mutating func complete(
         workflowId: String,
         status: WorkflowStatus,
@@ -274,13 +312,15 @@ public struct WorkflowEngine: Sendable, Equatable {
             autoDismissSeconds: nil,
             currentAction: tab.currentAction,
             currentDetail: tab.currentDetail,
+            hostApp: tab.hostApp,
             steps: []
         )
         var state = WorkflowState(from: def, now: now)
         state.startedAt = tab.startedAt
         state.updatedAt = now
+        state.hostApp = tab.hostApp
         state.terminalApp = tab.terminalApp
-        state.terminalTTY = tab.tty
+        state.terminalTTY = tab.terminalApp != nil ? tab.tty : nil
         state.terminalWindowId = tab.windowId
         state.terminalWindowTitle = tab.windowTitle
         state.terminalWindowIndex = tab.windowIndex
@@ -288,6 +328,9 @@ public struct WorkflowEngine: Sendable, Equatable {
         state.isInFocusedWindow = tab.isInFocusedWindow
         if !tab.recentActivities.isEmpty {
             state.activityLog = Array(tab.recentActivities.suffix(WorkflowState.maxActivityLogEntries))
+        }
+        if !tab.subagents.isEmpty {
+            state.subagents = Array(tab.subagents.suffix(WorkflowState.maxSubagents))
         }
         if let msg = tab.statusMessage, !msg.isEmpty {
             state.statusMessage = msg
@@ -328,6 +371,7 @@ public struct WorkflowEngine: Sendable, Equatable {
         _ tabs: [DiscoveredTerminalTab],
         enabledBrand: (BrandKind) -> Bool,
         ignoredWorkflowIds: Set<String> = [],
+        authoritativeHosts: Set<HostAppKind> = [],
         now: Date = Date()
     ) -> (added: Int, removed: Int) {
         var brandsMap: [String: Bool] = [:]
@@ -346,6 +390,7 @@ public struct WorkflowEngine: Sendable, Equatable {
             tabs,
             policy: policy,
             ignoredWorkflowIds: ignoredWorkflowIds,
+            authoritativeHosts: authoritativeHosts,
             now: now
         )
     }
@@ -354,12 +399,15 @@ public struct WorkflowEngine: Sendable, Equatable {
     /// - Tab-centric: binds terminal metadata (app, tty, windowId, windowIndex, tabIndex) onto every live card.
     /// - Enforces `syncMode` (mirrorAllTabs / activeTasksOnly / agentsOnly), duration threshold, ignored commands, and multi-window policy.
     /// - Smoothly transitions a TTY-anchored tab between idle shell and running command without spawning duplicate cards.
+    /// - Authoritative ADE hosts (`authoritativeHosts`, e.g. `HostAppAdapterRegistry.authoritativeHosts`) have their
+    ///   cards removed automatically when the host quits or closes tabs; non-authoritative IPC-only hosts stay preserved.
     /// - Preserves all structured workflows and non-terminal workflows untouched.
     @discardableResult
     public mutating func reconcileDiscoveredTabs(
         _ tabs: [DiscoveredTerminalTab],
         policy: TerminalVisibilityPolicy,
         ignoredWorkflowIds: Set<String> = [],
+        authoritativeHosts: Set<HostAppKind> = [],
         now: Date = Date()
     ) -> (added: Int, removed: Int) {
         let hasWindowFocusInfo = tabs.contains(where: { $0.windowId != nil })
@@ -375,10 +423,29 @@ public struct WorkflowEngine: Sendable, Equatable {
         }
         let liveIds = Set(visibleTabs.map(\.workflowId))
 
+        let reconciledADEHosts = authoritativeHosts.union(tabs.compactMap(\.hostApp))
         var removed = 0
         let staleIds = activeWorkflows.compactMap { wf -> String? in
             guard wf.isActivityMode, Self.isManagedTerminalWorkflowId(wf.id) else { return nil }
             if liveIds.contains(wf.id) { return nil }
+            // Headless ADE sessions (e.g. Orca) are reconciled against their own `HostAppAdapter`.
+            // - For authoritative hosts (registered in `HostAppAdapterRegistry`), quitting the host or closing
+            //   all of its tabs yields 0 tabs in the scan and evicts the host's cards cleanly.
+            // - For non-authoritative ADEs (IPC-only without a discovery adapter), preserve cards during terminal sync.
+            if let hostApp = wf.hostApp, wf.terminalApp == nil {
+                if !policy.isHostAppEnabled(hostApp) {
+                    return wf.id
+                }
+                guard reconciledADEHosts.contains(hostApp) else { return nil }
+                // If the host is still alive and reporting other open tabs, don't evict a brand-new running/waiting
+                // IPC turn whose record might not have flushed to disk yet; if the host returned 0 tabs (app closed),
+                // evict unconditionally so quitting the ADE clears all of its cards immediately.
+                let hostHasAnyTabInScan = tabs.contains(where: { $0.hostApp == hostApp })
+                if hostHasAnyTabInScan && !wf.status.isTerminal {
+                    return nil
+                }
+                return wf.id
+            }
             // Never silently evict an active waitingForInput card if its process hasn't exited yet
             // unless the TTY itself disappeared from the raw discovered list.
             if wf.status.needsUserAttention,
@@ -402,9 +469,12 @@ public struct WorkflowEngine: Sendable, Equatable {
         for tab in visibleTabs {
             guard !ignoredWorkflowIds.contains(tab.workflowId) else { continue }
             if let existingIdx = activeWorkflows.firstIndex(where: { $0.id == tab.workflowId }) {
-                // Keep terminal & window topology metadata synchronized in place
+                // Keep terminal & ADE host topology metadata synchronized in place
+                if let hostApp = tab.hostApp {
+                    activeWorkflows[existingIdx].hostApp = hostApp
+                }
                 activeWorkflows[existingIdx].terminalApp = tab.terminalApp
-                activeWorkflows[existingIdx].terminalTTY = tab.tty
+                activeWorkflows[existingIdx].terminalTTY = tab.terminalApp != nil ? tab.tty : nil
                 activeWorkflows[existingIdx].terminalWindowId = tab.windowId
                 activeWorkflows[existingIdx].terminalWindowTitle = tab.windowTitle
                 activeWorkflows[existingIdx].terminalWindowIndex = tab.windowIndex
@@ -424,6 +494,9 @@ public struct WorkflowEngine: Sendable, Equatable {
                 // Backfill sparse seeded activity details when richer transcript/hook context arrives
                 if activeWorkflows[existingIdx].activityLog.count <= 1 && tab.recentActivities.count > activeWorkflows[existingIdx].activityLog.count {
                     activeWorkflows[existingIdx].activityLog = Array(tab.recentActivities.suffix(WorkflowState.maxActivityLogEntries))
+                }
+                if !tab.subagents.isEmpty {
+                    Self.mergeDiscoveredSubagents(tab.subagents, into: &activeWorkflows[existingIdx].subagents)
                 }
                 if activeWorkflows[existingIdx].currentAction == activeWorkflows[existingIdx].subtitle
                     || activeWorkflows[existingIdx].currentAction == activeWorkflows[existingIdx].title {
@@ -568,6 +641,34 @@ public struct WorkflowEngine: Sendable, Equatable {
             || id.hasPrefix("iterm-tty-")
             || id.hasPrefix("iterm-")
             || AgentAdapterRegistry.isAdapterWorkflowId(id)
+    }
+
+    private static func mergeDiscoveredSubagents(
+        _ discovered: [SubagentState],
+        into existing: inout [SubagentState]
+    ) {
+        for sub in discovered {
+            if let idx = existing.firstIndex(where: { $0.id == sub.id }) {
+                if sub.updatedAt >= existing[idx].updatedAt || (sub.status.isTerminal && !existing[idx].status.isTerminal) {
+                    existing[idx].status = sub.status
+                    if !sub.agentType.isEmpty { existing[idx].agentType = sub.agentType }
+                    if !sub.label.isEmpty { existing[idx].label = sub.label }
+                    if let act = sub.currentAction, !act.isEmpty { existing[idx].currentAction = act }
+                    if let det = sub.currentDetail { existing[idx].currentDetail = det }
+                    existing[idx].updatedAt = max(existing[idx].updatedAt, sub.updatedAt)
+                    existing[idx].finishedAt = sub.finishedAt ?? existing[idx].finishedAt
+                }
+            } else {
+                existing.append(sub)
+            }
+        }
+        if existing.count > WorkflowState.maxSubagents {
+            let active = existing.filter { !$0.status.isTerminal }
+            let done = existing.filter { $0.status.isTerminal }
+                .sorted { $0.updatedAt > $1.updatedAt }
+            let keepDone = Array(done.prefix(max(0, WorkflowState.maxSubagents - active.count)))
+            existing = Array((active + keepDone).prefix(WorkflowState.maxSubagents))
+        }
     }
 
     public mutating func focusNextRunningIfCurrentTerminal() {

@@ -32,6 +32,15 @@ public enum IPCRequest: Codable, Sendable, Equatable {
         status: StepStatus?,
         attentionKind: AttentionKind? = nil
     )
+    case subagent(
+        workflowId: String,
+        subagentId: String,
+        agentType: String?,
+        label: String?,
+        action: String?,
+        detail: String?,
+        status: StepStatus
+    )
     case finish(workflowId: String, message: String?)
     case fail(workflowId: String, message: String?)
     case cancel(workflowId: String, message: String?)
@@ -44,6 +53,9 @@ public enum IPCRequest: Codable, Sendable, Equatable {
         case workflowId
         case stepId
         case entryId
+        case subagentId
+        case agentType
+        case label
         case action
         case status
         case attentionKind
@@ -59,6 +71,7 @@ public enum IPCRequest: Codable, Sendable, Equatable {
         case step
         case upsertSteps
         case activity
+        case subagent
         case finish
         case fail
         case cancel
@@ -107,6 +120,23 @@ public enum IPCRequest: Codable, Sendable, Equatable {
                 status: status,
                 attentionKind: attentionKind
             )
+        case .subagent:
+            let workflowId = try container.decode(String.self, forKey: .workflowId)
+            let subagentId = try container.decode(String.self, forKey: .subagentId)
+            let agentType = try container.decodeIfPresent(String.self, forKey: .agentType)
+            let label = try container.decodeIfPresent(String.self, forKey: .label)
+            let action = try container.decodeIfPresent(String.self, forKey: .action)
+            let detail = try container.decodeIfPresent(String.self, forKey: .detail)
+            let status = try container.decodeIfPresent(StepStatus.self, forKey: .status) ?? .running
+            self = .subagent(
+                workflowId: workflowId,
+                subagentId: subagentId,
+                agentType: agentType,
+                label: label,
+                action: action,
+                detail: detail,
+                status: status
+            )
         case .finish:
             let workflowId = try container.decode(String.self, forKey: .workflowId)
             let message = try container.decodeIfPresent(String.self, forKey: .message)
@@ -153,6 +183,15 @@ public enum IPCRequest: Codable, Sendable, Equatable {
             try container.encodeIfPresent(detail, forKey: .detail)
             try container.encodeIfPresent(status, forKey: .status)
             try container.encodeIfPresent(attentionKind, forKey: .attentionKind)
+        case .subagent(let workflowId, let subagentId, let agentType, let label, let action, let detail, let status):
+            try container.encode(Op.subagent, forKey: .op)
+            try container.encode(workflowId, forKey: .workflowId)
+            try container.encode(subagentId, forKey: .subagentId)
+            try container.encodeIfPresent(agentType, forKey: .agentType)
+            try container.encodeIfPresent(label, forKey: .label)
+            try container.encodeIfPresent(action, forKey: .action)
+            try container.encodeIfPresent(detail, forKey: .detail)
+            try container.encode(status, forKey: .status)
         case .finish(let workflowId, let message):
             try container.encode(Op.finish, forKey: .op)
             try container.encode(workflowId, forKey: .workflowId)

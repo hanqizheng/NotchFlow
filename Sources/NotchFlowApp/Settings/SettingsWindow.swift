@@ -3,36 +3,40 @@ import NotchFlowCore
 import SwiftUI
 
 enum SettingsSection: String, CaseIterable, Identifiable {
-    case terminalSync
+    case sourcesSync
+    case agentsHooks
     case filters
-    case integrations
+    case shortcuts
     case general
 
     var id: String { rawValue }
 
     var iconName: String {
         switch self {
-        case .terminalSync: return "terminal.fill"
+        case .sourcesSync: return "macwindow.on.rectangle"
+        case .agentsHooks: return "point.3.connected.trianglepath.dotted"
         case .filters: return "line.3.horizontal.decrease.circle.fill"
-        case .integrations: return "point.3.connected.trianglepath.dotted"
+        case .shortcuts: return "command"
         case .general: return "gearshape.fill"
         }
     }
 
     var iconColor: Color {
         switch self {
-        case .terminalSync: return Color(red: 0.92, green: 0.34, blue: 0.32)
+        case .sourcesSync: return Color(red: 0.92, green: 0.34, blue: 0.32)
+        case .agentsHooks: return Color(red: 0.24, green: 0.62, blue: 0.98)
         case .filters: return Color(red: 0.94, green: 0.60, blue: 0.22)
-        case .integrations: return Color(red: 0.24, green: 0.62, blue: 0.98)
+        case .shortcuts: return Color(red: 0.56, green: 0.44, blue: 0.96)
         case .general: return Color(red: 0.48, green: 0.52, blue: 0.58)
         }
     }
 
     func title(lang: AppLanguage) -> String {
         switch self {
-        case .terminalSync: return L10n.sectionTerminalSync(lang)
+        case .sourcesSync: return L10n.sectionSourcesSync(lang)
+        case .agentsHooks: return L10n.sectionAgentsHooks(lang)
         case .filters: return L10n.sectionFilters(lang)
-        case .integrations: return L10n.sectionIntegrations(lang)
+        case .shortcuts: return L10n.sectionShortcuts(lang)
         case .general: return L10n.sectionGeneral(lang)
         }
     }
@@ -98,7 +102,7 @@ struct SettingsRootView: View {
     @Bindable var settingsStore: SettingsStore
     let cliBinaryPath: String
 
-    @State private var selectedSection: SettingsSection = .terminalSync
+    @State private var selectedSection: SettingsSection = .sourcesSync
     @State private var searchText: String = ""
     @State private var integrationItems: [IntegrationStatusItem] = IntegrationManager.statusAll()
     @State private var launchAtLoginStatus: LaunchAtLoginStatus = LaunchAtLoginManager.currentStatus()
@@ -114,10 +118,11 @@ struct SettingsRootView: View {
         return SettingsSection.allCases.filter { sec in
             sec.title(lang: lang).lowercased().contains(q)
                 || sec.rawValue.lowercased().contains(q)
-                || (sec == .general && (q.contains("hot") || q.contains("key") || q.contains("expand") || q.contains("jump") || q.contains("switch") || q.contains("window") || q.contains("tab") || q.contains("lang") || q.contains("login") || q.contains("hover") || q.contains("快捷") || q.contains("展开") || q.contains("跳转") || q.contains("切换") || q.contains("窗口") || q.contains("标签") || q.contains("语言") || q.contains("开机") || q.contains("悬停") || q.contains("保留")))
-                || (sec == .terminalSync && (q.contains("term") || q.contains("iterm") || q.contains("ghostty") || q.contains("wez") || q.contains("kitty") || q.contains("warp") || q.contains("window") || q.contains("tab") || q.contains("窗口") || q.contains("标签") || q.contains("模式") || q.contains("同步")))
-                || (sec == .filters && (q.contains("filter") || q.contains("ignore") || q.contains("threshold") || q.contains("brand") || q.contains("claude") || q.contains("grok") || q.contains("node") || q.contains("过滤") || q.contains("忽略") || q.contains("阈值") || q.contains("图标")))
-                || (sec == .integrations && (q.contains("hook") || q.contains("socket") || q.contains("ipc") || q.contains("cli") || q.contains("zsh") || q.contains("接入") || q.contains("协议")))
+                || (sec == .sourcesSync && (q.contains("term") || q.contains("iterm") || q.contains("ghostty") || q.contains("wez") || q.contains("kitty") || q.contains("warp") || q.contains("orca") || q.contains("cursor") || q.contains("vscode") || q.contains("windsurf") || q.contains("zed") || q.contains("ade") || q.contains("host") || q.contains("window") || q.contains("tab") || q.contains("窗口") || q.contains("宿主") || q.contains("标签") || q.contains("模式") || q.contains("同步")))
+                || (sec == .agentsHooks && (q.contains("hook") || q.contains("agent") || q.contains("claude") || q.contains("grok") || q.contains("pi") || q.contains("codex") || q.contains("antigravity") || q.contains("socket") || q.contains("ipc") || q.contains("cli") || q.contains("zsh") || q.contains("接入") || q.contains("协议")))
+                || (sec == .filters && (q.contains("filter") || q.contains("ignore") || q.contains("threshold") || q.contains("brand") || q.contains("node") || q.contains("rust") || q.contains("go") || q.contains("deepseek") || q.contains("过滤") || q.contains("忽略") || q.contains("阈值") || q.contains("运行时")))
+                || (sec == .shortcuts && (q.contains("hot") || q.contains("key") || q.contains("shortcut") || q.contains("expand") || q.contains("jump") || q.contains("switch") || q.contains("快捷") || q.contains("展开") || q.contains("跳转") || q.contains("切换")))
+                || (sec == .general && (q.contains("lang") || q.contains("login") || q.contains("hover") || q.contains("history") || q.contains("dismiss") || q.contains("开机") || q.contains("悬停") || q.contains("保留") || q.contains("历史") || q.contains("通用") || q.contains("交互")))
         }
     }
 
@@ -266,7 +271,7 @@ struct SettingsRootView: View {
 
                 Spacer()
 
-                if section == .integrations {
+                if section == .agentsHooks {
                     let count = integrationItems.filter(\.installed).count
                     Text("\(count)/\(integrationItems.count)")
                         .font(.system(size: 10.5, weight: .semibold, design: .rounded))
@@ -323,12 +328,14 @@ struct SettingsRootView: View {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 18) {
                     switch selectedSection {
-                    case .terminalSync:
-                        terminalSyncContent
+                    case .sourcesSync:
+                        sourcesSyncContent
+                    case .agentsHooks:
+                        agentsHooksContent
                     case .filters:
                         filtersContent
-                    case .integrations:
-                        integrationsContent
+                    case .shortcuts:
+                        shortcutsContent
                     case .general:
                         generalContent
                     }
@@ -339,13 +346,13 @@ struct SettingsRootView: View {
         }
     }
 
-    // MARK: - Section 1: Terminal Sync (Sync Mode + Multi-Window + Multi-Terminal)
+    // MARK: - Section 1: Sources & Sync (Sync Mode + Multi-Window + ADE Hosts + Terminals)
 
-    private var terminalSyncContent: some View {
+    private var sourcesSyncContent: some View {
         VStack(alignment: .leading, spacing: 18) {
             SettingsCardGroup {
                 SettingsRow(
-                    icon: "terminal.fill",
+                    icon: "macwindow.on.rectangle",
                     iconBg: Color(red: 0.92, green: 0.34, blue: 0.32),
                     title: L10n.terminalTrackingTitle(lang),
                     subtitle: L10n.terminalTrackingDesc(lang)
@@ -369,8 +376,8 @@ struct SettingsRootView: View {
                             let added = store.syncExistingITermTabs()
                             showToast(
                                 lang == .zhHans
-                                    ? (added > 0 ? "已同步 \(added) 个终端标签" : "当前标签均已同步")
-                                    : (added > 0 ? "Synced \(added) tabs" : "All tabs already synced")
+                                    ? (added > 0 ? "已同步 \(added) 个会话标签" : "当前会话均已同步")
+                                    : (added > 0 ? "Synced \(added) sessions" : "All sessions synced")
                             )
                         }
                         .buttonStyle(RaycastPillButtonStyle())
@@ -432,6 +439,48 @@ struct SettingsRootView: View {
                 }
             }
 
+            SettingsSectionLabel(L10n.hostAppsHeader(lang))
+
+            SettingsCardGroup {
+                let hostApps = HostAppKind.allCases
+                ForEach(Array(hostApps.enumerated()), id: \.element.rawValue) { idx, app in
+                    if idx > 0 { SettingsRowDivider() }
+                    let installed = app.isInstalledOnSystem
+                    HStack(spacing: 12) {
+                        HostAppBadgeIcon(hostApp: app, size: 24)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(app.displayName)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(.white)
+                                StatusChip(
+                                    text: installed ? L10n.terminalInstalledBadge(lang) : L10n.terminalNotInstalledBadge(lang),
+                                    color: installed ? Color(red: 0.28, green: 0.84, blue: 0.62) : Color.white.opacity(0.32)
+                                )
+                            }
+                            Text(L10n.hostAppCapabilityDesc(app, lang: lang))
+                                .font(.system(size: 11))
+                                .foregroundStyle(.white.opacity(0.5))
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        Toggle("", isOn: Binding(
+                            get: { settingsStore.isHostAppEnabled(app) },
+                            set: { settingsStore.setHostApp(app, enabled: $0) }
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .opacity(installed ? 1.0 : 0.62)
+                }
+            }
+
             SettingsSectionLabel(L10n.terminalsHeader(lang))
 
             SettingsCardGroup {
@@ -483,7 +532,260 @@ struct SettingsRootView: View {
         }
     }
 
-    // MARK: - Section 2: Filters & Apps (Thresholds + Ignored Commands + Brands)
+    // MARK: - Section 2: Agents & Hooks (Unified Agent Onboarding + Visibility + Zsh + IPC)
+
+    private var agentsHooksContent: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L10n.integrationsBannerTitle(lang))
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                    Text(L10n.integrationsBannerDesc(lang))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.58))
+                }
+
+                Spacer(minLength: 10)
+
+                HStack(spacing: 8) {
+                    Button(L10n.rescanHosts(lang)) {
+                        scanAndAutoConnectIfNeeded(forceToast: true)
+                    }
+                    .buttonStyle(RaycastPillButtonStyle())
+
+                    Button(L10n.installAll(lang)) {
+                        do {
+                            let logs = try IntegrationManager.installDetectedAll(cliBinaryPath: cliBinaryPath)
+                            refreshIntegrations()
+                            showToast(lang == .zhHans ? "已接入 \(logs.count) 项环境" : "Connected \(logs.count) detected")
+                        } catch {
+                            showToast(error.localizedDescription)
+                        }
+                    }
+                    .buttonStyle(RaycastPillButtonStyle(emphasized: true))
+                }
+            }
+            .padding(15)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.white.opacity(0.055))
+            )
+
+            SettingsCardGroup {
+                SettingsRow(
+                    icon: "wand.and.stars",
+                    iconBg: Color(red: 0.36, green: 0.56, blue: 0.98),
+                    title: L10n.autoConnectHooksTitle(lang),
+                    subtitle: L10n.autoConnectHooksDesc(lang)
+                ) {
+                    Toggle("", isOn: Binding(
+                        get: { settingsStore.autoConnectNativeHooks },
+                        set: { newVal in
+                            settingsStore.autoConnectNativeHooks = newVal
+                            if newVal {
+                                scanAndAutoConnectIfNeeded(forceToast: true)
+                            }
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                }
+            }
+
+            SettingsSectionLabel(L10n.nativeAgentsHeader(lang))
+
+            SettingsCardGroup {
+                let nativeItems = integrationItems.filter(\.target.isNativeHook)
+                ForEach(Array(nativeItems.enumerated()), id: \.element.target.rawValue) { idx, item in
+                    if idx > 0 { SettingsRowDivider() }
+                    nativeAgentIntegrationRow(item)
+                }
+            }
+
+            if let zshItem = integrationItems.first(where: { $0.target == .iterm2Zsh }) {
+                SettingsSectionLabel(L10n.shellHookHeader(lang))
+
+                SettingsCardGroup {
+                    shellHookIntegrationRow(zshItem)
+                }
+            }
+
+            SettingsSectionLabel(L10n.protocolHeader(lang))
+
+            SettingsCardGroup {
+                SettingsRow(
+                    icon: "bolt.horizontal.circle.fill",
+                    iconBg: Color(red: 0.16, green: 0.70, blue: 0.90),
+                    title: L10n.socketStatusTitle(lang),
+                    subtitle: NotchFlowIPC.defaultSocketPath
+                ) {
+                    HStack(spacing: 8) {
+                        StatusChip(
+                            text: "v\(NotchFlowIPC.protocolVersion)",
+                            color: Color(red: 0.28, green: 0.84, blue: 0.62)
+                        )
+                        Button(copiedSocket ? L10n.copied(lang) : L10n.copyPath(lang)) {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(NotchFlowIPC.defaultSocketPath, forType: .string)
+                            copiedSocket = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                                copiedSocket = false
+                            }
+                        }
+                        .buttonStyle(RaycastPillButtonStyle())
+                    }
+                }
+
+                SettingsRowDivider()
+
+                SettingsRow(
+                    icon: "terminal",
+                    iconBg: Color(red: 0.40, green: 0.46, blue: 0.56),
+                    title: L10n.cliBinaryTitle(lang),
+                    subtitle: IntegrationManager.cliLinkPath
+                ) {
+                    Button(L10n.installCLILink(lang)) {
+                        do {
+                            try IntegrationManager.ensureCLISymlink(targetBinaryPath: cliBinaryPath)
+                            showToast(lang == .zhHans ? "已同步 CLI 链接" : "Synced CLI link")
+                        } catch {
+                            showToast(error.localizedDescription)
+                        }
+                    }
+                    .buttonStyle(RaycastPillButtonStyle())
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func nativeAgentIntegrationRow(_ item: IntegrationStatusItem) -> some View {
+        let brand = brandKind(for: item.target)
+        HStack(spacing: 12) {
+            hookTargetIcon(item.target)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(L10n.targetTitle(item.target, lang: lang))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.white)
+                    StatusChip(
+                        text: item.installed
+                            ? L10n.installedBadge(lang)
+                            : (item.detected ? L10n.detectedBadge(lang) : L10n.notFoundBadge(lang)),
+                        color: item.installed
+                            ? Color(red: 0.28, green: 0.84, blue: 0.62)
+                            : (item.detected ? Color(red: 0.96, green: 0.72, blue: 0.26) : Color.white.opacity(0.32))
+                    )
+                }
+                Text(L10n.targetDesc(item.target, lang: lang))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.5))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            Spacer(minLength: 8)
+
+            Button(item.installed ? L10n.disconnectAction(lang) : L10n.connectAction(lang)) {
+                do {
+                    if item.installed {
+                        _ = try IntegrationManager.uninstall(target: item.target)
+                    } else {
+                        _ = try IntegrationManager.install(target: item.target, cliBinaryPath: cliBinaryPath)
+                    }
+                    refreshIntegrations()
+                    showToast(item.installed ? L10n.notInstalledBadge(lang) : L10n.installedBadge(lang))
+                } catch {
+                    showToast(error.localizedDescription)
+                }
+            }
+            .buttonStyle(RaycastPillButtonStyle(emphasized: !item.installed && item.detected))
+            .disabled(!item.detected && !item.installed)
+
+            if let brand {
+                HStack(spacing: 5) {
+                    Text(L10n.showInIslandLabel(lang))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.45))
+                    Toggle("", isOn: Binding(
+                        get: { settingsStore.isBrandEnabled(brand) },
+                        set: { settingsStore.setBrand(brand, enabled: $0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .opacity(item.detected || item.installed ? 1.0 : 0.55)
+    }
+
+    private func shellHookIntegrationRow(_ item: IntegrationStatusItem) -> some View {
+        HStack(spacing: 12) {
+            hookTargetIcon(item.target)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(L10n.targetTitle(item.target, lang: lang))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.white)
+                    if !item.detected {
+                        StatusChip(
+                            text: L10n.notFoundBadge(lang),
+                            color: Color.white.opacity(0.32)
+                        )
+                    }
+                }
+                Text(L10n.targetDesc(item.target, lang: lang))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.5))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            Spacer(minLength: 8)
+
+            StatusChip(
+                text: item.installed
+                    ? L10n.installedBadge(lang)
+                    : (item.detected ? L10n.detectedBadge(lang) : L10n.notInstalledBadge(lang)),
+                color: item.installed
+                    ? Color(red: 0.28, green: 0.84, blue: 0.62)
+                    : (item.detected ? Color(red: 0.96, green: 0.72, blue: 0.26) : Color.white.opacity(0.32))
+            )
+
+            Toggle("", isOn: Binding(
+                get: { item.installed },
+                set: { shouldInstall in
+                    do {
+                        if shouldInstall {
+                            _ = try IntegrationManager.install(target: item.target, cliBinaryPath: cliBinaryPath)
+                        } else {
+                            _ = try IntegrationManager.uninstall(target: item.target)
+                        }
+                        refreshIntegrations()
+                        showToast(shouldInstall ? L10n.installedBadge(lang) : L10n.notInstalledBadge(lang))
+                    } catch {
+                        showToast(error.localizedDescription)
+                    }
+                }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .labelsHidden()
+            .disabled(!item.detected && !item.installed)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .opacity(item.detected || item.installed ? 1.0 : 0.55)
+    }
+
+    // MARK: - Section 3: Filtering (Thresholds + Ignored Commands + Non-Native Runtimes)
 
     private var filtersContent: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -580,11 +882,11 @@ struct SettingsRootView: View {
                 .padding(.vertical, 12)
             }
 
-            SettingsSectionLabel(L10n.brandsHeader(lang))
+            SettingsSectionLabel(L10n.runtimesHeader(lang))
 
             SettingsCardGroup {
-                let brands: [BrandKind] = [.claude, .grok, .pi, .codex, .antigravity, .deepseek, .node, .go, .rust, .terminal]
-                ForEach(Array(brands.enumerated()), id: \.element.rawValue) { idx, brand in
+                let runtimes: [BrandKind] = [.deepseek, .node, .go, .rust, .terminal]
+                ForEach(Array(runtimes.enumerated()), id: \.element.rawValue) { idx, brand in
                     if idx > 0 { SettingsRowDivider() }
                     HStack(spacing: 12) {
                         PureBrandLogoView(brand: brand, size: 24)
@@ -616,249 +918,21 @@ struct SettingsRootView: View {
         }
     }
 
-    // MARK: - Section 3: Integrations & CLI
+    // MARK: - Section 4: Global Shortcuts
 
-    private var integrationsContent: some View {
+    private var shortcutsContent: some View {
         VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 14) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(L10n.integrationsBannerTitle(lang))
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                    Text(L10n.integrationsBannerDesc(lang))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.white.opacity(0.58))
+            HStack {
+                SettingsSectionLabel(L10n.shortcutsHeader(lang))
+                Spacer()
+                Button(L10n.resetAllShortcuts(lang)) {
+                    settingsStore.resetAllShortcuts()
+                    showToast(L10n.resetAllShortcutsToast(lang))
                 }
-
-                Spacer(minLength: 10)
-
-                HStack(spacing: 8) {
-                    Button(L10n.rescanHosts(lang)) {
-                        scanAndAutoConnectIfNeeded(forceToast: true)
-                    }
-                    .buttonStyle(RaycastPillButtonStyle())
-
-                    Button(L10n.installAll(lang)) {
-                        do {
-                            let logs = try IntegrationManager.installDetectedAll(cliBinaryPath: cliBinaryPath)
-                            refreshIntegrations()
-                            showToast(lang == .zhHans ? "已接入 \(logs.count) 项环境" : "Connected \(logs.count) detected")
-                        } catch {
-                            showToast(error.localizedDescription)
-                        }
-                    }
-                    .buttonStyle(RaycastPillButtonStyle(emphasized: true))
-                }
-            }
-            .padding(15)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.white.opacity(0.055))
-            )
-
-            SettingsCardGroup {
-                SettingsRow(
-                    icon: "wand.and.stars",
-                    iconBg: Color(red: 0.36, green: 0.56, blue: 0.98),
-                    title: L10n.autoConnectHooksTitle(lang),
-                    subtitle: L10n.autoConnectHooksDesc(lang)
-                ) {
-                    Toggle("", isOn: Binding(
-                        get: { settingsStore.autoConnectNativeHooks },
-                        set: { newVal in
-                            settingsStore.autoConnectNativeHooks = newVal
-                            if newVal {
-                                scanAndAutoConnectIfNeeded(forceToast: true)
-                            }
-                        }
-                    ))
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .labelsHidden()
-                }
+                .buttonStyle(RaycastPillButtonStyle())
             }
 
-            SettingsSectionLabel(L10n.hooksHeader(lang))
-
             SettingsCardGroup {
-                ForEach(Array(integrationItems.enumerated()), id: \.element.target.rawValue) { idx, item in
-                    if idx > 0 { SettingsRowDivider() }
-                    HStack(spacing: 12) {
-                        hookTargetIcon(item.target)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(L10n.targetTitle(item.target, lang: lang))
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(.white)
-                                if !item.detected {
-                                    StatusChip(
-                                        text: L10n.notFoundBadge(lang),
-                                        color: Color.white.opacity(0.32)
-                                    )
-                                }
-                            }
-                            Text(L10n.targetDesc(item.target, lang: lang))
-                                .font(.system(size: 11))
-                                .foregroundStyle(.white.opacity(0.5))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                        }
-
-                        Spacer(minLength: 8)
-
-                        StatusChip(
-                            text: item.installed
-                                ? L10n.installedBadge(lang)
-                                : (item.detected ? L10n.detectedBadge(lang) : L10n.notInstalledBadge(lang)),
-                            color: item.installed
-                                ? Color(red: 0.28, green: 0.84, blue: 0.62)
-                                : (item.detected ? Color(red: 0.96, green: 0.72, blue: 0.26) : Color.white.opacity(0.32))
-                        )
-
-                        Toggle("", isOn: Binding(
-                            get: { item.installed },
-                            set: { shouldInstall in
-                                do {
-                                    if shouldInstall {
-                                        _ = try IntegrationManager.install(target: item.target, cliBinaryPath: cliBinaryPath)
-                                    } else {
-                                        _ = try IntegrationManager.uninstall(target: item.target)
-                                    }
-                                    refreshIntegrations()
-                                    showToast(shouldInstall ? L10n.installedBadge(lang) : L10n.notInstalledBadge(lang))
-                                } catch {
-                                    showToast(error.localizedDescription)
-                                }
-                            }
-                        ))
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .labelsHidden()
-                        .disabled(!item.detected && !item.installed)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
-                    .opacity(item.detected || item.installed ? 1.0 : 0.55)
-                }
-            }
-
-            SettingsSectionLabel(L10n.protocolHeader(lang))
-
-            SettingsCardGroup {
-                SettingsRow(
-                    icon: "bolt.horizontal.circle.fill",
-                    iconBg: Color(red: 0.16, green: 0.70, blue: 0.90),
-                    title: L10n.socketStatusTitle(lang),
-                    subtitle: NotchFlowIPC.defaultSocketPath
-                ) {
-                    HStack(spacing: 8) {
-                        StatusChip(
-                            text: "v\(NotchFlowIPC.protocolVersion)",
-                            color: Color(red: 0.28, green: 0.84, blue: 0.62)
-                        )
-                        Button(copiedSocket ? L10n.copied(lang) : L10n.copyPath(lang)) {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(NotchFlowIPC.defaultSocketPath, forType: .string)
-                            copiedSocket = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-                                copiedSocket = false
-                            }
-                        }
-                        .buttonStyle(RaycastPillButtonStyle())
-                    }
-                }
-
-                SettingsRowDivider()
-
-                SettingsRow(
-                    icon: "terminal",
-                    iconBg: Color(red: 0.40, green: 0.46, blue: 0.56),
-                    title: L10n.cliBinaryTitle(lang),
-                    subtitle: IntegrationManager.cliLinkPath
-                ) {
-                    Button(L10n.installCLILink(lang)) {
-                        do {
-                            try IntegrationManager.ensureCLISymlink(targetBinaryPath: cliBinaryPath)
-                            showToast(lang == .zhHans ? "已同步 CLI 链接" : "Synced CLI link")
-                        } catch {
-                            showToast(error.localizedDescription)
-                        }
-                    }
-                    .buttonStyle(RaycastPillButtonStyle())
-                }
-            }
-        }
-    }
-
-    // MARK: - Section 4: General & Island Appearance
-
-    private var generalContent: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            SettingsSectionLabel(L10n.generalSystemHeader(lang))
-
-            SettingsCardGroup {
-                SettingsRow(
-                    icon: "power.circle.fill",
-                    iconBg: Color(red: 0.24, green: 0.74, blue: 0.44),
-                    title: L10n.launchAtLoginTitle(lang),
-                    subtitle: launchAtLoginSubtitle
-                ) {
-                    HStack(spacing: 8) {
-                        if launchAtLoginStatus == .requiresApproval {
-                            StatusChip(
-                                text: L10n.launchAtLoginRequiresApprovalBadge(lang),
-                                color: Color(red: 0.96, green: 0.72, blue: 0.26)
-                            )
-                            Button(L10n.launchAtLoginOpenSettings(lang)) {
-                                LaunchAtLoginManager.openSystemSettings()
-                            }
-                            .buttonStyle(RaycastPillButtonStyle())
-                        }
-
-                        Toggle("", isOn: Binding(
-                            get: { launchAtLoginStatus.isOn },
-                            set: { shouldEnable in
-                                do {
-                                    launchAtLoginStatus = try LaunchAtLoginManager.setEnabled(shouldEnable)
-                                    if launchAtLoginStatus == .requiresApproval {
-                                        showToast(L10n.launchAtLoginRequiresApprovalBadge(lang))
-                                    } else {
-                                        showToast(
-                                            launchAtLoginStatus == .enabled
-                                                ? L10n.launchAtLoginEnabledToast(lang)
-                                                : L10n.launchAtLoginDisabledToast(lang)
-                                        )
-                                    }
-                                } catch {
-                                    launchAtLoginStatus = LaunchAtLoginManager.currentStatus()
-                                    showToast(error.localizedDescription)
-                                }
-                            }
-                        ))
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .labelsHidden()
-                        .disabled(launchAtLoginStatus == .unavailable)
-                    }
-                }
-
-                SettingsRowDivider()
-
-                SettingsRow(
-                    icon: "macwindow.on.rectangle",
-                    iconBg: Color(red: 0.20, green: 0.62, blue: 0.96),
-                    title: L10n.islandDisplayTitle(lang),
-                    subtitle: L10n.islandDisplayDesc(lang)
-                ) {
-                    Toggle("", isOn: $settingsStore.islandEnabled)
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .labelsHidden()
-                }
-
-                SettingsRowDivider()
-
                 SettingsRow(
                     icon: "command",
                     iconBg: Color(red: 0.56, green: 0.44, blue: 0.96),
@@ -964,23 +1038,74 @@ struct SettingsRootView: View {
                         .buttonStyle(RaycastPillButtonStyle())
                     }
                 }
+            }
+        }
+    }
+
+    // MARK: - Section 5: General & Island Interaction
+
+    private var generalContent: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            SettingsSectionLabel(L10n.generalSystemHeader(lang))
+
+            SettingsCardGroup {
+                SettingsRow(
+                    icon: "power.circle.fill",
+                    iconBg: Color(red: 0.24, green: 0.74, blue: 0.44),
+                    title: L10n.launchAtLoginTitle(lang),
+                    subtitle: launchAtLoginSubtitle
+                ) {
+                    HStack(spacing: 8) {
+                        if launchAtLoginStatus == .requiresApproval {
+                            StatusChip(
+                                text: L10n.launchAtLoginRequiresApprovalBadge(lang),
+                                color: Color(red: 0.96, green: 0.72, blue: 0.26)
+                            )
+                            Button(L10n.launchAtLoginOpenSettings(lang)) {
+                                LaunchAtLoginManager.openSystemSettings()
+                            }
+                            .buttonStyle(RaycastPillButtonStyle())
+                        }
+
+                        Toggle("", isOn: Binding(
+                            get: { launchAtLoginStatus.isOn },
+                            set: { shouldEnable in
+                                do {
+                                    launchAtLoginStatus = try LaunchAtLoginManager.setEnabled(shouldEnable)
+                                    if launchAtLoginStatus == .requiresApproval {
+                                        showToast(L10n.launchAtLoginRequiresApprovalBadge(lang))
+                                    } else {
+                                        showToast(
+                                            launchAtLoginStatus == .enabled
+                                                ? L10n.launchAtLoginEnabledToast(lang)
+                                                : L10n.launchAtLoginDisabledToast(lang)
+                                        )
+                                    }
+                                } catch {
+                                    launchAtLoginStatus = LaunchAtLoginManager.currentStatus()
+                                    showToast(error.localizedDescription)
+                                }
+                            }
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                        .disabled(launchAtLoginStatus == .unavailable)
+                    }
+                }
 
                 SettingsRowDivider()
 
                 SettingsRow(
-                    icon: "globe",
-                    iconBg: Color(red: 0.24, green: 0.74, blue: 0.56),
-                    title: L10n.languageTitle(lang),
-                    subtitle: L10n.languageDesc(lang)
+                    icon: "macwindow.on.rectangle",
+                    iconBg: Color(red: 0.20, green: 0.62, blue: 0.96),
+                    title: L10n.islandDisplayTitle(lang),
+                    subtitle: L10n.islandDisplayDesc(lang)
                 ) {
-                    Picker("", selection: $settingsStore.language) {
-                        ForEach(AppLanguage.allCases, id: \.self) { option in
-                            Text(option.displayName).tag(option)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 170)
-                    .labelsHidden()
+                    Toggle("", isOn: $settingsStore.islandEnabled)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
                 }
             }
 
@@ -1091,6 +1216,17 @@ struct SettingsRootView: View {
                     .font(.system(size: 12, design: .monospaced))
                 }
             }
+        }
+    }
+
+    private func brandKind(for target: IntegrationTarget) -> BrandKind? {
+        switch target {
+        case .iterm2Zsh: return nil
+        case .grok: return .grok
+        case .claude: return .claude
+        case .pi: return .pi
+        case .antigravity: return .antigravity
+        case .codex: return .codex
         }
     }
 

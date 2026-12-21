@@ -35,6 +35,7 @@ struct ExpandedIslandView: View {
         let id: String
         let windowIndex: Int?
         let terminalApp: TerminalAppKind?
+        let hostApp: HostAppKind?
         let label: String
         let items: [WorkflowState]
 
@@ -60,22 +61,37 @@ struct ExpandedIslandView: View {
         var order: [String] = []
         var buckets: [String: [WorkflowState]] = [:]
         for item in allWorkflows {
-            let key = item.terminalWindowId ?? "other"
+            let key = item.windowGroupKey
             if buckets[key] == nil {
                 order.append(key)
             }
             buckets[key, default: []].append(item)
         }
-        let distinctApps = Set(allWorkflows.compactMap(\.terminalApp))
-        let multiApps = distinctApps.count > 1
+        let distinctTerminalApps = Set(allWorkflows.compactMap(\.terminalApp))
+        let multiTerminalApps = distinctTerminalApps.count > 1
 
-        let rawGroups: [WindowGroup] = order.enumerated().compactMap { idx, key in
+        var terminalWinCounter = 0
+        let rawGroups: [WindowGroup] = order.compactMap { key in
             guard let rawItems = buckets[key], let first = rawItems.first else { return nil }
             let items = WorkflowState.prioritizedForDisplay(rawItems)
-            let stableNum = idx + 1
+            let resolvedHostApp = rawItems.compactMap(\.hostApp).first
+
+            if let hostApp = resolvedHostApp, first.terminalWindowId == nil {
+                return WindowGroup(
+                    id: key,
+                    windowIndex: nil,
+                    terminalApp: nil,
+                    hostApp: hostApp,
+                    label: hostApp.displayName,
+                    items: items
+                )
+            }
+
+            terminalWinCounter += 1
+            let stableNum = terminalWinCounter
             let prefix: String
             if let app = first.terminalApp {
-                prefix = multiApps ? "\(app.displayName) W\(stableNum)" : "W\(stableNum)"
+                prefix = multiTerminalApps ? "\(app.displayName) W\(stableNum)" : "W\(stableNum)"
             } else {
                 prefix = language == .zhHans ? "其他" : "Other"
             }
@@ -97,6 +113,7 @@ struct ExpandedIslandView: View {
                 id: key,
                 windowIndex: stableNum,
                 terminalApp: first.terminalApp,
+                hostApp: nil,
                 label: label,
                 items: items
             )
@@ -130,16 +147,15 @@ struct ExpandedIslandView: View {
     }
 
     private var hasMultipleWindows: Bool {
-        let winIds = Set(allWorkflows.compactMap(\.terminalWindowId))
-        return winIds.count > 1
+        Set(allWorkflows.map(\.windowGroupKey)).count > 1
     }
 
     private var isTwoLevelWindowMode: Bool {
-        multiWindowPolicy == .groupByWindow && hasMultipleWindows && windowGroups.count > 1
+        multiWindowPolicy == .groupByWindow && windowGroups.count > 1
     }
 
     private var activeWindowKey: String {
-        workflow.terminalWindowId ?? "other"
+        workflow.windowGroupKey
     }
 
     /// Always resolves to a real group ID present in `windowGroups` so the active window tab and tray highlight never disappear.
@@ -167,9 +183,19 @@ struct ExpandedIslandView: View {
     }
 
     private var canJumpToTerminal: Bool {
-        windowAutomationEnabled
-            && (workflow.terminalApp?.supportsWindowAutomation ?? false)
-            && !(workflow.terminalTTY ?? "").isEmpty
+        if windowAutomationEnabled,
+           (workflow.terminalApp?.supportsWindowAutomation ?? false),
+           !(workflow.terminalTTY ?? "").isEmpty {
+            return true
+        }
+        return workflow.hostApp != nil
+    }
+
+    private var jumpTooltipText: String {
+        if let hostApp = workflow.hostApp, workflow.terminalApp == nil {
+            return L10n.jumpToHostAppHint(hostApp.displayName, jumpShortcutLabel, language)
+        }
+        return L10n.jumpToTerminalHint(jumpShortcutLabel, language)
     }
 
     var body: some View {
@@ -264,9 +290,21 @@ struct ExpandedIslandView: View {
                             }
                         } label: {
                             HStack(spacing: 5) {
-                                Circle()
-                                    .fill(group.indicatorColor)
-                                    .frame(width: 5.5, height: 5.5)
+                                if let hostApp = group.hostApp {
+                                    ZStack(alignment: .bottomTrailing) {
+                                        HostAppBadgeIcon(hostApp: hostApp, size: 13)
+                                        Circle()
+                                            .fill(group.indicatorColor)
+                                            .frame(width: 4.5, height: 4.5)
+                                            .offset(x: 1.5, y: 1.5)
+                                    }
+                                    .frame(width: 13, height: 13)
+                                    .fixedSize()
+                                } else {
+                                    Circle()
+                                        .fill(group.indicatorColor)
+                                        .frame(width: 5.5, height: 5.5)
+                                }
 
                                 Text(group.label)
                                     .font(.system(size: 11, weight: .semibold))
@@ -410,9 +448,21 @@ struct ExpandedIslandView: View {
                     selectWindowGroup(group)
                 } label: {
                     HStack(spacing: 7) {
-                        Circle()
-                            .fill(group.indicatorColor)
-                            .frame(width: 6, height: 6)
+                        if let hostApp = group.hostApp {
+                            ZStack(alignment: .bottomTrailing) {
+                                HostAppBadgeIcon(hostApp: hostApp, size: 14)
+                                Circle()
+                                    .fill(group.indicatorColor)
+                                    .frame(width: 4.5, height: 4.5)
+                                    .offset(x: 1.5, y: 1.5)
+                            }
+                            .frame(width: 14, height: 14)
+                            .fixedSize()
+                        } else {
+                            Circle()
+                                .fill(group.indicatorColor)
+                                .frame(width: 6, height: 6)
+                        }
 
                         Text(group.label)
                             .font(.system(size: 11.5, weight: .medium))
@@ -450,10 +500,10 @@ struct ExpandedIslandView: View {
         return HStack(spacing: 6) {
             HStack(spacing: embeddedInTray ? 4 : 5) {
                 ForEach(Array(visibleTabs.enumerated()), id: \.element.id) { idx, item in
-                    // In flattened multi-window mode, insert a subtle 1px divider where adjacent tabs belong to different windows.
+                    // In flattened multi-window mode, insert a subtle 1px divider where adjacent tabs belong to different windows/hosts.
                     if !isTwoLevelWindowMode && hasMultipleWindows && idx > 0 {
-                        let prevWin = visibleTabs[idx - 1].terminalWindowId
-                        if prevWin != item.terminalWindowId {
+                        let prevWin = visibleTabs[idx - 1].windowGroupKey
+                        if prevWin != item.windowGroupKey {
                             Rectangle()
                                 .fill(Color.white.opacity(0.14))
                                 .frame(width: 1, height: 14)
@@ -562,10 +612,14 @@ struct ExpandedIslandView: View {
                         .foregroundStyle(.white.opacity(0.85))
                         .lineLimit(1)
 
-                    if hasMultipleWindows, multiWindowPolicy != .groupByWindow, let wIdx = item.terminalWindowIndex {
-                        Text("W\(wIdx)")
-                            .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-                            .foregroundStyle(.white.opacity(0.38))
+                    if hasMultipleWindows, multiWindowPolicy != .groupByWindow {
+                        if let wIdx = item.terminalWindowIndex {
+                            Text("W\(wIdx)")
+                                .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.white.opacity(0.38))
+                        } else if let hostApp = item.hostApp {
+                            HostAppBadgeIcon(hostApp: hostApp, size: 12)
+                        }
                     }
 
                     Spacer()
@@ -671,7 +725,7 @@ struct ExpandedIslandView: View {
             .padding(.horizontal, -7)
             .padding(.vertical, -4)
             .contentShape(Rectangle())
-            .help(canJumpToTerminal ? L10n.jumpToTerminalHint(jumpShortcutLabel, language) : "")
+            .help(canJumpToTerminal ? jumpTooltipText : "")
             .onHover { hovering in
                 guard canJumpToTerminal else { return }
                 withAnimation(.easeOut(duration: 0.14)) {
@@ -735,13 +789,22 @@ struct ExpandedIslandView: View {
 
     private var displayedSubtitle: String? {
         let base = filteredSubtitle
-        // In flattened multi-window mode, append a subtle window tag (e.g. "NotchFlow · W1" or "W1").
-        if hasMultipleWindows && !isTwoLevelWindowMode, let wIdx = workflow.terminalWindowIndex {
-            let tag = "W\(wIdx)"
-            if let base {
-                return "\(base) · \(tag)"
+        // In flattened multi-window mode, append a subtle window or ADE host tag (e.g. "NotchFlow · W1" or "blue-design · Orca").
+        if hasMultipleWindows && !isTwoLevelWindowMode {
+            let tag: String?
+            if let wIdx = workflow.terminalWindowIndex {
+                tag = "W\(wIdx)"
+            } else if let hostApp = workflow.hostApp {
+                tag = hostApp.displayName
+            } else {
+                tag = nil
             }
-            return tag
+            if let tag {
+                if let base {
+                    return "\(base) · \(tag)"
+                }
+                return tag
+            }
         }
         return base
     }
@@ -752,7 +815,8 @@ struct ExpandedIslandView: View {
         if workflow.isActivityMode,
            let statusMsg = workflow.statusMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
            !statusMsg.isEmpty,
-           (statusMsg == workflow.liveActionTitle || statusMsg == workflow.liveActionDetail) {
+           (isRedundantText(statusMsg, against: workflow.liveActionTitle)
+               || isRedundantText(statusMsg, against: workflow.liveActionDetail)) {
             raw = workflow.subtitle
         } else {
             raw = workflow.statusMessage ?? workflow.subtitle
@@ -761,7 +825,8 @@ struct ExpandedIslandView: View {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         if workflow.isActivityMode {
-            if trimmed == workflow.tabDisplayTitle || trimmed == workflow.title {
+            if isRedundantText(trimmed, against: workflow.tabDisplayTitle)
+                || isRedundantText(trimmed, against: workflow.title) {
                 return nil
             }
             let username = NSUserName()
@@ -773,17 +838,40 @@ struct ExpandedIslandView: View {
         return trimmed
     }
 
-    /// Treats `detail` as redundant when it repeats the same text as `title` (including truncated `"…"` prefixes).
+    /// Returns true when two display strings carry the same text (including truncated `"…"` prefixes).
+    private func isRedundantText(_ lhs: String?, against rhs: String?) -> Bool {
+        guard let a = lhs?.trimmingCharacters(in: .whitespacesAndNewlines), !a.isEmpty,
+              let b = rhs?.trimmingCharacters(in: .whitespacesAndNewlines), !b.isEmpty else {
+            return false
+        }
+        if a == b { return true }
+        let aStem = a.hasSuffix("…") ? String(a.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines) : a
+        let bStem = b.hasSuffix("…") ? String(b.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines) : b
+        guard aStem.count >= 6 && bStem.count >= 6 else { return false }
+        return aStem.hasPrefix(bStem) || bStem.hasPrefix(aStem)
+    }
+
+    /// Treats `detail` as redundant when it is empty or repeats the same text as `title` (including truncated `"…"` prefixes).
     private func isRedundantDetail(_ detail: String?, title: String) -> Bool {
         guard let rawDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines), !rawDetail.isEmpty else {
             return true
         }
-        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if rawDetail == cleanTitle { return true }
-        let titleStem = cleanTitle.hasSuffix("…") ? String(cleanTitle.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines) : cleanTitle
-        let detailStem = rawDetail.hasSuffix("…") ? String(rawDetail.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines) : rawDetail
-        guard titleStem.count >= 6 && detailStem.count >= 6 else { return false }
-        return detailStem.hasPrefix(titleStem) || titleStem.hasPrefix(detailStem)
+        return isRedundantText(rawDetail, against: title)
+    }
+
+    /// Checks whether a history log entry duplicates the hero card's displayed title/detail.
+    private func isEntryDuplicatingHero(_ entry: ActivityEntry) -> Bool {
+        let heroTitle = workflow.liveActionTitle
+        let heroDetail = workflow.liveActionDetail
+        let labelMatches = isRedundantText(entry.label, against: heroTitle)
+        if !labelMatches { return false }
+        let entryHasDetail = !isRedundantDetail(entry.detail, title: entry.label)
+        let heroHasDetail = !isRedundantDetail(heroDetail, title: heroTitle)
+        if !entryHasDetail && !heroHasDetail { return true }
+        if entryHasDetail && heroHasDetail {
+            return isRedundantText(entry.detail, against: heroDetail)
+        }
+        return true
     }
 
     // MARK: - Activity Mode (Clean Live Stream without Indeterminate Bar)
@@ -800,39 +888,46 @@ struct ExpandedIslandView: View {
         }()
 
         return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                AnimatedStepLogo(
-                    status: currentStepStatus,
-                    accentColor: neonColor,
-                    size: 18
-                )
-                .fixedSize()
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 10) {
+                    AnimatedStepLogo(
+                        status: currentStepStatus,
+                        accentColor: neonColor,
+                        size: 18
+                    )
+                    .fixedSize()
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(workflow.liveActionTitle)
-                        .font(.system(size: 13.5, weight: .bold))
-                        .foregroundStyle(.white)
-                        .lineLimit(workflow.liveActionDetail == nil || isRedundantDetail(workflow.liveActionDetail, title: workflow.liveActionTitle) ? 2 : 1)
-                        .truncationMode(.tail)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(workflow.liveActionTitle)
+                            .font(.system(size: 13.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(workflow.liveActionDetail == nil || isRedundantDetail(workflow.liveActionDetail, title: workflow.liveActionTitle) ? 2 : 1)
+                            .truncationMode(.tail)
 
-                    if let detail = workflow.liveActionDetail,
-                       !detail.isEmpty,
-                       !isRedundantDetail(detail, title: workflow.liveActionTitle),
-                       detail != workflow.tabDisplayTitle,
-                       !detail.hasPrefix("ttys") {
-                        Text(detail)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(
-                                workflow.status == .failed
-                                    ? NeonPalette.failedCoral
-                                    : .white.opacity(0.56)
-                            )
-                            .lineLimit(2)
-                            .truncationMode(.middle)
+                        if let detail = workflow.liveActionDetail,
+                           !detail.isEmpty,
+                           !isRedundantDetail(detail, title: workflow.liveActionTitle),
+                           detail != workflow.tabDisplayTitle,
+                           !detail.hasPrefix("ttys") {
+                            Text(detail)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(
+                                    workflow.status == .failed
+                                        ? NeonPalette.failedCoral
+                                        : .white.opacity(0.56)
+                                )
+                                .lineLimit(2)
+                                .truncationMode(.middle)
+                        }
                     }
+
+                    Spacer(minLength: 4)
                 }
 
-                Spacer(minLength: 4)
+                if !workflow.subagents.isEmpty {
+                    embeddedSubagentRows(now: now)
+                        .padding(.top, 8)
+                }
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 9)
@@ -843,10 +938,16 @@ struct ExpandedIslandView: View {
             )
 
             let reversedLog = Array(workflow.activityLog.suffix(6).reversed())
-            let heroShowsLatestLog = reversedLog.first.map {
-                $0.label == workflow.liveActionTitle && $0.detail == workflow.liveActionDetail
-            } ?? false
-            let historyRows = Array((heroShowsLatestLog ? reversedLog.dropFirst() : ArraySlice(reversedLog)).prefix(4))
+            let heroShowsLatestLog = reversedLog.first.map { isEntryDuplicatingHero($0) } ?? false
+            let candidateHistory = heroShowsLatestLog ? Array(reversedLog.dropFirst()) : reversedLog
+            let historyRows = Array(candidateHistory.filter { entry in
+                // Suppress redundant round-title echo rows when they repeat the card title and carry no detail.
+                let hasDistinctDetail = !isRedundantDetail(entry.detail, title: entry.label)
+                if !hasDistinctDetail && isRedundantText(entry.label, against: workflow.tabDisplayTitle) {
+                    return false
+                }
+                return true
+            }.prefix(4))
             if !historyRows.isEmpty {
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(historyRows) { entry in
@@ -890,6 +991,95 @@ struct ExpandedIslandView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+    }
+
+    private func embeddedSubagentRows(now: Date) -> some View {
+        let ordered = workflow.subagents.sorted { lhs, rhs in
+            if lhs.status.isTerminal != rhs.status.isTerminal {
+                return !lhs.status.isTerminal
+            }
+            return lhs.updatedAt > rhs.updatedAt
+        }
+        let visible = Array(ordered.prefix(4))
+        let overflowCount = max(0, ordered.count - visible.count)
+
+        return HStack(alignment: .top, spacing: 8) {
+            Rectangle()
+                .fill(.white.opacity(0.14))
+                .frame(width: 1.5)
+                .padding(.vertical, 2)
+
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(visible) { sub in
+                    HStack(spacing: 7) {
+                        AnimatedStepLogo(
+                            status: sub.status,
+                            accentColor: neonColor,
+                            size: 11
+                        )
+                        .frame(width: 12, alignment: .center)
+                        .fixedSize()
+
+                        Text(sub.label)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(sub.status.isTerminal ? .white.opacity(0.54) : .white.opacity(0.78))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(1)
+
+                        if let activitySummary = subagentActivityText(sub) {
+                            Text(activitySummary)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.40))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Text(DurationFormatter.compact(sub.elapsedDuration(at: now)))
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(sub.status.isTerminal ? .white.opacity(0.30) : neonColor.opacity(0.74))
+                            .fixedSize()
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                if overflowCount > 0 {
+                    Text("+\(overflowCount)")
+                        .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.38))
+                        .padding(.leading, 19)
+                }
+            }
+        }
+        .padding(.leading, 20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func subagentActivityText(_ sub: SubagentState) -> String? {
+        let action = sub.currentAction?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = sub.currentDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasAction = action.map { !$0.isEmpty && !isRedundantText($0, against: sub.label) } ?? false
+        let hasDetail = detail.map { !$0.isEmpty && !isRedundantText($0, against: sub.label) && !isRedundantText($0, against: action) } ?? false
+        if hasAction && hasDetail, let action, let detail {
+            return "\(action) · \(detail)"
+        }
+        if hasAction, let action {
+            return action
+        }
+        if hasDetail, let detail {
+            return detail
+        }
+        if !sub.agentType.isEmpty,
+           sub.agentType.lowercased() != "general-purpose",
+           sub.agentType.lowercased() != "subagent",
+           !isRedundantText(sub.agentType, against: sub.label) {
+            return sub.agentType
+        }
+        return nil
     }
 
     // MARK: - Structured Mode (Segmented Progress Bar + Steps Timeline)
@@ -994,6 +1184,12 @@ private struct WorkflowTabButton: View {
                         .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(isSelected ? itemColor : .white.opacity(0.42))
+                        .fixedSize()
+                } else if item.activeSubagentCount > 0 {
+                    Text("+\(item.activeSubagentCount)")
+                        .font(.system(size: 10, weight: .medium, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(isSelected ? itemColor.opacity(0.85) : .white.opacity(0.42))
                         .fixedSize()
                 }
             }

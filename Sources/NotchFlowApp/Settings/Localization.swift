@@ -61,6 +61,10 @@ enum L10n {
         lang == .zhHans ? "跳转终端 (\(shortcut))" : "Open Terminal (\(shortcut))"
     }
 
+    static func jumpToHostAppHint(_ appName: String, _ shortcut: String, _ lang: AppLanguage) -> String {
+        lang == .zhHans ? "打开 \(appName) (\(shortcut))" : "Open \(appName) (\(shortcut))"
+    }
+
     static func relativeTime(deltaSeconds: Int, lang: AppLanguage) -> String {
         if deltaSeconds < 2 { return lang == .zhHans ? "刚刚" : "now" }
         if deltaSeconds < 60 { return lang == .zhHans ? "\(deltaSeconds)s前" : "\(deltaSeconds)s ago" }
@@ -77,33 +81,8 @@ enum L10n {
         }
     }
 
-    static func menuToggleExpand(expanded: Bool, lang: AppLanguage) -> String {
-        switch (expanded, lang) {
-        case (true, .zhHans): return "收起灵动岛"
-        case (true, .en): return "Collapse Island"
-        case (false, .zhHans): return "展开灵动岛"
-        case (false, .en): return "Expand Island"
-        }
-    }
-
-    static func menuJumpToTerminal(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "跳转当前终端" : "Jump to Active Terminal"
-    }
-
-    static func menuSwitchWindow(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "切换终端窗口" : "Switch Terminal Window"
-    }
-
-    static func menuSwitchTab(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "切换任务标签" : "Switch Tab"
-    }
-
     static func menuSettings(_ lang: AppLanguage) -> String {
         lang == .zhHans ? "偏好设置..." : "Settings..."
-    }
-
-    static func menuClearActive(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "清空当前任务" : "Clear Active Tasks"
     }
 
     static func menuSyncTabs(_ lang: AppLanguage) -> String {
@@ -131,19 +110,23 @@ enum L10n {
     }
 
     static func sectionGeneral(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "通用与岛外观" : "General"
+        lang == .zhHans ? "通用与交互" : "General"
     }
 
-    static func sectionTerminalSync(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "终端同步" : "Terminal Sync"
+    static func sectionSourcesSync(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "同步与宿主" : "Sources & Sync"
+    }
+
+    static func sectionAgentsHooks(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "AI Agent 与接入" : "Agents & Hooks"
     }
 
     static func sectionFilters(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "过滤与识别" : "Filters & Apps"
+        lang == .zhHans ? "过滤规则" : "Filtering"
     }
 
-    static func sectionIntegrations(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "接入与 CLI" : "Integrations"
+    static func sectionShortcuts(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "快捷键" : "Shortcuts"
     }
 
     // MARK: - General Section (Concise & Plain-Language)
@@ -152,7 +135,19 @@ enum L10n {
     }
 
     static func generalInteractionHeader(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "展开与交互" : "Interaction"
+        lang == .zhHans ? "灵动岛交互" : "Island Interaction"
+    }
+
+    static func shortcutsHeader(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "全局快捷键" : "Global Shortcuts"
+    }
+
+    static func resetAllShortcuts(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "全部恢复默认" : "Reset All"
+    }
+
+    static func resetAllShortcutsToast(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "已恢复全部默认快捷键" : "Reset all shortcuts"
     }
 
     static func launchAtLoginTitle(_ lang: AppLanguage) -> String {
@@ -212,27 +207,27 @@ enum L10n {
     }
 
     static func jumpShortcutTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "跳转终端快捷键" : "Jump to Terminal Shortcut"
+        lang == .zhHans ? "跳转当前应用" : "Jump to Active App"
     }
 
     static func jumpShortcutDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "任意界面一键切到当前任务的终端标签页" : "Focus the active task's terminal tab from any app"
+        lang == .zhHans ? "任意界面一键切到当前任务的终端或宿主应用" : "Focus the active task's terminal tab or host app"
     }
 
     static func switchWindowShortcutTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "切换窗口快捷键" : "Switch Window Shortcuts"
+        lang == .zhHans ? "切换窗口 / 宿主" : "Switch Window / Host"
     }
 
     static func switchWindowShortcutDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "在多个终端窗口之间左右切换" : "Switch left or right across terminal windows"
+        lang == .zhHans ? "在多个终端窗口或 ADE 宿主之间左右切换" : "Switch left or right across windows and ADE hosts"
     }
 
     static func switchTabShortcutTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "切换标签快捷键" : "Switch Tab Shortcuts"
+        lang == .zhHans ? "切换任务标签" : "Switch Task Tab"
     }
 
     static func switchTabShortcutDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "在当前窗口的任务标签之间左右切换" : "Switch left or right across tabs in the active window"
+        lang == .zhHans ? "在当前窗口的任务标签之间左右切换" : "Switch left or right across tabs in the active group"
     }
 
     static func recordingPrompt(_ lang: AppLanguage) -> String {
@@ -287,13 +282,13 @@ enum L10n {
         lang == .zhHans ? "历史记录上限" : "History Limit"
     }
 
-    // MARK: - Terminal Sync Section
+    // MARK: - Sources & Sync Section
     static func terminalTrackingTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "开启终端同步" : "Enable Terminal Sync"
+        lang == .zhHans ? "开启实时同步" : "Enable Live Sync"
     }
 
     static func terminalTrackingDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "实时联动终端标签页与 AI CLI 状态" : "Sync terminal tabs and AI CLI live status"
+        lang == .zhHans ? "实时联动终端标签页、ADE 宿主与 AI Agent 状态" : "Sync terminal tabs, ADE hosts & AI agent live status"
     }
 
     static func syncTabsOnLaunchTitle(_ lang: AppLanguage) -> String {
@@ -301,7 +296,7 @@ enum L10n {
     }
 
     static func syncTabsOnLaunchDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "终端打开或关闭标签页时，灵动岛即时同步" : "Add or remove cards immediately as tabs change"
+        lang == .zhHans ? "终端或 ADE 打开、关闭会话时，灵动岛即时同步" : "Add or remove cards immediately as sessions change"
     }
 
     static func syncNow(_ lang: AppLanguage) -> String {
@@ -325,11 +320,11 @@ enum L10n {
 
     static func syncModeDesc(_ mode: TerminalSyncMode, lang: AppLanguage) -> String {
         switch (mode, lang) {
-        case (.activeTasksOnly, .zhHans): return "只显示 AI 会话与超过时长阈值的命令，空闲终端不打扰"
-        case (.activeTasksOnly, .en): return "Show AI sessions and commands above threshold; hide idle shells"
-        case (.mirrorAllTabs, .zhHans): return "1:1 同步所有终端标签页，一切以终端为准"
-        case (.mirrorAllTabs, .en): return "1:1 mirror of every open terminal tab"
-        case (.agentsOnly, .zhHans): return "只显示 Claude / Grok / Pi / Codex 等 AI 会话"
+        case (.activeTasksOnly, .zhHans): return "显示 AI 会话与超过时长阈值的命令，隐藏空闲终端"
+        case (.activeTasksOnly, .en): return "Show AI sessions and commands above threshold"
+        case (.mirrorAllTabs, .zhHans): return "1:1 同步所有打开的终端标签与 ADE 会话"
+        case (.mirrorAllTabs, .en): return "1:1 mirror of every open terminal tab & ADE session"
+        case (.agentsOnly, .zhHans): return "只显示 AI Coding Agent 会话，忽略普通命令"
         case (.agentsOnly, .en): return "Show AI coding sessions only, ignore shell commands"
         }
     }
@@ -359,17 +354,28 @@ enum L10n {
 
     static func multiWindowPolicyDesc(_ policy: MultiWindowPolicy, lang: AppLanguage) -> String {
         switch (policy, lang) {
-        case (.flattenAll, .zhHans): return "合并展示所有窗口的标签，当前窗口排在前面"
-        case (.flattenAll, .en): return "Show tabs from all windows, frontmost window first"
+        case (.flattenAll, .zhHans): return "合并展示所有窗口与宿主的标签，当前窗口排在前面"
+        case (.flattenAll, .en): return "Show tabs from all windows and hosts, frontmost first"
         case (.focusedWindowOnly, .zhHans): return "只看当前聚焦窗口；后台待确认提示仍会弹出"
         case (.focusedWindowOnly, .en): return "Current window only; urgent prompts still surface"
-        case (.groupByWindow, .zhHans): return "顶部按窗口切换，下方仅显示该窗口内的标签"
-        case (.groupByWindow, .en): return "Switch windows at top, then browse tabs inside"
+        case (.groupByWindow, .zhHans): return "顶部按终端窗口与 ADE 分组切换，下方显示组内标签"
+        case (.groupByWindow, .en): return "Switch windows and ADE hosts at top, browse tabs below"
         }
     }
 
+    static func hostAppsHeader(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "ADE 与编辑器宿主" : "ADE & Editor Hosts"
+    }
+
+    static func hostAppCapabilityDesc(_ app: HostAppKind, lang: AppLanguage) -> String {
+        if HostAppAdapterRegistry.adapter(for: app) != nil {
+            return lang == .zhHans ? "原生会话发现 · 实时同步开关与点击激活" : "Native session discovery, live eviction & click-to-focus"
+        }
+        return lang == .zhHans ? "Hook 联动 · 接收内嵌终端与 Agent 实时事件" : "Hook sync for embedded terminals & agent sessions"
+    }
+
     static func terminalsHeader(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "监听的终端应用" : "Terminal Apps"
+        lang == .zhHans ? "终端应用" : "Terminal Apps"
     }
 
     static func terminalInstalledBadge(_ lang: AppLanguage) -> String {
@@ -387,7 +393,7 @@ enum L10n {
         return lang == .zhHans ? "支持标签同步（按进程树发现）" : "Tab sync via process tree discovery"
     }
 
-    // MARK: - Filters & Apps Section
+    // MARK: - Filtering Section
     static func thresholdsHeader(_ lang: AppLanguage) -> String {
         lang == .zhHans ? "短命令过滤" : "Short Command Filter"
     }
@@ -401,11 +407,11 @@ enum L10n {
     }
 
     static func agentThresholdTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "命令行 AI 延迟" : "Shell AI Delay"
+        lang == .zhHans ? "Shell 识别 AI 延迟" : "Shell AI Delay"
     }
 
     static func agentThresholdDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "Codex / Antigravity 等经 Shell 识别的延迟秒数" : "Delay for shell-detected AI CLIs"
+        lang == .zhHans ? "未接入原生 Hook 时经 Shell 识别的 AI CLI 延迟秒数" : "Delay for shell-detected AI CLIs without native hooks"
     }
 
     static func ignoredCommandsTitle(_ lang: AppLanguage) -> String {
@@ -420,8 +426,8 @@ enum L10n {
         lang == .zhHans ? "保存并同步 Shell" : "Save & Sync Shell"
     }
 
-    static func brandsHeader(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "识别程序与图标" : "Recognized Apps & Icons"
+    static func runtimesHeader(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "开发运行时与通用命令" : "Runtimes & Shell Commands"
     }
 
     static func brandDesc(_ brand: BrandKind, lang: AppLanguage) -> String {
@@ -432,10 +438,10 @@ enum L10n {
         case (.grok, .en): return "Grok Build native hooks"
         case (.pi, .zhHans): return "Pi Agent 原生扩展事件"
         case (.pi, .en): return "Pi Agent native extension"
-        case (.codex, .zhHans): return "识别 codex 命令进程"
-        case (.codex, .en): return "Detects codex CLI"
-        case (.antigravity, .zhHans): return "识别 antigravity / agy 进程"
-        case (.antigravity, .en): return "Detects antigravity / agy"
+        case (.codex, .zhHans): return "Codex CLI 原生实时事件"
+        case (.codex, .en): return "Codex CLI native hooks"
+        case (.antigravity, .zhHans): return "Antigravity 原生实时事件"
+        case (.antigravity, .en): return "Antigravity native hooks"
         case (.deepseek, .zhHans): return "识别 deepseek 命令进程"
         case (.deepseek, .en): return "Detects deepseek CLI"
         case (.node, .zhHans): return "node / npm / pnpm / bun / vite 等"
@@ -449,13 +455,13 @@ enum L10n {
         }
     }
 
-    // MARK: - Integrations & CLI Section
+    // MARK: - Agents & Hooks Section
     static func integrationsBannerTitle(_ lang: AppLanguage) -> String {
         lang == .zhHans ? "一键接入本机环境" : "Connect Local Environment"
     }
 
     static func integrationsBannerDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "自动检测已安装的终端与 AI CLI，写入非破坏性 Hook" : "Detect installed terminals and AI CLIs and wire non-destructive hooks"
+        lang == .zhHans ? "自动检测已安装的 AI CLI 与终端，写入非破坏性 Hook" : "Detect installed AI CLIs and terminals, wire non-destructive hooks"
     }
 
     static func installAll(_ lang: AppLanguage) -> String {
@@ -467,15 +473,31 @@ enum L10n {
     }
 
     static func autoConnectHooksTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "自动接入原生 Hook" : "Auto-Connect Native Hooks"
+        lang == .zhHans ? "启动时自动接入原生 Hook" : "Auto-Connect Native Hooks"
     }
 
     static func autoConnectHooksDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "启动时自动关联已安装的 Grok / Claude / Pi" : "Automatically wire installed Grok, Claude & Pi"
+        lang == .zhHans ? "自动关联本机检测到的所有支持原生 Hook 的 AI CLI" : "Automatically wire all detected native-hook AI CLIs on launch"
     }
 
-    static func hooksHeader(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "Hook 与扩展状态" : "Hooks & Extensions"
+    static func nativeAgentsHeader(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "AI Coding Agents（原生接入与显示）" : "AI Coding Agents (Hooks & Visibility)"
+    }
+
+    static func shellHookHeader(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "Shell 命令行接入" : "Shell Integration"
+    }
+
+    static func showInIslandLabel(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "显示" : "Show"
+    }
+
+    static func connectAction(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "接入" : "Connect"
+    }
+
+    static func disconnectAction(_ lang: AppLanguage) -> String {
+        lang == .zhHans ? "断开" : "Disconnect"
     }
 
     static func detectedBadge(_ lang: AppLanguage) -> String {

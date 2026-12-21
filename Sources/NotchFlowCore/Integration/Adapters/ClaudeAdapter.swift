@@ -44,10 +44,7 @@ public struct ClaudeAdapter: AgentAdapter {
             return .ignored()
         }
 
-        if let sub = (event["agent_type"] as? String) ?? (event["subagent_type"] as? String), !sub.isEmpty {
-            return .ignored()
-        }
-
+        let rawEvent = ((event["hook_event_name"] as? String) ?? "").lowercased()
         let rawSessionId = (event["session_id"] as? String) ?? (event["sessionId"] as? String) ?? "default"
         let sessionId: String
         switch Self.resolveSessionRouting(sessionId: rawSessionId, homeDir: context.homeDir) {
@@ -59,10 +56,71 @@ public struct ClaudeAdapter: AgentAdapter {
             sessionId = rawSessionId
         }
 
-        let rawEvent = ((event["hook_event_name"] as? String) ?? "").lowercased()
         let promptId = (event["prompt_id"] as? String) ?? (event["promptId"] as? String)
         let cwd = event["cwd"] as? String
         let prompt = AgentParsingHelpers.extractPromptText(from: event, keys: ["prompt", "user_prompt"])
+
+        // Explicit SubagentStart / SubagentStop lifecycle events
+        if rawEvent == "subagentstart" || rawEvent == "subagent_start" {
+            let subType = ((event["agent_type"] as? String) ?? (event["subagent_type"] as? String) ?? "subagent")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let subId = ((event["agent_id"] as? String) ?? (event["subagent_id"] as? String) ?? subType)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawLabel = (event["description"] as? String)
+                ?? (event["name"] as? String)
+                ?? (event["task"] as? String)
+                ?? subType
+            let label = AgentParsingHelpers.shortText(rawLabel, limit: 40)
+            return HookNormalizationResult(
+                sessionId: sessionId,
+                workspaceRoot: cwd,
+                event: .subagentStarted(id: subId, agentType: subType, label: label, prompt: prompt)
+            )
+        }
+        if rawEvent == "subagentstop" || rawEvent == "subagent_stop" || rawEvent == "subagentend" || rawEvent == "subagent_end" {
+            let subType = ((event["agent_type"] as? String) ?? (event["subagent_type"] as? String))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let subId = ((event["agent_id"] as? String) ?? (event["subagent_id"] as? String) ?? subType ?? "subagent")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let summary = AgentParsingHelpers.extractCompletionSummary(from: event)
+            return HookNormalizationResult(
+                sessionId: sessionId,
+                workspaceRoot: cwd,
+                event: .subagentFinished(id: subId, agentType: subType, summary: summary, status: .succeeded)
+            )
+        }
+
+        // Subagent-scoped tool/turn events carry agent_type / subagent_type.
+        // Never allow subagent Stop/turn events to overwrite main session state;
+        // translate subagent tool calls into `.subagentActivity` on the parent session.
+        if let subTypeRaw = (event["agent_type"] as? String) ?? (event["subagent_type"] as? String),
+           !subTypeRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let subType = subTypeRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let subId = ((event["agent_id"] as? String) ?? (event["subagent_id"] as? String) ?? subType)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            switch rawEvent {
+            case "pretooluse", "pre_tool_use":
+                let name = (event["tool_name"] as? String) ?? "tool"
+                let input = (event["tool_input"] as? [String: Any]) ?? [:]
+                let (action, detail) = AgentParsingHelpers.extractRawToolInfo(name: name, input: input, event: event)
+                return HookNormalizationResult(
+                    sessionId: sessionId,
+                    workspaceRoot: cwd,
+                    event: .subagentActivity(id: subId, agentType: subType, label: nil, action: action, detail: detail, status: .running)
+                )
+            case "posttooluse", "post_tool_use":
+                let name = (event["tool_name"] as? String) ?? "tool"
+                let input = (event["tool_input"] as? [String: Any]) ?? [:]
+                let (action, detail) = AgentParsingHelpers.extractRawToolInfo(name: name, input: input, event: event)
+                return HookNormalizationResult(
+                    sessionId: sessionId,
+                    workspaceRoot: cwd,
+                    event: .subagentActivity(id: subId, agentType: subType, label: nil, action: action, detail: detail, status: .running)
+                )
+            default:
+                return .ignored()
+            }
+        }
 
         let normalized: NormalizedHookEvent
         switch rawEvent {
@@ -223,24 +281,40 @@ public struct ClaudeAdapter: AgentAdapter {
             }
         }
 
-        if let cwd = effectiveSession.cwd ?? context.cwd,
-           let transcript = Self.loadTranscriptTail(
-               cwd: cwd,
-               sessionId: effectiveSession.sessionId,
-               homeDir: context.homeDir
-           ) {
-            if obs.activities.isEmpty && !transcript.activities.isEmpty {
-                obs.activities = transcript.activities
-            }
-            if !obs.isActivelyExecuting, let summary = transcript.summary, !summary.isEmpty {
-                if obs.statusMessage == nil {
-                    obs.statusMessage = summary
+        if let cwd = effectiveSession.cwd ?? context.cwd {
+            if let transcript = Self.loadTranscriptTail(
+                cwd: cwd,
+                sessionId: effectiveSession.sessionId,
+                homeDir: context.homeDir
+            ) {
+                if obs.activities.isEmpty && !transcript.activities.isEmpty {
+                    obs.activities = transcript.activities
                 }
-                obs.summary = summary
-                obs.detail = nil
-            } else if obs.summary == nil, let lastAct = transcript.activities.last {
-                obs.summary = lastAct.label
-                obs.detail = lastAct.detail
+                if !obs.isActivelyExecuting, let summary = transcript.summary, !summary.isEmpty {
+                    if obs.statusMessage == nil {
+                        obs.statusMessage = summary
+                    }
+                    obs.summary = summary
+                    obs.detail = nil
+                } else if obs.summary == nil, let lastAct = transcript.activities.last {
+                    obs.summary = lastAct.label
+                    obs.detail = lastAct.detail
+                }
+            }
+
+            let diskSubagents = Self.loadSubagents(
+                cwd: cwd,
+                sessionId: effectiveSession.sessionId,
+                homeDir: context.homeDir,
+                sessionIsIdle: hostIdleAt != nil,
+                now: context.now
+            )
+            if !diskSubagents.isEmpty {
+                obs.subagents = Self.mergeSubagents(hookSubagents: obs.subagents, diskSubagents: diskSubagents)
+                if obs.subagents.contains(where: { !$0.status.isTerminal }) && hostIdleAt == nil {
+                    obs.isActivelyExecuting = true
+                    obs.finishedAt = nil
+                }
             }
         }
         return obs
@@ -266,13 +340,34 @@ public struct ClaudeAdapter: AgentAdapter {
         ) else {
             return []
         }
-        return urls
-            .filter { $0.pathExtension == "json" }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
-            .map { url in
-                let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970) ?? 0
-                return "\(url.lastPathComponent):\(Int(mtime * 10))"
+        var entries: [String] = []
+        let fm = FileManager.default
+        for url in urls where url.pathExtension == "json" {
+            let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970) ?? 0
+            entries.append("\(url.lastPathComponent):\(Int(mtime * 10))")
+            // Also stat the subagents directory of busy sessions (single stat, zero file reads).
+            if let data = try? Data(contentsOf: url),
+               let meta = try? JSONDecoder().decode(SessionMeta.self, from: data),
+               !meta.isBackgroundWorker,
+               meta.status?.lowercased() == "busy",
+               let cwd = meta.cwd {
+                let slug = cwd.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: "_", with: "-")
+                let subDir = homeDir.appendingPathComponent(".claude/projects/\(slug)/\(meta.sessionId)/subagents")
+                if let subFiles = try? fm.contentsOfDirectory(
+                    at: subDir,
+                    includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+                    options: [.skipsHiddenFiles]
+                ) {
+                    for f in subFiles where f.lastPathComponent.hasSuffix(".meta.json") || f.pathExtension == "jsonl" {
+                        let rv = try? f.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+                        let sm = rv?.contentModificationDate?.timeIntervalSince1970 ?? 0
+                        let sz = rv?.fileSize ?? 0
+                        entries.append("sub:\(f.lastPathComponent):\(Int(sm * 2)):\(sz)")
+                    }
+                }
             }
+        }
+        return entries.sorted()
     }
 
     // MARK: - Private Claude Helpers
@@ -431,5 +526,240 @@ public struct ClaudeAdapter: AgentAdapter {
         }
         guard summary != nil || !activities.isEmpty else { return nil }
         return (summary, activities)
+    }
+
+    private struct SubagentMetaFile: Decodable {
+        let agentType: String?
+        let description: String?
+        let name: String?
+        let finished: Bool?
+    }
+
+    /// Reads `<sessionId>/subagents/agent-*.meta.json` and active JSONL tails to surface live Claude Code subagents.
+    internal static func loadSubagents(
+        cwd: String,
+        sessionId: String,
+        homeDir: URL,
+        sessionIsIdle: Bool,
+        now: Date
+    ) -> [SubagentState] {
+        let projectSlug = cwd.replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: "_", with: "-")
+        let subDir = homeDir.appendingPathComponent(".claude/projects/\(projectSlug)/\(sessionId)/subagents")
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: subDir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        let metaFiles = files.filter { $0.lastPathComponent.hasSuffix(".meta.json") }
+        guard !metaFiles.isEmpty else { return [] }
+
+        var results: [SubagentState] = []
+        for metaURL in metaFiles {
+            guard let data = try? Data(contentsOf: metaURL),
+                  let meta = try? JSONDecoder().decode(SubagentMetaFile.self, from: data) else {
+                continue
+            }
+            let baseName = metaURL.lastPathComponent.replacingOccurrences(of: ".meta.json", with: "")
+            let subId = baseName.hasPrefix("agent-") ? String(baseName.dropFirst("agent-".count)) : baseName
+            let jsonlURL = subDir.appendingPathComponent("\(baseName).jsonl")
+            let vals = try? (fm.fileExists(atPath: jsonlURL.path) ? jsonlURL : metaURL)
+                .resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+            let mtime = vals?.contentModificationDate ?? now
+            let ctime = vals?.creationDate ?? mtime
+
+            let isExplicitlyFinished = meta.finished == true
+            // Treat stale subagent files without an explicit `finished` flag as completed when the main session is idle
+            // or the transcript hasn't written for > 30 minutes.
+            let isFinished = isExplicitlyFinished
+                || (sessionIsIdle && now.timeIntervalSince(mtime) > 15)
+                || now.timeIntervalSince(mtime) > 1800
+
+            // Skip ancient finished subagents (> 20 minutes old) to avoid resurrecting historical turns.
+            if isFinished && now.timeIntervalSince(mtime) > 1200 {
+                continue
+            }
+
+            let agentType = (meta.agentType?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? meta.agentType!.trimmingCharacters(in: .whitespacesAndNewlines)
+                : "subagent"
+            let rawLabel = [meta.description, meta.name, agentType]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first(where: { !$0.isEmpty }) ?? agentType
+            let label = AgentParsingHelpers.shortText(rawLabel, limit: 38)
+
+            let tail = Self.loadSubagentLastTool(jsonlURL: jsonlURL)
+            let status: StepStatus = isFinished ? .succeeded : .running
+            results.append(SubagentState(
+                id: subId,
+                agentType: agentType,
+                label: label,
+                status: status,
+                currentAction: tail?.action,
+                currentDetail: tail?.detail,
+                startedAt: ctime,
+                updatedAt: mtime,
+                finishedAt: isFinished ? mtime : nil
+            ))
+        }
+
+        // Running subagents first, then most recently updated
+        results.sort { lhs, rhs in
+            if lhs.status.isTerminal != rhs.status.isTerminal {
+                return !lhs.status.isTerminal
+            }
+            return lhs.updatedAt > rhs.updatedAt
+        }
+        return Array(results.prefix(WorkflowState.maxSubagents))
+    }
+
+    private static func loadSubagentLastTool(jsonlURL: URL) -> (action: String?, detail: String?)? {
+        guard let handle = try? FileHandle(forReadingFrom: jsonlURL) else { return nil }
+        defer { try? handle.close() }
+        let fileSize = (try? handle.seekToEnd()) ?? 0
+        guard fileSize > 0 else { return nil }
+        let readBytes: UInt64 = min(fileSize, 16 * 1024)
+        let offset = fileSize - readBytes
+        try? handle.seek(toOffset: offset)
+        guard let data = try? handle.read(upToCount: Int(readBytes)),
+              let text = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: true)
+        if offset > 0 && !lines.isEmpty { lines.removeFirst() }
+
+        for line in lines.reversed() {
+            guard let lineData = line.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any],
+                  let type = obj["type"] as? String else {
+                continue
+            }
+            if type == "assistant",
+               let message = obj["message"] as? [String: Any],
+               let content = message["content"] as? [[String: Any]] {
+                for block in content.reversed() {
+                    if (block["type"] as? String) == "tool_use",
+                       let name = block["name"] as? String {
+                        let input = (block["input"] as? [String: Any]) ?? [:]
+                        let detail = AgentParsingHelpers.extractTranscriptToolDetail(name: name, input: input)
+                        return (AgentParsingHelpers.shortText(name, limit: 22), detail)
+                    }
+                }
+            } else if type == "call-started", let name = obj["name"] as? String {
+                let input = (obj["input"] as? [String: Any]) ?? [:]
+                let detail = AgentParsingHelpers.extractTranscriptToolDetail(name: name, input: input)
+                return (AgentParsingHelpers.shortText(name, limit: 22), detail)
+            }
+        }
+        return nil
+    }
+
+    private static func mergeSubagents(
+        hookSubagents: [SubagentState],
+        diskSubagents: [SubagentState]
+    ) -> [SubagentState] {
+        var merged = hookSubagents
+        for disk in diskSubagents {
+            if let idx = merged.firstIndex(where: { $0.id == disk.id }) {
+                if disk.updatedAt >= merged[idx].updatedAt || (disk.status.isTerminal && !merged[idx].status.isTerminal) {
+                    merged[idx].status = disk.status
+                    if !disk.label.isEmpty { merged[idx].label = disk.label }
+                    if let act = disk.currentAction, !act.isEmpty { merged[idx].currentAction = act }
+                    if let det = disk.currentDetail { merged[idx].currentDetail = det }
+                    merged[idx].updatedAt = max(merged[idx].updatedAt, disk.updatedAt)
+                    merged[idx].finishedAt = disk.finishedAt ?? merged[idx].finishedAt
+                }
+            } else {
+                merged.append(disk)
+            }
+        }
+        merged.sort { lhs, rhs in
+            if lhs.status.isTerminal != rhs.status.isTerminal {
+                return !lhs.status.isTerminal
+            }
+            return lhs.updatedAt > rhs.updatedAt
+        }
+        return Array(merged.prefix(WorkflowState.maxSubagents))
+    }
+}
+
+extension ClaudeAdapter: NativeHookInstallable {
+    public var integrationTarget: IntegrationTarget { .claude }
+
+    public func hookConfigPath(in homeDir: URL) -> String {
+        homeDir.appendingPathComponent(".claude/settings.json").path
+    }
+
+    public func checkIntegration(context: IntegrationInstallContext) -> IntegrationStatusItem {
+        let fm = FileManager.default
+        let dir = context.homeDir.appendingPathComponent(".claude").path
+        let exe = IntegrationManager.findExecutable(names: ["claude", "claude-code"], homeDir: context.homeDir)
+        let detectedPath = exe ?? (fm.fileExists(atPath: dir) ? dir : nil)
+        let path = hookConfigPath(in: context.homeDir)
+
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let hooks = root["hooks"] as? [String: Any] else {
+            return IntegrationStatusItem(
+                target: .claude,
+                detected: detectedPath != nil,
+                installed: false,
+                detail: "Not installed",
+                detectedPath: detectedPath
+            )
+        }
+        let serialized = (try? JSONSerialization.data(withJSONObject: hooks))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        let hasPermissionHook = hooks["PermissionRequest"] != nil
+            && hooks["Notification"] != nil
+            && hooks["StopFailure"] != nil
+            && hooks["SubagentStart"] != nil
+            && hooks["SubagentStop"] != nil
+        let installed = serialized.contains("hook-bridge claude") && hasPermissionHook
+        return IntegrationStatusItem(
+            target: .claude,
+            detected: detectedPath != nil,
+            installed: installed,
+            detail: installed ? "~/.claude/settings.json" : "Not installed",
+            detectedPath: detectedPath
+        )
+    }
+
+    public func installIntegration(context: IntegrationInstallContext) throws -> String {
+        let path = hookConfigPath(in: context.homeDir)
+        try IntegrationManager.mergeCommandHooks(
+            filePath: path,
+            events: [
+                "UserPromptSubmit",
+                "PreToolUse",
+                "PostToolUse",
+                "PostToolUseFailure",
+                "PermissionRequest",
+                "Notification",
+                "SubagentStart",
+                "SubagentStop",
+                "Stop",
+                "StopFailure"
+            ],
+            commandString: "\(context.hookCommandPath) hook-bridge claude",
+            matchToken: "hook-bridge claude"
+        )
+        return "Claude Code: merged hooks into ~/.claude/settings.json"
+    }
+
+    public func uninstallIntegration(context: IntegrationInstallContext) throws -> String {
+        let path = hookConfigPath(in: context.homeDir)
+        let removed = try IntegrationManager.removeCommandHooks(
+            filePath: path,
+            matchToken: "hook-bridge claude",
+            deleteFileWhenEmpty: false
+        )
+        return removed
+            ? "Claude Code: removed hooks from ~/.claude/settings.json"
+            : "Claude Code: hook not found"
     }
 }

@@ -1162,6 +1162,133 @@ final class WorkflowEngineTests: XCTestCase {
         XCTAssertEqual(AgentAdapterRegistry.activeBrands(forProcessComms: ["2.1.351"]), [.claude])
         XCTAssertEqual(AgentAdapterRegistry.activeBrands(forProcessComms: ["agy"]), [.antigravity])
     }
+
+    func testNativeHookInstallableAdaptersInstallCheckUninstallRoundTrip() throws {
+        let tmpHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("notchflow-hook-install-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpHome, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpHome) }
+
+        let ctx = IntegrationInstallContext(
+            homeDir: tmpHome,
+            hookCommandPath: "/usr/local/bin/notchflow"
+        )
+
+        // Pre-seed an unrelated user setting in Claude settings.json to verify non-destructive merge/uninstall
+        let claudeDir = tmpHome.appendingPathComponent(".claude")
+        try FileManager.default.createDirectory(at: claudeDir, withIntermediateDirectories: true)
+        let seedClaude = #"{"theme":"dark","hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo user"}]}]}}"#
+        try seedClaude.write(to: claudeDir.appendingPathComponent("settings.json"), atomically: true, encoding: .utf8)
+
+        let nativeTargets: [IntegrationTarget] = [.grok, .claude, .pi, .antigravity, .codex]
+        XCTAssertNil(AgentAdapterRegistry.hookInstaller(for: .iterm2Zsh))
+        XCTAssertFalse(IntegrationTarget.iterm2Zsh.isNativeHook)
+
+        for target in nativeTargets {
+            XCTAssertTrue(target.isNativeHook, "\(target.rawValue) should report isNativeHook == true")
+            guard let installer = AgentAdapterRegistry.hookInstaller(for: target) else {
+                XCTFail("Missing NativeHookInstallable adapter for \(target.rawValue)")
+                continue
+            }
+
+            // Before install
+            let before = installer.checkIntegration(context: ctx)
+            XCTAssertEqual(before.target, target)
+            XCTAssertFalse(before.installed, "\(target.rawValue) should not be installed initially")
+
+            // Install -> check reports installed
+            _ = try installer.installIntegration(context: ctx)
+            let afterInstall = installer.checkIntegration(context: ctx)
+            XCTAssertTrue(afterInstall.installed, "\(target.rawValue) should report installed after installIntegration")
+
+            // Uninstall -> check reports not installed
+            _ = try installer.uninstallIntegration(context: ctx)
+            let afterUninstall = installer.checkIntegration(context: ctx)
+            XCTAssertFalse(afterUninstall.installed, "\(target.rawValue) should report not installed after uninstallIntegration")
+        }
+
+        // Verify Claude's unrelated user setting and third-party hook survived install + uninstall intact
+        let claudeData = try Data(contentsOf: claudeDir.appendingPathComponent("settings.json"))
+        let claudeRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: claudeData) as? [String: Any])
+        XCTAssertEqual(claudeRoot["theme"] as? String, "dark")
+        let claudeHooks = try XCTUnwrap(claudeRoot["hooks"] as? [String: Any])
+        let stopGroups = try XCTUnwrap(claudeHooks["Stop"] as? [[String: Any]])
+        XCTAssertEqual(stopGroups.count, 1)
+    }
+
+    func testPrioritizedForCompactStackOrdersFailedWaitingRunningSucceededCancelled() {
+        let now = Date(timeIntervalSince1970: 50_000)
+        var engine = WorkflowEngine()
+        _ = engine.start(WorkflowDefinition(id: "wf-done", title: "Done", brand: .pi, mode: .activity), now: now)
+        _ = engine.complete(workflowId: "wf-done", status: .succeeded, message: "ok", now: now.addingTimeInterval(2))
+
+        _ = engine.start(WorkflowDefinition(id: "wf-run-1", title: "Run 1", brand: .claude, mode: .activity), now: now)
+        _ = engine.start(WorkflowDefinition(id: "wf-run-2", title: "Run 2", brand: .grok, mode: .activity), now: now)
+        _ = engine.start(WorkflowDefinition(id: "wf-wait", title: "Wait", brand: .codex, mode: .activity), now: now)
+        _ = engine.recordActivity(workflowId: "wf-wait", action: "Confirm", status: .waitingForInput, attentionKind: .permission, now: now)
+
+        _ = engine.start(WorkflowDefinition(id: "wf-fail", title: "Fail", brand: .antigravity, mode: .activity), now: now)
+        _ = engine.complete(workflowId: "wf-fail", status: .failed, message: "err", now: now.addingTimeInterval(3))
+
+        _ = engine.start(WorkflowDefinition(id: "wf-cancel", title: "Cancel", brand: .terminal, mode: .activity), now: now)
+        _ = engine.complete(workflowId: "wf-cancel", status: .cancelled, message: "abort", now: now.addingTimeInterval(4))
+
+        let ordered = WorkflowState.prioritizedForCompactStack(engine.activeWorkflows, preferredId: "wf-run-1")
+        XCTAssertEqual(ordered.map(\.id), ["wf-fail", "wf-wait", "wf-run-1", "wf-run-2", "wf-done", "wf-cancel"])
+
+        // When only running tasks exist, preferredId rises to the top of the stack
+        let runningOnly = engine.activeWorkflows.filter { $0.status == .running }
+        let orderedRunning = WorkflowState.prioritizedForCompactStack(runningOnly, preferredId: "wf-run-1")
+        XCTAssertEqual(orderedRunning.first?.id, "wf-run-1")
+    }
+
+    func testEnabledHostAppsBackwardCompatibleDecodingAndReconcileEviction() throws {
+        // Legacy settings JSON without enabledHostApps defaults all HostAppKinds to enabled
+        let legacyJSON = #"{"language":"zh-Hans","islandEnabled":true}"#
+        let decoded = try JSONDecoder().decode(NotchFlowSettings.self, from: Data(legacyJSON.utf8))
+        for app in HostAppKind.allCases {
+            XCTAssertTrue(decoded.isHostAppEnabled(app), "\(app.rawValue) should default to enabled")
+        }
+
+        // Disabling Orca suppresses fingerprint/discovery and evicts existing Orca workflows
+        var settings = decoded
+        settings.setHostApp(.orca, enabled: false)
+        XCTAssertFalse(settings.isHostAppEnabled(.orca))
+        XCTAssertTrue(settings.isHostAppEnabled(.cursor))
+
+        let orcaProcs = [HostProcessSnapshot(pid: 59043, ppid: 1, comm: "Orca")]
+        let fpDisabled = HostAppAdapterRegistry.watchFingerprints(
+            in: orcaProcs,
+            enabledHostApps: settings.enabledHostAppSet
+        )
+        XCTAssertEqual(fpDisabled, ["ade:orca:running:0"])
+
+        var engine = WorkflowEngine()
+        let now = Date(timeIntervalSince1970: 70_000)
+        _ = engine.start(WorkflowDefinition(
+            id: "pi-orca-1",
+            title: "Orca Task",
+            brand: .pi,
+            mode: .activity,
+            hostApp: .orca
+        ), now: now)
+        _ = engine.start(WorkflowDefinition(
+            id: "claude-cursor-1",
+            title: "Cursor Task",
+            brand: .claude,
+            mode: .activity,
+            hostApp: .cursor
+        ), now: now)
+
+        let policy = TerminalVisibilityPolicy(settings: settings)
+        _ = engine.reconcileDiscoveredTabs(
+            [],
+            policy: policy,
+            authoritativeHosts: HostAppAdapterRegistry.authoritativeHosts,
+            now: now.addingTimeInterval(1)
+        )
+        XCTAssertEqual(engine.activeWorkflows.map(\.id), ["claude-cursor-1"])
+    }
 }
 
 final class UnixSocketIPCTests: XCTestCase {
@@ -1251,6 +1378,11 @@ private actor EngineActor {
             return .success(activeCount: engine.activeWorkflows.count)
         case .activity(let wid, let entryId, let action, let detail, let status, let attentionKind):
             guard engine.recordActivity(workflowId: wid, entryId: entryId, action: action, detail: detail, status: status ?? .running, attentionKind: attentionKind) != nil else {
+                return .failure("not found")
+            }
+            return .success(activeCount: engine.activeWorkflows.count)
+        case .subagent(let wid, let subId, let agentType, let label, let action, let detail, let status):
+            guard engine.upsertSubagent(workflowId: wid, subagentId: subId, agentType: agentType, label: label, action: action, detail: detail, status: status) != nil else {
                 return .failure("not found")
             }
             return .success(activeCount: engine.activeWorkflows.count)

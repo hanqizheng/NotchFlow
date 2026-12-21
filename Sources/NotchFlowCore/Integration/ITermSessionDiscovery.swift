@@ -13,6 +13,7 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
     public let currentAction: String
     public let currentDetail: String?
     public let recentActivities: [ActivityEntry]
+    public let subagents: [SubagentState]
     public let isActivelyExecuting: Bool
     /// Unified host-published real-time signal (`.waiting`, `.running`, `.idle`, or `.none`).
     public let liveSignal: HostLiveSignal
@@ -24,8 +25,10 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
     public let isIdleShell: Bool
     /// Raw foreground command line (e.g. `git status`, `cargo build --release`), nil for idle shells.
     public let rawCommand: String?
-    /// Host terminal application that owns this TTY.
-    public let terminalApp: TerminalAppKind
+    /// Host terminal application that owns this TTY (nil for headless ADE-hosted sessions such as Orca).
+    public let terminalApp: TerminalAppKind?
+    /// Optional ADE / IDE host application owning a headless agent session (e.g. Orca).
+    public let hostApp: HostAppKind?
     /// Optional window/tab topology metadata (populated when window automation is enabled and granted).
     public let windowId: String?
     public let windowTitle: String?
@@ -64,6 +67,7 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
         currentAction: String,
         currentDetail: String?,
         recentActivities: [ActivityEntry] = [],
+        subagents: [SubagentState] = [],
         isActivelyExecuting: Bool,
         liveSignal: HostLiveSignal? = nil,
         attentionKind: AttentionKind? = nil,
@@ -71,7 +75,8 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
         statusMessage: String? = nil,
         isIdleShell: Bool = false,
         rawCommand: String? = nil,
-        terminalApp: TerminalAppKind = .iterm2,
+        terminalApp: TerminalAppKind? = .iterm2,
+        hostApp: HostAppKind? = nil,
         windowId: String? = nil,
         windowTitle: String? = nil,
         windowIndex: Int? = nil,
@@ -91,6 +96,7 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
         self.currentAction = currentAction
         self.currentDetail = currentDetail
         self.recentActivities = recentActivities
+        self.subagents = subagents
         self.isActivelyExecuting = isActivelyExecuting
         if let liveSignal {
             self.liveSignal = liveSignal
@@ -106,6 +112,7 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
         self.isIdleShell = isIdleShell
         self.rawCommand = rawCommand
         self.terminalApp = terminalApp
+        self.hostApp = hostApp
         self.windowId = windowId
         self.windowTitle = windowTitle
         self.windowIndex = windowIndex
@@ -128,6 +135,7 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
             currentAction: currentAction,
             currentDetail: currentDetail,
             recentActivities: recentActivities,
+            subagents: subagents,
             isActivelyExecuting: isActivelyExecuting,
             liveSignal: liveSignal,
             terminalStatus: terminalStatus,
@@ -135,6 +143,7 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
             isIdleShell: isIdleShell,
             rawCommand: rawCommand,
             terminalApp: terminalApp,
+            hostApp: hostApp,
             windowId: meta.windowId,
             windowTitle: meta.windowTitle,
             windowIndex: meta.windowIndex,
@@ -208,226 +217,256 @@ public enum TerminalSessionDiscovery {
     /// Ultra-lightweight fingerprint of open terminal TTYs and their foreground PIDs (single `sysctl`,
     /// zero file reads, zero `readProcessArgs`/`readProcessCwd`). Adapter watch fingerprints are
     /// collected ONLY for brands with an active terminal process (short-circuited when idle).
+    /// Also includes stat-only fingerprints for running ADE hosts (e.g. Orca).
     public static func quickTabFingerprint(
-        enabledTerminals: Set<TerminalAppKind> = Set(TerminalAppKind.allCases)
+        enabledTerminals: Set<TerminalAppKind> = Set(TerminalAppKind.allCases),
+        enabledHostApps: Set<HostAppKind> = Set(HostAppKind.allCases)
     ) -> [String] {
-        guard !enabledTerminals.isEmpty else { return [] }
         let procs = listAllUserProcesses()
         guard !procs.isEmpty else { return [] }
         let byPid = Dictionary(uniqueKeysWithValues: procs.map { ($0.pid, $0) })
-        let roots = terminalRootPids(from: procs, enabledTerminals: enabledTerminals)
-        guard !roots.isEmpty else { return [] }
 
-        var byTTY: [dev_t: (TerminalAppKind, [ProcRecord])] = [:]
+        var ttyEntries: [String] = []
         var activeComms: [String] = []
-        for p in procs where p.ttyDev != 0 && p.ttyDev != -1 {
-            if let app = ancestorTerminal(pid: p.pid, ttyDev: p.ttyDev, roots: roots, byPid: byPid) {
-                var entry = byTTY[p.ttyDev] ?? (app, [])
-                entry.1.append(p)
-                byTTY[p.ttyDev] = entry
-                activeComms.append(p.comm)
+
+        if !enabledTerminals.isEmpty {
+            let roots = terminalRootPids(from: procs, enabledTerminals: enabledTerminals)
+            if !roots.isEmpty {
+                var byTTY: [dev_t: (TerminalAppKind, [ProcRecord])] = [:]
+                for p in procs where p.ttyDev != 0 && p.ttyDev != -1 {
+                    if let app = ancestorTerminal(pid: p.pid, ttyDev: p.ttyDev, roots: roots, byPid: byPid) {
+                        var entry = byTTY[p.ttyDev] ?? (app, [])
+                        entry.1.append(p)
+                        byTTY[p.ttyDev] = entry
+                        activeComms.append(p.comm)
+                    }
+                }
+                ttyEntries = byTTY.keys.sorted().map { dev in
+                    let (app, group) = byTTY[dev]!
+                    let fgPids = group
+                        .filter { $0.tpgid > 0 && $0.pgid == $0.tpgid }
+                        .map { "\($0.pid):\($0.comm)" }
+                        .sorted()
+                        .joined(separator: ",")
+                    return "\(app.rawValue)|\(dev)|\(group.count)|\(fgPids)"
+                }
             }
         }
-        let ttyEntries = byTTY.keys.sorted().map { dev in
-            let (app, group) = byTTY[dev]!
-            let fgPids = group
-                .filter { $0.tpgid > 0 && $0.pgid == $0.tpgid }
-                .map { "\($0.pid):\($0.comm)" }
-                .sorted()
-                .joined(separator: ",")
-            return "\(app.rawValue)|\(dev)|\(group.count)|\(fgPids)"
-        }
+
         let activeBrands = AgentAdapterRegistry.activeBrands(forProcessComms: activeComms)
         let adapterEntries = AgentAdapterRegistry.watchFingerprints(activeBrands: activeBrands)
-        return ttyEntries + adapterEntries
+        let hostSnapshots = procs.map { HostProcessSnapshot(pid: $0.pid, ppid: $0.ppid, comm: $0.comm) }
+        let adeEntries = HostAppAdapterRegistry.watchFingerprints(in: hostSnapshots, enabledHostApps: enabledHostApps)
+        return ttyEntries + adapterEntries + adeEntries
     }
 
     public static func discoverExistingTabs(
         enabledTerminals: Set<TerminalAppKind> = Set(TerminalAppKind.allCases),
+        enabledHostApps: Set<HostAppKind> = Set(HostAppKind.allCases),
         windowMetadata: [String: TerminalWindowTabMeta] = [:]
     ) -> [DiscoveredTerminalTab] {
-        guard !enabledTerminals.isEmpty else { return [] }
         let procs = listAllUserProcesses()
         guard !procs.isEmpty else { return [] }
 
         let byPid = Dictionary(uniqueKeysWithValues: procs.map { ($0.pid, $0) })
-        let roots = terminalRootPids(from: procs, enabledTerminals: enabledTerminals)
-        guard !roots.isEmpty else { return [] }
-
-        var byTTY: [dev_t: (TerminalAppKind, [ProcRecord])] = [:]
-        for p in procs where p.ttyDev != 0 && p.ttyDev != -1 {
-            if let app = ancestorTerminal(pid: p.pid, ttyDev: p.ttyDev, roots: roots, byPid: byPid) {
-                var entry = byTTY[p.ttyDev] ?? (app, [])
-                entry.1.append(p)
-                byTTY[p.ttyDev] = entry
-            }
-        }
-        guard !byTTY.isEmpty else { return [] }
-
-        var authoritativeTTYsByApp: [TerminalAppKind: Set<String>] = [:]
-        for (tty, meta) in windowMetadata {
-            authoritativeTTYsByApp[meta.terminalApp, default: []].insert(tty)
-        }
-
         let homeDir = FileManager.default.homeDirectoryForCurrentUser
         let homePath = homeDir.standardizedFileURL.path
-
-        // Collect known session PIDs across registered adapters once per scan
-        var knownPidToBrand: [pid_t: BrandKind] = [:]
-        for adapter in AgentAdapterRegistry.allAdapters {
-            for pid in adapter.knownSessionPids(homeDir: homeDir) {
-                knownPidToBrand[pid] = adapter.brand
-            }
-        }
-        let allKnownSessionPids = Set(knownPidToBrand.keys)
+        let now = Date()
 
         var discovered: [DiscoveredTerminalTab] = []
-        let sortedTTYs = byTTY.keys.sorted()
 
-        for ttyDev in sortedTTYs {
-            guard let (terminalApp, group) = byTTY[ttyDev], !group.isEmpty else { continue }
-            let ttyName = formatTTYName(ttyDev)
-
-            if let liveAppTTYs = authoritativeTTYsByApp[terminalApp], !liveAppTTYs.contains(ttyName) {
-                continue
-            }
-
-            let shellProc = group.first(where: { isIdleShell($0.comm) })
-            let foreground = selectForegroundProcess(from: group, knownSessionPids: allKnownSessionPids)
-            let rawArgs = readProcessArgs(pid: foreground.pid) ?? foreground.comm
-
-            let brand: BrandKind = knownPidToBrand[foreground.pid]
-                ?? BrandKind.detect(fromCommand: rawArgs)
-                ?? BrandKind.detect(fromCommand: foreground.comm)
-                ?? .terminal
-
-            if let adapter = AgentAdapterRegistry.adapter(for: brand),
-               adapter.isBackgroundWorker(pid: foreground.pid, homeDir: homeDir) {
-                continue
-            }
-
-            let procCwd = readProcessCwd(pid: foreground.pid)
-                ?? shellProc.flatMap { readProcessCwd(pid: $0.pid) }
-                ?? group.compactMap { readProcessCwd(pid: $0.pid) }.first
-            let normalizedCwd = procCwd.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
-            let dirName: String? = {
-                guard let normalizedCwd, normalizedCwd != homePath else { return nil }
-                return URL(fileURLWithPath: normalizedCwd).lastPathComponent
-            }()
-
-            let now = Date()
-            let isShell = isIdleShell(foreground.comm) || isShellPromptHelper(comm: foreground.comm, rawArgs: rawArgs)
-
-            var workflowId = "term-tty-\(ttyName)"
-            var isExecuting = false
-            var liveSignal: HostLiveSignal = .none
-            var taskStartedAt = now
-            var taskFinishedAt: Date? = now
-            var sessionTitle: String? = nil
-            var sessionSummary: String? = nil
-            var sessionDetail: String? = nil
-            var sessionActivities: [ActivityEntry] = []
-            var sessionTerminalStatus: WorkflowStatus? = nil
-            var sessionStatusMessage: String? = nil
-
-            if let adapter = AgentAdapterRegistry.adapter(for: brand) {
-                let ctx = AgentProcessObservationContext(
-                    pid: foreground.pid,
-                    startTime: foreground.startTime,
-                    cwd: normalizedCwd,
-                    homeDir: homeDir,
-                    now: now
-                )
-                let obs = adapter.observeTab(context: ctx)
-                if let wid = obs.workflowId, !wid.isEmpty {
-                    workflowId = wid
-                }
-                isExecuting = obs.isActivelyExecuting
-                liveSignal = obs.liveSignal
-                if let s = obs.startedAt {
-                    taskStartedAt = s
-                    taskFinishedAt = obs.finishedAt
-                }
-                sessionTitle = obs.title
-                sessionSummary = obs.summary
-                sessionDetail = obs.detail
-                sessionActivities = obs.activities
-                sessionTerminalStatus = obs.terminalStatus
-                sessionStatusMessage = obs.statusMessage
-            } else if !isShell {
-                isExecuting = true
-                taskStartedAt = foreground.startTime
-                taskFinishedAt = nil
-            }
-
-            let displayTitle: String
-            let actionText: String
-            let detailText: String?
-
-            if brand.isAIAgent {
-                let cleanTitle = sessionTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let cleanTitle, !cleanTitle.isEmpty {
-                    displayTitle = cleanTitle
-                } else if let dirName, !dirName.isEmpty {
-                    displayTitle = dirName
-                } else {
-                    displayTitle = brand.displayName
+        if !enabledTerminals.isEmpty {
+            let roots = terminalRootPids(from: procs, enabledTerminals: enabledTerminals)
+            if !roots.isEmpty {
+                var byTTY: [dev_t: (TerminalAppKind, [ProcRecord])] = [:]
+                for p in procs where p.ttyDev != 0 && p.ttyDev != -1 {
+                    if let app = ancestorTerminal(pid: p.pid, ttyDev: p.ttyDev, roots: roots, byPid: byPid) {
+                        var entry = byTTY[p.ttyDev] ?? (app, [])
+                        entry.1.append(p)
+                        byTTY[p.ttyDev] = entry
+                    }
                 }
 
-                let cleanSummary = sessionSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let cleanSummary, !cleanSummary.isEmpty {
-                    actionText = AgentParsingHelpers.shortText(cleanSummary, limit: 72)
-                    detailText = sessionDetail
-                } else {
-                    actionText = dirName ?? displayTitle
-                    detailText = nil
-                }
-            } else if isShell {
-                let shellName = (shellProc?.comm ?? foreground.comm).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-                displayTitle = dirName ?? shellName
-                actionText = shellName
-                detailText = dirName
-            } else {
-                displayTitle = AgentParsingHelpers.shortText(rawArgs, limit: 30)
-                actionText = AgentParsingHelpers.shortText(rawArgs, limit: 30)
-                detailText = rawArgs != displayTitle ? rawArgs : dirName
-            }
+                if !byTTY.isEmpty {
+                    var authoritativeTTYsByApp: [TerminalAppKind: Set<String>] = [:]
+                    for (tty, meta) in windowMetadata {
+                        authoritativeTTYsByApp[meta.terminalApp, default: []].insert(tty)
+                    }
 
-            let winMeta = windowMetadata[ttyName]
-            let tab = DiscoveredTerminalTab(
-                workflowId: workflowId,
-                tty: ttyName,
-                shellPid: shellProc?.pid ?? foreground.pid,
-                pid: foreground.pid,
-                brand: brand,
-                title: displayTitle,
-                subtitle: (dirName != nil && dirName != displayTitle) ? dirName : nil,
-                currentAction: actionText,
-                currentDetail: detailText,
-                recentActivities: sessionActivities,
-                isActivelyExecuting: isExecuting,
-                liveSignal: liveSignal,
-                terminalStatus: sessionTerminalStatus,
-                statusMessage: sessionStatusMessage,
-                isIdleShell: isShell,
-                rawCommand: isShell ? nil : rawArgs,
-                terminalApp: terminalApp,
-                windowId: winMeta?.windowId,
-                windowTitle: winMeta?.windowTitle,
-                windowIndex: winMeta?.windowIndex,
-                tabIndex: winMeta?.tabIndex,
-                isInFocusedWindow: winMeta?.isFocusedWindow ?? true,
-                startedAt: taskStartedAt,
-                finishedAt: taskFinishedAt
-            )
+                    // Collect known session PIDs across registered adapters once per scan
+                    var knownPidToBrand: [pid_t: BrandKind] = [:]
+                    for adapter in AgentAdapterRegistry.allAdapters {
+                        for pid in adapter.knownSessionPids(homeDir: homeDir) {
+                            knownPidToBrand[pid] = adapter.brand
+                        }
+                    }
+                    let allKnownSessionPids = Set(knownPidToBrand.keys)
+
+                    let sortedTTYs = byTTY.keys.sorted()
+
+                    for ttyDev in sortedTTYs {
+                        guard let (terminalApp, group) = byTTY[ttyDev], !group.isEmpty else { continue }
+                        let ttyName = formatTTYName(ttyDev)
+
+                        if let liveAppTTYs = authoritativeTTYsByApp[terminalApp], !liveAppTTYs.contains(ttyName) {
+                            continue
+                        }
+
+                        let shellProc = group.first(where: { isIdleShell($0.comm) })
+                        let foreground = selectForegroundProcess(from: group, knownSessionPids: allKnownSessionPids)
+                        let rawArgs = readProcessArgs(pid: foreground.pid) ?? foreground.comm
+
+                        let brand: BrandKind = knownPidToBrand[foreground.pid]
+                            ?? BrandKind.detect(fromCommand: rawArgs)
+                            ?? BrandKind.detect(fromCommand: foreground.comm)
+                            ?? .terminal
+
+                        if let adapter = AgentAdapterRegistry.adapter(for: brand),
+                           adapter.isBackgroundWorker(pid: foreground.pid, homeDir: homeDir) {
+                            continue
+                        }
+
+                        let procCwd = readProcessCwd(pid: foreground.pid)
+                            ?? shellProc.flatMap { readProcessCwd(pid: $0.pid) }
+                            ?? group.compactMap { readProcessCwd(pid: $0.pid) }.first
+                        let normalizedCwd = procCwd.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+                        let dirName: String? = {
+                            guard let normalizedCwd, normalizedCwd != homePath else { return nil }
+                            return URL(fileURLWithPath: normalizedCwd).lastPathComponent
+                        }()
+
+                        let isShell = isIdleShell(foreground.comm) || isShellPromptHelper(comm: foreground.comm, rawArgs: rawArgs)
+
+                        var workflowId = "term-tty-\(ttyName)"
+                        var isExecuting = false
+                        var liveSignal: HostLiveSignal = .none
+                        var taskStartedAt = now
+                        var taskFinishedAt: Date? = now
+                        var sessionTitle: String? = nil
+                        var sessionSummary: String? = nil
+                        var sessionDetail: String? = nil
+                        var sessionActivities: [ActivityEntry] = []
+                        var sessionSubagents: [SubagentState] = []
+                        var sessionTerminalStatus: WorkflowStatus? = nil
+                        var sessionStatusMessage: String? = nil
+
+                        if let adapter = AgentAdapterRegistry.adapter(for: brand) {
+                            let ctx = AgentProcessObservationContext(
+                                pid: foreground.pid,
+                                startTime: foreground.startTime,
+                                cwd: normalizedCwd,
+                                homeDir: homeDir,
+                                now: now
+                            )
+                            let obs = adapter.observeTab(context: ctx)
+                            if let wid = obs.workflowId, !wid.isEmpty {
+                                workflowId = wid
+                            }
+                            isExecuting = obs.isActivelyExecuting
+                            liveSignal = obs.liveSignal
+                            if let s = obs.startedAt {
+                                taskStartedAt = s
+                                taskFinishedAt = obs.finishedAt
+                            }
+                            sessionTitle = obs.title
+                            sessionSummary = obs.summary
+                            sessionDetail = obs.detail
+                            sessionActivities = obs.activities
+                            sessionSubagents = obs.subagents
+                            sessionTerminalStatus = obs.terminalStatus
+                            sessionStatusMessage = obs.statusMessage
+                        } else if !isShell {
+                            isExecuting = true
+                            taskStartedAt = foreground.startTime
+                            taskFinishedAt = nil
+                        }
+
+                        let displayTitle: String
+                        let actionText: String
+                        let detailText: String?
+
+                        if brand.isAIAgent {
+                            let cleanTitle = sessionTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if let cleanTitle, !cleanTitle.isEmpty {
+                                displayTitle = cleanTitle
+                            } else if let dirName, !dirName.isEmpty {
+                                displayTitle = dirName
+                            } else {
+                                displayTitle = brand.displayName
+                            }
+
+                            let cleanSummary = sessionSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if let cleanSummary, !cleanSummary.isEmpty {
+                                actionText = AgentParsingHelpers.shortText(cleanSummary, limit: 72)
+                                detailText = sessionDetail
+                            } else {
+                                actionText = dirName ?? displayTitle
+                                detailText = nil
+                            }
+                        } else if isShell {
+                            let shellName = (shellProc?.comm ?? foreground.comm).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+                            displayTitle = dirName ?? shellName
+                            actionText = shellName
+                            detailText = dirName
+                        } else {
+                            displayTitle = AgentParsingHelpers.shortText(rawArgs, limit: 30)
+                            actionText = AgentParsingHelpers.shortText(rawArgs, limit: 30)
+                            detailText = rawArgs != displayTitle ? rawArgs : dirName
+                        }
+
+                        let winMeta = windowMetadata[ttyName]
+                        let tab = DiscoveredTerminalTab(
+                            workflowId: workflowId,
+                            tty: ttyName,
+                            shellPid: shellProc?.pid ?? foreground.pid,
+                            pid: foreground.pid,
+                            brand: brand,
+                            title: displayTitle,
+                            subtitle: (dirName != nil && dirName != displayTitle) ? dirName : nil,
+                            currentAction: actionText,
+                            currentDetail: detailText,
+                            recentActivities: sessionActivities,
+                            subagents: sessionSubagents,
+                            isActivelyExecuting: isExecuting,
+                            liveSignal: liveSignal,
+                            terminalStatus: sessionTerminalStatus,
+                            statusMessage: sessionStatusMessage,
+                            isIdleShell: isShell,
+                            rawCommand: isShell ? nil : rawArgs,
+                            terminalApp: terminalApp,
+                            hostApp: nil,
+                            windowId: winMeta?.windowId,
+                            windowTitle: winMeta?.windowTitle,
+                            windowIndex: winMeta?.windowIndex,
+                            tabIndex: winMeta?.tabIndex,
+                            isInFocusedWindow: winMeta?.isFocusedWindow ?? true,
+                            startedAt: taskStartedAt,
+                            finishedAt: taskFinishedAt
+                        )
+                        discovered.append(tab)
+                    }
+                }
+            }
+        }
+
+        // Discover headless ADE-hosted sessions through `HostAppAdapterRegistry` (zero host-specific logic here).
+        let hostSnapshots = procs.map { HostProcessSnapshot(pid: $0.pid, ppid: $0.ppid, comm: $0.comm) }
+        let existingIds = Set(discovered.map(\.workflowId))
+        let adeDiscovery = HostAppAdapterRegistry.discoverAllTabs(
+            in: hostSnapshots,
+            enabledHostApps: enabledHostApps,
+            homeDir: homeDir,
+            now: now
+        )
+        for tab in adeDiscovery.tabs where !existingIds.contains(tab.workflowId) {
             discovered.append(tab)
         }
 
-        // Order tabs by stable windowId first (prevents W1/W2 swapping horizontally when focus shifts),
-        // then tabIndex, then tty.
+        // Order tabs by stable app/host group first (prevents W1/W2 swapping horizontally when focus shifts),
+        // then windowId, then tabIndex, then tty.
         return discovered.sorted { lhs, rhs in
-            let lApp = lhs.terminalApp.rawValue
-            let rApp = rhs.terminalApp.rawValue
+            let lApp = lhs.terminalApp?.rawValue ?? lhs.hostApp?.groupKey ?? "zzz"
+            let rApp = rhs.terminalApp?.rawValue ?? rhs.hostApp?.groupKey ?? "zzz"
             if lApp != rApp { return lApp < rApp }
             let lWin = lhs.windowId ?? ""
             let rWin = rhs.windowId ?? ""

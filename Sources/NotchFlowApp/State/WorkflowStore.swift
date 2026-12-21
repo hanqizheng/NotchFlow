@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import NotchFlowCore
 import Observation
@@ -23,6 +24,7 @@ public final class WorkflowStore {
     private var dismissTasks: [String: Task<Void, Never>] = [:]
     private var hoverExpandTask: Task<Void, Never>?
     private var hoverCollapseTask: Task<Void, Never>?
+    private var suppressHoverExpandUntil: Date?
     /// Terminal workflow IDs the user manually closed via the tab's `×` button, so background sync
     /// does not immediately re-add them until a new live IPC event starts on that session.
     private var manuallyDismissedTerminalIds: Set<String> = []
@@ -81,6 +83,9 @@ public final class WorkflowStore {
                 guard settingsStore.terminalTrackingEnabled else {
                     return .success(activeCount: engine.activeWorkflows.count)
                 }
+                if let hostApp = definition.hostApp, !settingsStore.isHostAppEnabled(hostApp) {
+                    return .success(activeCount: engine.activeWorkflows.count)
+                }
                 if let brand = definition.brand {
                     if !settingsStore.isBrandEnabled(brand) {
                         return .success(activeCount: engine.activeWorkflows.count)
@@ -136,6 +141,21 @@ public final class WorkflowStore {
                 attentionKind: attentionKind,
                 now: now,
                 autoFocusRunning: settingsStore.autoFocusRunningWorkflow && !isExpanded
+            ) != nil else {
+                return .failure("Unknown workflowId '\(workflowId)'")
+            }
+            return .success(activeCount: engine.activeWorkflows.count)
+
+        case .subagent(let workflowId, let subagentId, let agentType, let label, let action, let detail, let status):
+            guard engine.upsertSubagent(
+                workflowId: workflowId,
+                subagentId: subagentId,
+                agentType: agentType,
+                label: label,
+                action: action,
+                detail: detail,
+                status: status,
+                now: now
             ) != nil else {
                 return .failure("Unknown workflowId '\(workflowId)'")
             }
@@ -242,11 +262,13 @@ public final class WorkflowStore {
         // Manual sync resets user-dismissed exclusions so all matching terminal tabs reappear
         manuallyDismissedTerminalIds.removeAll()
         let enabledTerminals = settingsStore.settings.enabledTerminalSet
+        let enabledHostApps = settingsStore.settings.enabledHostAppSet
         let windowMeta: [String: TerminalWindowTabMeta] = settingsStore.enableWindowAutomation
             ? TerminalWindowInspector.inspectWindows(for: enabledTerminals.filter(\.supportsWindowAutomation))
             : [:]
         let tabs = TerminalSessionDiscovery.discoverExistingTabs(
             enabledTerminals: enabledTerminals,
+            enabledHostApps: enabledHostApps,
             windowMetadata: windowMeta
         )
         let result = reconcileITermTabs(tabs)
@@ -265,6 +287,7 @@ public final class WorkflowStore {
             tabs,
             policy: policy,
             ignoredWorkflowIds: manuallyDismissedTerminalIds,
+            authoritativeHosts: HostAppAdapterRegistry.authoritativeHosts,
             now: Date()
         )
         if engine.activeWorkflows.isEmpty {
@@ -277,29 +300,51 @@ public final class WorkflowStore {
     }
 
     public func focusTerminalTab(for workflow: WorkflowState) {
-        guard settingsStore.enableWindowAutomation,
-              let app = workflow.terminalApp,
-              app.supportsWindowAutomation,
-              let tty = workflow.terminalTTY, !tty.isEmpty else {
+        if settingsStore.enableWindowAutomation,
+           let app = workflow.terminalApp,
+           app.supportsWindowAutomation,
+           let tty = workflow.terminalTTY, !tty.isEmpty {
+            if isExpanded {
+                collapse()
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = TerminalWindowInspector.focusTab(app: app, tty: tty)
+            }
             return
         }
-        if isPinnedExpanded {
-            collapse()
-        }
-        DispatchQueue.global(qos: .userInitiated).async {
-            _ = TerminalWindowInspector.focusTab(app: app, tty: tty)
+
+        if let hostApp = workflow.hostApp {
+            if isExpanded {
+                collapse()
+            }
+            Self.activateHostApp(hostApp)
         }
     }
 
     public func canFocusTerminalTab(for workflow: WorkflowState?) -> Bool {
-        guard settingsStore.enableWindowAutomation,
-              let workflow,
-              let app = workflow.terminalApp,
-              app.supportsWindowAutomation,
-              let tty = workflow.terminalTTY, !tty.isEmpty else {
-            return false
+        guard let workflow else { return false }
+        if settingsStore.enableWindowAutomation,
+           let app = workflow.terminalApp,
+           app.supportsWindowAutomation,
+           let tty = workflow.terminalTTY, !tty.isEmpty {
+            return true
         }
-        return true
+        return workflow.hostApp != nil
+    }
+
+    private static func activateHostApp(_ hostApp: HostAppKind) {
+        for bundleId in hostApp.bundleIdentifiers {
+            if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first {
+                running.activate()
+                return
+            }
+        }
+        for appPath in hostApp.appPaths where FileManager.default.fileExists(atPath: appPath) {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: appPath), configuration: config)
+            return
+        }
     }
 
     public func focusPrimaryTerminalTab() {
@@ -386,6 +431,7 @@ public final class WorkflowStore {
         cancelHoverTasks()
         isExpanded = false
         isPinnedExpanded = false
+        suppressHoverExpandUntil = Date().addingTimeInterval(0.45)
         if settingsStore.autoFocusRunningWorkflow {
             engine.focusNextRunningIfCurrentTerminal()
         }
@@ -408,6 +454,9 @@ public final class WorkflowStore {
                 // Once the user moves the pointer into a shortcut-expanded island,
                 // leaving the island can naturally auto-collapse it again.
                 isPinnedExpanded = false
+            }
+            if let suppressUntil = suppressHoverExpandUntil, Date() < suppressUntil {
+                return
             }
             guard settingsStore.hoverToExpand, !isExpanded else { return }
             let delayMs = max(0, settingsStore.hoverExpandDelayMs)

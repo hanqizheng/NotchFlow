@@ -81,21 +81,46 @@ public struct PiAdapter: AgentAdapter {
     }
 
     public func observeTab(context: AgentProcessObservationContext) -> AgentTabObservation {
-        var obs = AgentTabObservation(workflowId: "pi-pi-\(context.pid)")
-        if let hookState = AgentParsingHelpers.loadHookSessionState(
+        // Resolve transcript first so we can match either stable session UUID hook state or legacy PID hook state.
+        let transcriptInfo = context.cwd.flatMap { cwd in
+            Self.loadTranscriptTailWithSessionId(
+                cwd: cwd,
+                processStartTime: context.startTime,
+                homeDir: context.homeDir
+            )
+        }
+
+        let resolvedWorkflowId: String
+        let hookState: HookBridgeSessionState?
+        if let stableId = transcriptInfo?.sessionId,
+           let stableState = AgentParsingHelpers.loadHookSessionState(
+               brand: .pi,
+               sessionId: stableId,
+               in: context.stateDir
+           ) {
+            resolvedWorkflowId = stableState.workflowId.isEmpty ? "pi-\(String(stableId.prefix(16)))" : stableState.workflowId
+            hookState = stableState
+        } else if let pidState = AgentParsingHelpers.loadHookSessionState(
             brand: .pi,
             sessionId: "pi-\(context.pid)",
             in: context.stateDir
         ) {
+            resolvedWorkflowId = pidState.workflowId.isEmpty ? "pi-pi-\(context.pid)" : pidState.workflowId
+            hookState = pidState
+        } else if let stableId = transcriptInfo?.sessionId {
+            resolvedWorkflowId = "pi-\(String(stableId.prefix(16)))"
+            hookState = nil
+        } else {
+            resolvedWorkflowId = "pi-pi-\(context.pid)"
+            hookState = nil
+        }
+
+        var obs = AgentTabObservation(workflowId: resolvedWorkflowId)
+        if let hookState {
             obs.applyHookState(hookState, now: context.now)
         }
 
-        if let cwd = context.cwd,
-           let transcript = Self.loadTranscriptTail(
-               cwd: cwd,
-               processStartTime: context.startTime,
-               homeDir: context.homeDir
-           ) {
+        if let transcript = transcriptInfo?.parsed {
             if obs.title == nil, let prompt = transcript.title, !prompt.isEmpty {
                 obs.title = prompt
             }
@@ -123,11 +148,11 @@ public struct PiAdapter: AgentAdapter {
         }
     }
 
-    private static func loadTranscriptTail(
+    private static func loadTranscriptTailWithSessionId(
         cwd: String,
         processStartTime: Date,
         homeDir: URL
-    ) -> (title: String?, summary: String?, activities: [ActivityEntry])? {
+    ) -> (sessionId: String?, parsed: (title: String?, summary: String?, activities: [ActivityEntry])?)? {
         let stripped = cwd.hasPrefix("/") ? String(cwd.dropFirst()) : cwd
         let slug = stripped
             .replacingOccurrences(of: "/", with: "-")
@@ -149,8 +174,17 @@ public struct PiAdapter: AgentAdapter {
                 return mtime >= cutoff ? (url, mtime) : nil
             }
             .max(by: { $0.1 < $1.1 })?.0
-        guard let url = latest,
-              let handle = try? FileHandle(forReadingFrom: url) else {
+        guard let url = latest else {
+            return nil
+        }
+        let sid = OrcaSessionDiscovery.extractPiSessionUUID(from: url.path)
+        return (sid, loadTranscriptTail(fromFile: url))
+    }
+
+    internal static func loadTranscriptTail(
+        fromFile url: URL
+    ) -> (title: String?, summary: String?, activities: [ActivityEntry])? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
             return nil
         }
         defer { try? handle.close() }
@@ -236,5 +270,291 @@ public struct PiAdapter: AgentAdapter {
         }
         guard title != nil || summary != nil || !activities.isEmpty else { return nil }
         return (title, summary, activities)
+    }
+}
+
+extension PiAdapter: NativeHookInstallable {
+    public var integrationTarget: IntegrationTarget { .pi }
+
+    public func hookConfigPath(in homeDir: URL) -> String {
+        homeDir.appendingPathComponent(".pi/agent/extensions/notchflow.ts").path
+    }
+
+    public func checkIntegration(context: IntegrationInstallContext) -> IntegrationStatusItem {
+        let fm = FileManager.default
+        let dir = context.homeDir.appendingPathComponent(".pi/agent").path
+        let exe = IntegrationManager.findExecutable(
+            names: ["pi"],
+            extraPaths: [context.homeDir.appendingPathComponent(".pi/agent/bin/pi").path],
+            homeDir: context.homeDir
+        )
+        let detectedPath = exe ?? (fm.fileExists(atPath: dir) ? dir : nil)
+        let path = hookConfigPath(in: context.homeDir)
+        let raw = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+        let installed = fm.fileExists(atPath: path)
+            && raw.contains("ui_prompt_start")
+            && raw.contains("last_assistant_message")
+            && raw.contains("getSessionId")
+        return IntegrationStatusItem(
+            target: .pi,
+            detected: detectedPath != nil,
+            installed: installed,
+            detail: installed ? "~/.pi/agent/extensions/notchflow.ts" : "Not installed",
+            detectedPath: detectedPath
+        )
+    }
+
+    public func installIntegration(context: IntegrationInstallContext) throws -> String {
+        let fm = FileManager.default
+        let path = hookConfigPath(in: context.homeDir)
+        let dir = URL(fileURLWithPath: path).deletingLastPathComponent()
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let extSource = """
+        // Auto-generated by NotchFlow — native Pi lifecycle extension.
+        // Streams real-time tool calls, interactive UI prompts, error details, and turn summaries over NotchFlow's Unix socket.
+        import { spawn } from "node:child_process";
+        import path from "node:path";
+
+        const NOTCHFLOW_BIN = "\(context.hookCommandPath)";
+        const FALLBACK_SESSION_ID = `pi-${process.pid}`;
+
+        function resolveSessionId(ctx?: any): string {
+          try {
+            const id = ctx?.sessionManager?.getSessionId?.();
+            if (typeof id === "string" && id.trim().length > 0) {
+              return id.trim();
+            }
+          } catch {
+            // Fall back to PID-scoped session ID
+          }
+          return FALLBACK_SESSION_ID;
+        }
+
+        function pushBridge(payload: Record<string, unknown>) {
+          try {
+            const child = spawn(NOTCHFLOW_BIN, ["hook-bridge", "pi"], {
+              stdio: ["pipe", "ignore", "ignore"],
+              detached: false,
+            });
+            child.on("error", () => {});
+            child.stdin?.end(JSON.stringify(payload));
+          } catch {
+            // Silently ignore if NotchFlow is not running
+          }
+        }
+
+        function extractContentText(content: unknown): string | undefined {
+          if (typeof content === "string") {
+            const trimmed = content.trim();
+            return trimmed || undefined;
+          }
+          if (Array.isArray(content)) {
+            for (const block of content) {
+              if (block && typeof block === "object" && (block as any).type === "text") {
+                const text = typeof (block as any).text === "string" ? (block as any).text.trim() : "";
+                if (text) return text;
+              }
+            }
+          }
+          return undefined;
+        }
+
+        function extractToolErrorText(result: unknown): string {
+          if (typeof result === "string" && result.trim()) {
+            return result.trim();
+          }
+          if (result && typeof result === "object") {
+            const obj = result as Record<string, unknown>;
+            const fromContent = extractContentText(obj.content);
+            if (fromContent) return fromContent;
+            for (const key of ["error", "errorMessage", "message"]) {
+              if (typeof obj[key] === "string" && (obj[key] as string).trim()) {
+                return (obj[key] as string).trim();
+              }
+            }
+          }
+          return "tool error";
+        }
+
+        export default function (pi: any) {
+          let cwd = process.cwd();
+          let sessionId = FALLBACK_SESSION_ID;
+          let activeTitle = path.basename(cwd);
+          let turnActive = false;
+          let lastAssistantText: string | undefined;
+          let lastErrorText: string | undefined;
+          const toolArgsById = new Map<string, Record<string, unknown>>();
+
+          pi.on("session_start", async (_event: any, ctx: any) => {
+            sessionId = resolveSessionId(ctx);
+          });
+
+          pi.on("input", async (event: any, ctx: any) => {
+            const text = typeof event?.text === "string" ? event.text.trim() : "";
+            if (!text || text.startsWith("/")) return;
+            cwd = process.cwd();
+            sessionId = resolveSessionId(ctx);
+            activeTitle = text;
+            turnActive = true;
+            lastAssistantText = undefined;
+            lastErrorText = undefined;
+            toolArgsById.clear();
+            pushBridge({
+              hook_event_name: "UserPromptSubmit",
+              session_id: sessionId,
+              cwd,
+              prompt: text,
+            });
+          });
+
+          pi.on("tool_execution_start", async (event: any, ctx: any) => {
+            sessionId = resolveSessionId(ctx) || sessionId;
+            const toolCallId = typeof event?.toolCallId === "string" ? event.toolCallId : `pi-tool-${Date.now()}`;
+            const args = event?.args && typeof event.args === "object" ? event.args : {};
+            toolArgsById.set(toolCallId, args);
+            pushBridge({
+              hook_event_name: "PreToolUse",
+              session_id: sessionId,
+              cwd,
+              tool_use_id: toolCallId,
+              tool_name: event?.toolName ?? "tool",
+              tool_input: args,
+            });
+          });
+
+          pi.on("tool_execution_end", async (event: any, ctx: any) => {
+            sessionId = resolveSessionId(ctx) || sessionId;
+            const toolCallId = typeof event?.toolCallId === "string" ? event.toolCallId : `pi-tool-${Date.now()}`;
+            const savedArgs = toolArgsById.get(toolCallId) ?? (event?.args && typeof event.args === "object" ? event.args : {});
+            toolArgsById.delete(toolCallId);
+            if (event?.isError) {
+              pushBridge({
+                hook_event_name: "PostToolUseFailure",
+                session_id: sessionId,
+                cwd,
+                tool_use_id: toolCallId,
+                tool_name: event?.toolName ?? "tool",
+                tool_input: savedArgs,
+                error: extractToolErrorText(event?.result),
+              });
+            } else {
+              pushBridge({
+                hook_event_name: "PostToolUse",
+                session_id: sessionId,
+                cwd,
+                tool_use_id: toolCallId,
+                tool_name: event?.toolName ?? "tool",
+                tool_input: savedArgs,
+                tool_response: { exit_code: 0 },
+              });
+            }
+          });
+
+          pi.on("message_end", async (event: any) => {
+            const msg = event?.message;
+            if (!msg || msg.role !== "assistant") return;
+            const text = extractContentText(msg.content);
+            if (text) {
+              lastAssistantText = text;
+            }
+            if (msg.stopReason === "error") {
+              const err = typeof msg.errorMessage === "string" && msg.errorMessage.trim()
+                ? msg.errorMessage.trim()
+                : text;
+              if (err) {
+                lastErrorText = err;
+              }
+            } else if (msg.stopReason === "stop") {
+              lastErrorText = undefined;
+            }
+          });
+
+          // Official Pi interactive dialog lifecycle (select / confirm / input / editor / custom).
+          // Guaranteed symmetric: ui_prompt_end always fires on answer, cancel, Escape, or timeout.
+          pi.on("ui_prompt_start", async (event: any, ctx: any) => {
+            sessionId = resolveSessionId(ctx) || sessionId;
+            pushBridge({
+              hook_event_name: "UIPromptStart",
+              session_id: sessionId,
+              cwd,
+              kind: typeof event?.kind === "string" ? event.kind : "custom",
+              title: typeof event?.title === "string" ? event.title : undefined,
+            });
+          });
+
+          pi.on("ui_prompt_end", async (event: any, ctx: any) => {
+            sessionId = resolveSessionId(ctx) || sessionId;
+            const isIdle = typeof ctx?.isIdle === "function" ? Boolean(ctx.isIdle()) : !turnActive;
+            pushBridge({
+              hook_event_name: "UIPromptEnd",
+              session_id: sessionId,
+              cwd,
+              kind: typeof event?.kind === "string" ? event.kind : "custom",
+              title: typeof event?.title === "string" ? event.title : undefined,
+              is_idle: isIdle,
+            });
+          });
+
+          pi.on("agent_settled", async (event: any, ctx: any) => {
+            sessionId = resolveSessionId(ctx) || sessionId;
+            turnActive = false;
+            if (event?.aborted) {
+              pushBridge({
+                hook_event_name: "StopCancelled",
+                session_id: sessionId,
+                cwd,
+                prompt: activeTitle,
+                reason: "user_interrupt",
+                last_assistant_message: lastAssistantText,
+              });
+            } else if (lastErrorText) {
+              pushBridge({
+                hook_event_name: "StopFailure",
+                session_id: sessionId,
+                cwd,
+                prompt: activeTitle,
+                error_details: lastErrorText,
+                last_assistant_message: lastAssistantText,
+              });
+            } else {
+              pushBridge({
+                hook_event_name: "Stop",
+                session_id: sessionId,
+                cwd,
+                prompt: activeTitle,
+                last_assistant_message: lastAssistantText,
+              });
+            }
+            lastAssistantText = undefined;
+            lastErrorText = undefined;
+            toolArgsById.clear();
+          });
+
+          pi.on("session_shutdown", async (_event: any, ctx: any) => {
+            sessionId = resolveSessionId(ctx) || sessionId;
+            if (!turnActive) return;
+            turnActive = false;
+            pushBridge({
+              hook_event_name: "StopCancelled",
+              session_id: sessionId,
+              cwd,
+              reason: "shutdown",
+            });
+          });
+        }
+        """
+
+        try extSource.write(toFile: path, atomically: true, encoding: .utf8)
+        return "Pi Agent: installed ~/.pi/agent/extensions/notchflow.ts"
+    }
+
+    public func uninstallIntegration(context: IntegrationInstallContext) throws -> String {
+        let fm = FileManager.default
+        let path = hookConfigPath(in: context.homeDir)
+        if fm.fileExists(atPath: path) {
+            try fm.removeItem(atPath: path)
+        }
+        return "Pi Agent: removed ~/.pi/agent/extensions/notchflow.ts"
     }
 }

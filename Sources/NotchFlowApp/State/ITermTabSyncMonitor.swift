@@ -46,6 +46,22 @@ public final class ITermTabSyncMonitor {
         self.timer = t
 
         let nc = NSWorkspace.shared.notificationCenter
+        let launchObs = nc.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let bundleId = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+            let isTrackedTerminal = TerminalAppKind.from(bundleIdentifier: bundleId) != nil
+            let isTrackedADE = bundleId.map { bid in
+                HostAppKind.allCases.contains(where: { $0.bundleIdentifiers.contains(bid) })
+            } ?? false
+            if isTrackedTerminal || isTrackedADE {
+                Task { @MainActor [weak self] in
+                    self?.triggerReconcile(forceApply: true, refreshWindows: isTrackedTerminal)
+                }
+            }
+        }
         let actObs = nc.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
@@ -64,13 +80,17 @@ public final class ITermTabSyncMonitor {
             queue: .main
         ) { [weak self] note in
             let bundleId = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
-            if TerminalAppKind.from(bundleIdentifier: bundleId) != nil {
+            let isTrackedTerminal = TerminalAppKind.from(bundleIdentifier: bundleId) != nil
+            let isTrackedADE = bundleId.map { bid in
+                HostAppKind.allCases.contains(where: { $0.bundleIdentifiers.contains(bid) })
+            } ?? false
+            if isTrackedTerminal || isTrackedADE {
                 Task { @MainActor [weak self] in
-                    self?.triggerReconcile(forceApply: true, refreshWindows: true)
+                    self?.triggerReconcile(forceApply: true, refreshWindows: isTrackedTerminal)
                 }
             }
         }
-        workspaceObservers = [actObs, termObs]
+        workspaceObservers = [launchObs, actObs, termObs]
     }
 
     public func stop() {
@@ -130,9 +150,12 @@ public final class ITermTabSyncMonitor {
         }
 
         let enabledTerminals = settings.enabledTerminalSet
-        guard !enabledTerminals.isEmpty else { return }
+        let enabledHostApps = settings.enabledHostAppSet
 
-        let fp = TerminalSessionDiscovery.quickTabFingerprint(enabledTerminals: enabledTerminals)
+        let fp = TerminalSessionDiscovery.quickTabFingerprint(
+            enabledTerminals: enabledTerminals,
+            enabledHostApps: enabledHostApps
+        )
         let now = Date()
         let topologyChanged = !stateBox.isSameFingerprint(fp)
         let hasPendingThresholdCommand = stateBox.hasPendingThreshold(at: now)
@@ -162,6 +185,7 @@ public final class ITermTabSyncMonitor {
 
         let tabs = TerminalSessionDiscovery.discoverExistingTabs(
             enabledTerminals: enabledTerminals,
+            enabledHostApps: enabledHostApps,
             windowMetadata: windowMeta
         )
 
@@ -191,7 +215,8 @@ public final class ITermTabSyncMonitor {
                 ? (now.timeIntervalSince(tab.startedAt) >= threshold ? "1" : "0")
                 : "1"
             let winPart = "\(tab.windowId ?? ""):\(tab.windowIndex ?? 0):\(tab.tabIndex ?? 0):\(tab.isInFocusedWindow)"
-            return "\(tab.workflowId)|\(tab.terminalApp.rawValue)|\(tab.brand.rawValue)|\(tab.title)|\(tab.pid)|\(tab.shellPid)|\(tab.isActivelyExecuting)|\(tab.isIdleShell)|\(matureFlag)|\(winPart)|\(signalStamp)"
+            let hostPart = tab.terminalApp?.rawValue ?? tab.hostApp?.groupKey ?? "none"
+            return "\(tab.workflowId)|\(hostPart)|\(tab.brand.rawValue)|\(tab.title)|\(tab.pid)|\(tab.shellPid)|\(tab.isActivelyExecuting)|\(tab.isIdleShell)|\(matureFlag)|\(winPart)|\(signalStamp)"
         }
 
         Task { @MainActor [weak monitor] in
@@ -281,7 +306,7 @@ private final class ScanStateBox: @unchecked Sendable {
 
     private static func ttyKeys(from fp: [String]) -> [String] {
         fp.compactMap { entry in
-            guard !entry.hasPrefix("agent:") else { return nil }
+            guard !entry.hasPrefix("agent:") && !entry.hasPrefix("ade:") else { return nil }
             let parts = entry.split(separator: "|", maxSplits: 2)
             guard parts.count >= 2 else { return nil }
             return "\(parts[0])|\(parts[1])"

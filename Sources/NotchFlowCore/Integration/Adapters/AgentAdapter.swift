@@ -37,6 +37,12 @@ public enum NormalizedHookEvent: Sendable, Equatable {
     case attentionResolved(entryId: String?, action: String, detail: String?, isIdle: Bool)
     /// Marks a tool invocation as completed (`failed: true` for non-zero exit / error / permission denied).
     case toolFinished(id: String?, action: String, detail: String?, failed: Bool)
+    /// Starts or updates a subagent under the parent session workflow.
+    case subagentStarted(id: String, agentType: String, label: String?, prompt: String?)
+    /// Reports a tool/activity update occurring inside a subagent.
+    case subagentActivity(id: String, agentType: String?, label: String?, action: String, detail: String?, status: StepStatus)
+    /// Marks a subagent as completed (succeeded / failed / skipped).
+    case subagentFinished(id: String, agentType: String?, summary: String?, status: StepStatus)
     /// Completes the active turn successfully.
     case turnFinished(summary: String?, promptId: String?)
     /// Completes the active turn as failed.
@@ -104,6 +110,7 @@ public struct AgentTabObservation: Sendable, Equatable {
     public var summary: String?
     public var detail: String?
     public var activities: [ActivityEntry]
+    public var subagents: [SubagentState]
     public var isActivelyExecuting: Bool
     public var liveSignal: HostLiveSignal
     public var startedAt: Date?
@@ -117,6 +124,7 @@ public struct AgentTabObservation: Sendable, Equatable {
         summary: String? = nil,
         detail: String? = nil,
         activities: [ActivityEntry] = [],
+        subagents: [SubagentState] = [],
         isActivelyExecuting: Bool = false,
         liveSignal: HostLiveSignal = .none,
         startedAt: Date? = nil,
@@ -129,6 +137,7 @@ public struct AgentTabObservation: Sendable, Equatable {
         self.summary = summary
         self.detail = detail
         self.activities = activities
+        self.subagents = subagents
         self.isActivelyExecuting = isActivelyExecuting
         self.liveSignal = liveSignal
         self.startedAt = startedAt
@@ -152,6 +161,9 @@ public struct AgentTabObservation: Sendable, Equatable {
         if let recent = hookState.recentActivities, !recent.isEmpty {
             activities = recent
         }
+        if let cachedSubagents = hookState.subagents, !cachedSubagents.isEmpty {
+            subagents = cachedSubagents
+        }
         if let lastStatus = hookState.lastStatus, !hookState.started {
             terminalStatus = lastStatus
         }
@@ -165,7 +177,11 @@ public struct AgentTabObservation: Sendable, Equatable {
             }
         } else if let msg = statusMessage {
             summary = msg
-            detail = hookState.lastDetail ?? hookState.lastAction
+            if let lastAct = hookState.lastAction, !lastAct.isEmpty, lastAct != msg {
+                detail = hookState.lastDetail ?? lastAct
+            } else {
+                detail = (hookState.lastDetail != msg) ? hookState.lastDetail : nil
+            }
         } else if summary == nil, let act = hookState.lastAction, !act.isEmpty {
             summary = act
             detail = hookState.lastDetail
@@ -216,6 +232,32 @@ public extension AgentAdapter {
     }
 }
 
+/// Context injected into `NativeHookInstallable` methods so hook detection, installation,
+/// and uninstallation remain fully testable against isolated temporary directories.
+public struct IntegrationInstallContext: Sendable {
+    public let homeDir: URL
+    public let hookCommandPath: String
+
+    public init(
+        homeDir: URL = FileManager.default.homeDirectoryForCurrentUser,
+        hookCommandPath: String
+    ) {
+        self.homeDir = homeDir
+        self.hookCommandPath = hookCommandPath
+    }
+}
+
+/// Optional capability implemented by `AgentAdapter`s that provide a native CLI hook or extension.
+/// Keeps hook installation templates, verification checks, and cleanup co-located with the adapter's
+/// runtime parser so hook schema and runtime parsing evolve together in one file.
+public protocol NativeHookInstallable: Sendable {
+    var integrationTarget: IntegrationTarget { get }
+    func hookConfigPath(in homeDir: URL) -> String
+    func checkIntegration(context: IntegrationInstallContext) -> IntegrationStatusItem
+    func installIntegration(context: IntegrationInstallContext) throws -> String
+    func uninstallIntegration(context: IntegrationInstallContext) throws -> String
+}
+
 /// Central registry of per-brand adapters. Brands without a dedicated adapter (e.g. `deepseek`, `node`, `go`, `rust`, `terminal`)
 /// cleanly return `nil` and fall back to generic terminal discovery.
 public enum AgentAdapterRegistry {
@@ -229,6 +271,16 @@ public enum AgentAdapterRegistry {
 
     public static func adapter(for brand: BrandKind) -> (any AgentAdapter)? {
         allAdapters.first(where: { $0.brand == brand })
+    }
+
+    public static func hookInstaller(for target: IntegrationTarget) -> (any NativeHookInstallable)? {
+        for adapter in allAdapters {
+            if let installer = adapter as? any NativeHookInstallable,
+               installer.integrationTarget == target {
+                return installer
+            }
+        }
+        return nil
     }
 
     /// Infers which registered adapter brands may be active from kernel `p_comm` values of live

@@ -26,8 +26,8 @@ NotchFlow turns the MacBook Pro physical notch into a quiet, ultra-lightweight (
 
 ## Two Modes
 
-### 1. Live AI CLI & Terminal Mode (`activity`)
-Native lifecycle hooks for **Grok Build CLI**, **Claude Code**, **Pi Agent**, **Antigravity**, and **Codex CLI** — plus multi-terminal tab sync (**iTerm2**, **Terminal**, **Ghostty**, **WezTerm**, **Kitty**, **Warp**), three sync modes (Active Tasks / Mirror All Tabs / AI Agents Only), multi-window grouping with click-to-jump, custom command filters, and recognition for **DeepSeek**, **Node.js**, **Go**, and **Rust**. Tracks real session titles, current tool calls, per-turn elapsed time, and waiting-for-input states.
+### 1. Live AI CLI, ADE & Terminal Mode (`activity`)
+Native lifecycle hooks for **Grok Build CLI**, **Claude Code**, **Pi Agent**, **Antigravity**, and **Codex CLI** — plus native ADE & editor host sync (**Orca**, **Cursor**, **VS Code**, **Windsurf**, **Zed**), multi-terminal tab sync (**iTerm2**, **Terminal**, **Ghostty**, **WezTerm**, **Kitty**, **Warp**), three sync modes (Active Tasks / Mirror All Tabs / AI Agents Only), multi-window & ADE grouping with click-to-jump, overlapping compact status badges, inline subagent tracking, custom command filters, and recognition for **DeepSeek**, **Node.js**, **Go**, and **Rust**. Tracks real session titles, current tool calls, per-turn elapsed time, and waiting-for-input states.
 
 <div align="center">
   <img src="assets/mode-activity.gif" alt="NotchFlow Live AI CLI & Terminal Mode" width="680" />

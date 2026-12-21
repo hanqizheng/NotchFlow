@@ -10,23 +10,60 @@ public struct AntigravityAdapter: AgentAdapter {
     public init() {}
 
     public func normalizeHook(event: [String: Any], context: HookBridgeContext) -> HookNormalizationResult {
+        let rawEvent = ((event["hookEventName"] as? String) ?? (event["hook_event_name"] as? String) ?? "").lowercased()
+        let workspaceRoot = (event["cwd"] as? String)
+            ?? (event["workspacePaths"] as? [String])?.first
+            ?? (event["workspace_roots"] as? [String])?.first
+
         // Subagent conversations set `rootConversationId != conversationId`.
+        // Route their tool/stop lifecycle to the parent `rootConversationId` workflow as a subagent.
         if let rootConv = event["rootConversationId"] as? String,
            let conv = event["conversationId"] as? String,
            !rootConv.isEmpty, !conv.isEmpty, rootConv != conv {
-            return .ignored(stdoutText: defaultStdout)
+            let subType = ((event["subagentType"] as? String) ?? (event["subagent_type"] as? String) ?? "subagent")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            switch rawEvent {
+            case "preinvocation", "pre_invocation":
+                let invocationNum = (event["invocationNum"] as? Int) ?? (event["invocation_num"] as? Int) ?? 0
+                guard invocationNum == 0 else { return .ignored(stdoutText: defaultStdout) }
+                let label = AgentParsingHelpers.extractPromptText(from: event, keys: ["lastUserInput", "prompt"])
+                    .map { AgentParsingHelpers.shortText($0, limit: 40) } ?? subType
+                return HookNormalizationResult(
+                    sessionId: rootConv,
+                    workspaceRoot: workspaceRoot,
+                    event: .subagentStarted(id: conv, agentType: subType, label: label, prompt: nil),
+                    stdoutText: defaultStdout
+                )
+            case "pretooluse", "pre_tool_use", "posttooluse", "post_tool_use":
+                let (_, name, input) = Self.extractNestedToolCall(from: event)
+                let (action, detail) = AgentParsingHelpers.extractRawToolInfo(name: name, input: input, event: event)
+                return HookNormalizationResult(
+                    sessionId: rootConv,
+                    workspaceRoot: workspaceRoot,
+                    event: .subagentActivity(id: conv, agentType: subType, label: nil, action: action, detail: detail, status: .running),
+                    stdoutText: defaultStdout
+                )
+            case "stop", "subagentstop", "subagent_stop":
+                let terminationReason = ((event["terminationReason"] as? String) ?? (event["termination_reason"] as? String))?.uppercased()
+                let status: StepStatus = (terminationReason == "ERROR") ? .failed : (terminationReason == "USER_CANCELED" ? .skipped : .succeeded)
+                let summary = AgentParsingHelpers.extractCompletionSummary(from: event)
+                return HookNormalizationResult(
+                    sessionId: rootConv,
+                    workspaceRoot: workspaceRoot,
+                    event: .subagentFinished(id: conv, agentType: subType, summary: summary, status: status),
+                    stdoutText: defaultStdout
+                )
+            default:
+                return .ignored(stdoutText: defaultStdout)
+            }
         }
         if let sub = (event["subagentType"] as? String) ?? (event["subagent_type"] as? String), !sub.isEmpty {
             return .ignored(stdoutText: defaultStdout)
         }
 
-        let rawEvent = ((event["hookEventName"] as? String) ?? (event["hook_event_name"] as? String) ?? "").lowercased()
         let sessionId = (event["conversationId"] as? String)
             ?? (event["conversation_id"] as? String)
             ?? "default"
-        let workspaceRoot = (event["cwd"] as? String)
-            ?? (event["workspacePaths"] as? [String])?.first
-            ?? (event["workspace_roots"] as? [String])?.first
         let prompt = AgentParsingHelpers.extractPromptText(
             from: event,
             keys: ["lastUserInput", "last_user_input", "prompt", "userPrompt"]
@@ -314,5 +351,106 @@ public struct AntigravityAdapter: AgentAdapter {
             return nil
         }
         return String(data: bytes, encoding: .utf8)
+    }
+}
+
+extension AntigravityAdapter: NativeHookInstallable {
+    public var integrationTarget: IntegrationTarget { .antigravity }
+
+    public func hookConfigPath(in homeDir: URL) -> String {
+        homeDir.appendingPathComponent(".gemini/config/hooks.json").path
+    }
+
+    public func checkIntegration(context: IntegrationInstallContext) -> IntegrationStatusItem {
+        let fm = FileManager.default
+        let cliDir = context.homeDir.appendingPathComponent(".gemini/antigravity-cli").path
+        let appDir = context.homeDir.appendingPathComponent(".gemini/antigravity").path
+        let exe = IntegrationManager.findExecutable(names: ["agy", "antigravity"], homeDir: context.homeDir)
+        let detectedPath = exe
+            ?? (fm.fileExists(atPath: cliDir) ? cliDir : nil)
+            ?? (fm.fileExists(atPath: appDir) ? appDir : nil)
+        let path = hookConfigPath(in: context.homeDir)
+
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let entry = root["notchflow"] as? [String: Any] else {
+            return IntegrationStatusItem(
+                target: .antigravity,
+                detected: detectedPath != nil,
+                installed: false,
+                detail: "Not installed",
+                detectedPath: detectedPath
+            )
+        }
+        let serialized = (try? JSONSerialization.data(withJSONObject: entry))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        let installed = serialized.contains("hook-bridge antigravity")
+            && entry["PreInvocation"] != nil
+            && entry["PreToolUse"] != nil
+            && entry["Stop"] != nil
+        return IntegrationStatusItem(
+            target: .antigravity,
+            detected: detectedPath != nil,
+            installed: installed,
+            detail: installed ? "~/.gemini/config/hooks.json" : "Not installed",
+            detectedPath: detectedPath
+        )
+    }
+
+    public func installIntegration(context: IntegrationInstallContext) throws -> String {
+        let fm = FileManager.default
+        let path = hookConfigPath(in: context.homeDir)
+        let dir = URL(fileURLWithPath: path).deletingLastPathComponent()
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        var root: [String: Any] = [:]
+        if let existing = try? Data(contentsOf: URL(fileURLWithPath: path)),
+           let obj = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] {
+            root = obj
+        }
+
+        let cmdString = "\(context.hookCommandPath) hook-bridge antigravity"
+        let flatHandler: [[String: Any]] = [
+            [
+                "type": "command",
+                "command": cmdString,
+                "timeout": 2
+            ]
+        ]
+        let toolGroup: [[String: Any]] = [
+            [
+                "matcher": "*",
+                "hooks": flatHandler
+            ]
+        ]
+        root["notchflow"] = [
+            "enabled": true,
+            "SessionStart": flatHandler,
+            "PreInvocation": flatHandler,
+            "PreToolUse": toolGroup,
+            "PostToolUse": toolGroup,
+            "Stop": flatHandler
+        ]
+
+        let out = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+        try out.write(to: URL(fileURLWithPath: path), options: .atomic)
+        return "Antigravity CLI: merged hooks into ~/.gemini/config/hooks.json"
+    }
+
+    public func uninstallIntegration(context: IntegrationInstallContext) throws -> String {
+        let fm = FileManager.default
+        let path = hookConfigPath(in: context.homeDir)
+        guard let existing = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              var root = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] else {
+            return "Antigravity CLI: hook not found"
+        }
+        root.removeValue(forKey: "notchflow")
+        if root.isEmpty {
+            try? fm.removeItem(atPath: path)
+        } else {
+            let out = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+            try out.write(to: URL(fileURLWithPath: path), options: .atomic)
+        }
+        return "Antigravity CLI: removed hooks from ~/.gemini/config/hooks.json"
     }
 }

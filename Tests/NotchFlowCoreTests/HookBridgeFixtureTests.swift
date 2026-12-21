@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import XCTest
 @testable import NotchFlowCore
 
@@ -471,7 +472,29 @@ final class HookBridgeFixtureTests: XCTestCase {
             )
         ])
 
-        // Subagent event (rootConversationId != conversationId) is ignored but still emits `{}\n`
+        // Subagent lifecycle (rootConversationId != conversationId) routes cleanly to parent workflow as `.subagent`
+        // without ever stopping or overwriting the parent turn, and still emits `{}\n`.
+        let subStart = try feed(brand: .antigravity, [
+            "hookEventName": "PreInvocation",
+            "invocationNum": 0,
+            "conversationId": "sub-conv-999",
+            "rootConversationId": convId,
+            "subagentType": "explorer",
+            "lastUserInput": "Scan API routes"
+        ])
+        XCTAssertEqual(subStart.stdoutText, "{}\n")
+        XCTAssertEqual(subStart.requests, [
+            .subagent(
+                workflowId: def.id,
+                subagentId: "sub-conv-999",
+                agentType: "explorer",
+                label: "Scan API routes",
+                action: nil,
+                detail: nil,
+                status: .running
+            )
+        ])
+
         let subOut = try feed(brand: .antigravity, [
             "hookEventName": "Stop",
             "conversationId": "sub-conv-999",
@@ -479,7 +502,17 @@ final class HookBridgeFixtureTests: XCTestCase {
             "terminationReason": "COMPLETE"
         ])
         XCTAssertEqual(subOut.stdoutText, "{}\n")
-        XCTAssertTrue(subOut.requests.isEmpty)
+        XCTAssertEqual(subOut.requests, [
+            .subagent(
+                workflowId: def.id,
+                subagentId: "sub-conv-999",
+                agentType: "subagent",
+                label: nil,
+                action: nil,
+                detail: nil,
+                status: .succeeded
+            )
+        ])
 
         // Stop with USER_CANCELED cancels cleanly
         let stopCancel = try feed(brand: .antigravity, [
@@ -579,5 +612,441 @@ final class HookBridgeFixtureTests: XCTestCase {
         XCTAssertEqual(endOut.requests, [
             .cancel(workflowId: def.id, message: "Session ended")
         ])
+    }
+
+    // MARK: - 6. Subagent Lifecycle Fixtures (Claude Code + Grok Build + On-Disk Discovery)
+
+    func testClaudeAndGrokSubagentLifecyclePreservesMainSessionTurn() throws {
+        // 1. Claude Code SubagentStart -> tool activity -> SubagentStop
+        let claudeSid = "claude-sub-session-001"
+        _ = try feed(brand: .claude, [
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": claudeSid,
+            "cwd": "/tmp/NotchFlow",
+            "prompt": "/review"
+        ])
+        let wid = "claude-\(String(claudeSid.prefix(16)))"
+
+        let subStart = try feed(brand: .claude, [
+            "hook_event_name": "SubagentStart",
+            "session_id": claudeSid,
+            "agent_id": "acc03c59",
+            "agent_type": "general-purpose",
+            "description": "/code-review"
+        ])
+        XCTAssertEqual(subStart.requests, [
+            .subagent(
+                workflowId: wid,
+                subagentId: "acc03c59",
+                agentType: "general-purpose",
+                label: "/code-review",
+                action: nil,
+                detail: nil,
+                status: .running
+            )
+        ])
+
+        // Subagent PreToolUse routes to subagent row, never main activityLog
+        let subTool = try feed(brand: .claude, [
+            "hook_event_name": "PreToolUse",
+            "session_id": claudeSid,
+            "agent_id": "acc03c59",
+            "agent_type": "general-purpose",
+            "tool_name": "Bash",
+            "tool_input": ["command": "git diff main"]
+        ])
+        XCTAssertEqual(subTool.requests, [
+            .subagent(
+                workflowId: wid,
+                subagentId: "acc03c59",
+                agentType: "general-purpose",
+                label: nil,
+                action: "Bash",
+                detail: "git diff main",
+                status: .running
+            )
+        ])
+
+        // Subagent Stop event with agent_type must NOT finish the main session
+        let straySubStop = try feed(brand: .claude, [
+            "hook_event_name": "Stop",
+            "session_id": claudeSid,
+            "agent_id": "acc03c59",
+            "agent_type": "general-purpose"
+        ])
+        XCTAssertTrue(straySubStop.requests.isEmpty)
+
+        // SubagentStop completes only the subagent
+        let subDone = try feed(brand: .claude, [
+            "hook_event_name": "SubagentStop",
+            "session_id": claudeSid,
+            "agent_id": "acc03c59",
+            "agent_type": "general-purpose",
+            "last_assistant_message": "Reviewed 4 files, no regressions."
+        ])
+        XCTAssertEqual(subDone.requests, [
+            .subagent(
+                workflowId: wid,
+                subagentId: "acc03c59",
+                agentType: "general-purpose",
+                label: nil,
+                action: "Reviewed 4 files, no regressions.",
+                detail: nil,
+                status: .succeeded
+            )
+        ])
+
+        // Main session state is still started and persisted with subagent state
+        let persisted = HookBridgeProcessor.loadState(
+            for: "claude-\(claudeSid)",
+            brand: .claude,
+            sessionId: claudeSid,
+            in: stateDir
+        )
+        XCTAssertTrue(persisted.started)
+        XCTAssertEqual(persisted.subagents?.count, 1)
+        XCTAssertEqual(persisted.subagents?.first?.status, .succeeded)
+
+        // 2. Grok Build SubagentStart / SubagentStop
+        let grokSid = "grok-sub-parent-01"
+        _ = try feed(brand: .grok, [
+            "hookEventName": "UserPromptSubmit",
+            "sessionId": grokSid,
+            "prompt": "Explore codebase"
+        ])
+        let grokWid = "grok-\(String(grokSid.prefix(16)))"
+        let gStart = try feed(brand: .grok, [
+            "hookEventName": "SubagentStart",
+            "parentConversationId": grokSid,
+            "subagentId": "sub-explore-1",
+            "subagentType": "explore",
+            "task": "Find all IPC handlers"
+        ])
+        XCTAssertEqual(gStart.requests, [
+            .subagent(
+                workflowId: grokWid,
+                subagentId: "sub-explore-1",
+                agentType: "explore",
+                label: "Find all IPC handlers",
+                action: nil,
+                detail: nil,
+                status: .running
+            )
+        ])
+        let gStop = try feed(brand: .grok, [
+            "hookEventName": "SubagentStop",
+            "parentConversationId": grokSid,
+            "subagentId": "sub-explore-1",
+            "subagentType": "explore",
+            "summary": "Found 6 IPC handlers"
+        ])
+        XCTAssertEqual(gStop.requests, [
+            .subagent(
+                workflowId: grokWid,
+                subagentId: "sub-explore-1",
+                agentType: "explore",
+                label: nil,
+                action: "Found 6 IPC handlers",
+                detail: nil,
+                status: .succeeded
+            )
+        ])
+    }
+
+    func testClaudeOnDiskSubagentDiscoveryReadsMetaAndTranscriptTail() throws {
+        let cwd = "/tmp/demo_repo"
+        let sid = "2ab975e9-f4ee-419e-a7b3-9725e3b34d20"
+        let subDir = homeDir.appendingPathComponent(".claude/projects/-tmp-demo-repo/\(sid)/subagents")
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+
+        let metaJSON = """
+        {"agentType":"general-purpose","description":"/code-review","name":"code-review","spawnDepth":1}
+        """
+        try metaJSON.write(
+            to: subDir.appendingPathComponent("agent-acc03c59.meta.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let jsonl = """
+        {"type":"assistant","timestamp":"2026-12-18T09:53:13.904Z","message":{"content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"git status -sb","description":"Check git status"}}]}}
+        """
+        try jsonl.write(
+            to: subDir.appendingPathComponent("agent-acc03c59.jsonl"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let discovered = ClaudeAdapter.loadSubagents(
+            cwd: cwd,
+            sessionId: sid,
+            homeDir: homeDir,
+            sessionIsIdle: false,
+            now: Date()
+        )
+        XCTAssertEqual(discovered.count, 1)
+        XCTAssertEqual(discovered[0].id, "acc03c59")
+        XCTAssertEqual(discovered[0].label, "/code-review")
+        XCTAssertEqual(discovered[0].status, .running)
+        XCTAssertEqual(discovered[0].currentAction, "Bash")
+        XCTAssertEqual(discovered[0].currentDetail, "Check git status")
+    }
+
+    // MARK: - 7. ADE Host App Detection & Multi-Window Grouping (Orca)
+
+    func testOrcaHostAppDetectionGroupingAndReconcilePreservation() throws {
+        // 1. Detect Orca via __CFBundleIdentifier or ORCA_PANE_KEY / workspace path
+        let orcaOut = try feed(
+            brand: .pi,
+            [
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "pi-8650",
+                "cwd": "/Users/demo/.orca/bots/blue-design",
+                "prompt": "Check open worktrees"
+            ],
+            env: ["__CFBundleIdentifier": "com.stablyai.orca"]
+        )
+        guard case .start(let orcaDef) = orcaOut.requests.first else {
+            return XCTFail("Expected .start for Orca Pi session")
+        }
+        XCTAssertEqual(orcaDef.hostApp, .orca)
+
+        // 2. Engine groups Orca separately from terminal windows and preserves headless ADE card on terminal reconcile
+        var engine = WorkflowEngine()
+        _ = engine.start(orcaDef)
+        let termTab = DiscoveredTerminalTab(
+            workflowId: "claude-term-1",
+            tty: "ttys001",
+            pid: 1001,
+            brand: .claude,
+            title: "NotchFlow",
+            subtitle: "NotchFlow",
+            currentAction: "Edit",
+            currentDetail: "CompactIslandView.swift",
+            isActivelyExecuting: true,
+            terminalApp: .iterm2,
+            windowId: "win-1",
+            windowIndex: 1,
+            tabIndex: 1,
+            startedAt: Date()
+        )
+        _ = engine.reconcileDiscoveredTabs([termTab], enabledBrand: { _ in true })
+        XCTAssertEqual(engine.activeWorkflows.count, 2, "Headless Orca session must not be evicted by terminal tab sync")
+
+        let groups = WorkflowState.prioritizedWindowGroups(engine.activeWorkflows)
+        XCTAssertEqual(groups.count, 2)
+        XCTAssertTrue(groups.contains(where: { $0.key == "ade-orca" }))
+        XCTAssertTrue(groups.contains(where: { $0.key == "win-1" }))
+
+        let nextWin = WorkflowState.adjacentWindowWorkflowId(
+            in: engine.activeWorkflows,
+            currentId: "claude-term-1",
+            step: 1
+        )
+        XCTAssertEqual(nextWin, orcaDef.id)
+    }
+
+    func testOrcaSQLiteOpenTabDiscoveryPersistsAcrossRelayRecycleAndReconcile() throws {
+        // 1. Build a synthetic Orca `agent-session-domain.db` with two open tabs:
+        //    - Tab 0: live relay process (PID 59212) with legacy PID-based hook cache `pi-pi-59212.json`
+        //    - Tab 1: recycled/idle relay (no ownerProcess.pid) with stable Pi transcript UUID & cached hook state
+        let orcaDir = tmpRoot.appendingPathComponent("orca")
+        try FileManager.default.createDirectory(at: orcaDir, withIntermediateDirectories: true)
+        let dbURL = orcaDir.appendingPathComponent("agent-session-domain.db")
+
+        let transcriptPath0 = "/tmp/pi-sessions/2026-12-18T09-07-34-984Z_01a28868-1fc8-75e6-9538-2a784beaea04.jsonl"
+        let transcriptPath1 = "/tmp/pi-sessions/2026-12-18T09-09-38-089Z_01a2886a-00a9-7012-b723-f13022e16d14.jsonl"
+
+        // Save legacy PID-based hook state for tab 0 (still running PID 59212)
+        let liveHookState = HookBridgeSessionState(
+            turn: 1,
+            workflowId: "pi-pi-59212",
+            started: false,
+            stepSeq: 1,
+            initialTitle: "我需要学习 orca",
+            lastTurnStartedAt: 1_750_000_000,
+            lastTurnFinishedAt: 1_750_000_029,
+            lastAction: "可以！我们可以由浅入深来学 Orca。",
+            lastStatus: .succeeded,
+            lastMessage: "可以！我们可以由浅入深来学 Orca。",
+            workspaceRoot: "/Users/demo/global_bgc_web",
+            hostApp: .orca
+        )
+        HookBridgeProcessor.saveState(liveHookState, for: "pi-pi-59212", in: stateDir)
+
+        // Save stable UUID hook state for tab 1 (relay already recycled, no live PID)
+        let stableUUID = "01a2886a-00a9-7012-b723-f13022e16d14"
+        let recycledHookState = HookBridgeSessionState(
+            turn: 2,
+            workflowId: "pi-01a2886a-00a9-70",
+            started: true, // stale started=true from before relay exit must settle when PID is absent
+            stepSeq: 3,
+            initialTitle: "重塑 bgc-dev 灵魂",
+            lastTurnStartedAt: 1_750_000_100,
+            lastTurnFinishedAt: nil,
+            lastAction: "read",
+            lastDetail: "SOUL.md",
+            lastStatus: .succeeded,
+            lastMessage: "新版灵魂已就位",
+            workspaceRoot: "/Users/demo/.orca/bots/bgc-dev",
+            hostApp: .orca
+        )
+        HookBridgeProcessor.saveState(recycledHookState, for: "pi-\(stableUUID)", in: stateDir)
+
+        let record0: [String: Any] = [
+            "sessionId": "orca-sess-0",
+            "provider": "pi",
+            "location": [
+                "workspaceId": "ws-uuid::/Users/demo/global_bgc_web",
+                "workspaceKind": "git-worktree"
+            ],
+            "lease": [
+                "ownerProcess": ["pid": 59212]
+            ],
+            "lastTurn": [
+                "state": "settled",
+                "outcome": "success",
+                "at": 1_750_000_029_000.0,
+                "prompt": "我需要学习 orca",
+                "reply": "可以！我们可以由浅入深来学 Orca。"
+            ]
+        ]
+        let record1: [String: Any] = [
+            "sessionId": "orca-sess-1",
+            "provider": "pi",
+            "launchDirectory": "/Users/demo/.orca/bots/bgc-dev",
+            "location": [
+                "workspaceId": "folder:bd7500a9",
+                "workspaceKind": "folder"
+            ],
+            "lastTurn": [
+                "state": "settled",
+                "outcome": "success",
+                "at": 1_750_000_200_000.0,
+                "prompt": "hi 我重新塑造了你的灵魂",
+                "reply": "新版灵魂已就位"
+            ]
+        ]
+
+        try createSyntheticOrcaDB(
+            at: dbURL,
+            rows: [
+                (0, "orca-sess-0", record0, transcriptPath0),
+                (1, "orca-sess-1", record1, transcriptPath1)
+            ]
+        )
+
+        // 2. Discover tabs when PID 59212 is alive -> both tabs are returned with hostApp = .orca
+        let discovered = OrcaSessionDiscovery.discoverTabs(
+            livePids: [59212],
+            homeDir: homeDir,
+            stateDir: stateDir,
+            dbURL: dbURL,
+            now: Date(timeIntervalSince1970: 1_750_000_300)
+        )
+        XCTAssertEqual(discovered.count, 2)
+        XCTAssertEqual(discovered[0].workflowId, "pi-pi-59212")
+        XCTAssertEqual(discovered[0].hostApp, .orca)
+        XCTAssertNil(discovered[0].terminalApp)
+        XCTAssertEqual(discovered[0].title, "我需要学习 orca")
+        XCTAssertEqual(discovered[0].subtitle, "global_bgc_web")
+        XCTAssertFalse(discovered[0].isActivelyExecuting)
+
+        XCTAssertEqual(discovered[1].workflowId, "pi-01a2886a-00a9-70")
+        XCTAssertEqual(discovered[1].hostApp, .orca)
+        XCTAssertEqual(discovered[1].title, "重塑 bgc-dev 灵魂")
+        XCTAssertEqual(discovered[1].subtitle, "bgc-dev")
+        XCTAssertFalse(discovered[1].isActivelyExecuting, "Recycled relay without live PID must settle instead of spinning")
+
+        // 3. Reconcile into WorkflowEngine -> both Orca cards persist under `ade-orca` group
+        var engine = WorkflowEngine()
+        let firstSync = engine.reconcileDiscoveredTabs(discovered, enabledBrand: { _ in true })
+        XCTAssertEqual(firstSync.added, 2)
+        XCTAssertEqual(engine.activeWorkflows.count, 2)
+        XCTAssertTrue(engine.activeWorkflows.allSatisfy { $0.hostApp == .orca && $0.windowGroupKey == "ade-orca" })
+
+        // 4. Closing Tab 1 inside Orca removes only Tab 1 on next reconcile while Tab 0 persists
+        let afterClose = engine.reconcileDiscoveredTabs(
+            [discovered[0]],
+            enabledBrand: { _ in true },
+            authoritativeHosts: HostAppAdapterRegistry.authoritativeHosts
+        )
+        XCTAssertEqual(afterClose.removed, 1)
+        XCTAssertEqual(engine.activeWorkflows.map(\.id), ["pi-pi-59212"])
+
+        // 5. Quitting Orca yields 0 Orca tabs -> authoritative host reconciliation removes all Orca tabs,
+        //    while non-authoritative ADE cards (e.g. Cursor IPC-only) remain preserved.
+        _ = engine.start(WorkflowDefinition(
+            id: "claude-cursor-ipc",
+            title: "Cursor Chat",
+            brand: .claude,
+            mode: .activity,
+            hostApp: .cursor
+        ))
+        let afterOrcaQuit = engine.reconcileDiscoveredTabs(
+            [],
+            enabledBrand: { _ in true },
+            authoritativeHosts: HostAppAdapterRegistry.authoritativeHosts
+        )
+        XCTAssertEqual(afterOrcaQuit.removed, 1)
+        XCTAssertEqual(engine.activeWorkflows.map(\.id), ["claude-cursor-ipc"])
+
+        // 6. OrcaHostAdapter tracks GUI `Orca` process as lifecycle anchor (ignoring lingering `Orca Agents` daemon alone)
+        let adapter = OrcaHostAdapter()
+        let daemonOnly = [HostProcessSnapshot(pid: 60033, ppid: 1, comm: "Orca Agents")]
+        let guiAndDaemon = daemonOnly + [HostProcessSnapshot(pid: 59043, ppid: 1, comm: "Orca")]
+        XCTAssertFalse(adapter.isHostRunning(in: daemonOnly))
+        XCTAssertTrue(adapter.isHostRunning(in: guiAndDaemon))
+        XCTAssertEqual(adapter.hostWatchPids(in: guiAndDaemon), [59043])
+        XCTAssertTrue(HostAppAdapterRegistry.authoritativeHosts.contains(.orca))
+    }
+
+    private func createSyntheticOrcaDB(
+        at url: URL,
+        rows: [(position: Int, sessionId: String, record: [String: Any], nativeId: String)]
+    ) throws {
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+
+        let schema = """
+        CREATE TABLE agent_session_tabs (
+          tab_id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          position INTEGER NOT NULL
+        );
+        CREATE TABLE agent_session_records (
+          session_id TEXT PRIMARY KEY,
+          record_json TEXT NOT NULL,
+          adopted_native_id TEXT
+        );
+        """
+        XCTAssertEqual(sqlite3_exec(db, schema, nil, nil, nil), SQLITE_OK)
+
+        for row in rows {
+            let jsonData = try JSONSerialization.data(withJSONObject: row.record)
+            let jsonStr = String(data: jsonData, encoding: .utf8)!
+
+            var tabStmt: OpaquePointer?
+            XCTAssertEqual(
+                sqlite3_prepare_v2(db, "INSERT INTO agent_session_tabs (tab_id, session_id, position) VALUES (?, ?, ?);", -1, &tabStmt, nil),
+                SQLITE_OK
+            )
+            sqlite3_bind_text(tabStmt, 1, "tab-\(row.sessionId)", -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            sqlite3_bind_text(tabStmt, 2, row.sessionId, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            sqlite3_bind_int(tabStmt, 3, Int32(row.position))
+            XCTAssertEqual(sqlite3_step(tabStmt), SQLITE_DONE)
+            sqlite3_finalize(tabStmt)
+
+            var recStmt: OpaquePointer?
+            XCTAssertEqual(
+                sqlite3_prepare_v2(db, "INSERT INTO agent_session_records (session_id, record_json, adopted_native_id) VALUES (?, ?, ?);", -1, &recStmt, nil),
+                SQLITE_OK
+            )
+            sqlite3_bind_text(recStmt, 1, row.sessionId, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            sqlite3_bind_text(recStmt, 2, jsonStr, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            sqlite3_bind_text(recStmt, 3, row.nativeId, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            XCTAssertEqual(sqlite3_step(recStmt), SQLITE_DONE)
+            sqlite3_finalize(recStmt)
+        }
     }
 }

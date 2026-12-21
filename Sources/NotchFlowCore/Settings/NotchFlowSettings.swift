@@ -207,6 +207,7 @@ public struct NotchFlowSettings: Codable, Equatable, Sendable {
     public var multiWindowPolicy: MultiWindowPolicy
     public var enableWindowAutomation: Bool
     public var enabledTerminals: [String: Bool]
+    public var enabledHostApps: [String: Bool]
     public var terminalDurationThresholdSeconds: Int
     public var agentDurationThresholdSeconds: Int
     public var ignoredCommands: [String]
@@ -226,6 +227,10 @@ public struct NotchFlowSettings: Codable, Equatable, Sendable {
         TerminalAppKind.kitty.rawValue: true,
         TerminalAppKind.warp.rawValue: true
     ]
+
+    public static let defaultEnabledHostApps: [String: Bool] = Dictionary(
+        uniqueKeysWithValues: HostAppKind.allCases.map { ($0.rawValue, true) }
+    )
 
     public static let defaultEnabledBrands: [String: Bool] = [
         BrandKind.claude.rawValue: true,
@@ -263,6 +268,7 @@ public struct NotchFlowSettings: Codable, Equatable, Sendable {
         multiWindowPolicy: MultiWindowPolicy = .flattenAll,
         enableWindowAutomation: Bool = false,
         enabledTerminals: [String: Bool] = defaultEnabledTerminals,
+        enabledHostApps: [String: Bool] = defaultEnabledHostApps,
         terminalDurationThresholdSeconds: Int = 3,
         agentDurationThresholdSeconds: Int = 1,
         ignoredCommands: [String] = defaultIgnoredCommands,
@@ -290,6 +296,7 @@ public struct NotchFlowSettings: Codable, Equatable, Sendable {
         self.multiWindowPolicy = multiWindowPolicy
         self.enableWindowAutomation = enableWindowAutomation
         self.enabledTerminals = enabledTerminals
+        self.enabledHostApps = enabledHostApps
         self.terminalDurationThresholdSeconds = terminalDurationThresholdSeconds
         self.agentDurationThresholdSeconds = agentDurationThresholdSeconds
         self.ignoredCommands = ignoredCommands
@@ -302,7 +309,7 @@ public struct NotchFlowSettings: Codable, Equatable, Sendable {
         case retainCompletedWorkflows, defaultAutoDismissSeconds, autoFocusRunningWorkflow
         case hoverToExpand, hoverExpandDelayMs, maxHistoryCount
         case terminalTrackingEnabled, autoConnectNativeHooks, syncExistingTerminalTabsOnLaunch
-        case terminalSyncMode, multiWindowPolicy, enableWindowAutomation, enabledTerminals
+        case terminalSyncMode, multiWindowPolicy, enableWindowAutomation, enabledTerminals, enabledHostApps
         case terminalDurationThresholdSeconds, agentDurationThresholdSeconds, ignoredCommands, enabledBrands
     }
 
@@ -330,6 +337,7 @@ public struct NotchFlowSettings: Codable, Equatable, Sendable {
         self.multiWindowPolicy = try c.decodeIfPresent(MultiWindowPolicy.self, forKey: .multiWindowPolicy) ?? .flattenAll
         self.enableWindowAutomation = try c.decodeIfPresent(Bool.self, forKey: .enableWindowAutomation) ?? false
         self.enabledTerminals = try c.decodeIfPresent([String: Bool].self, forKey: .enabledTerminals) ?? Self.defaultEnabledTerminals
+        self.enabledHostApps = try c.decodeIfPresent([String: Bool].self, forKey: .enabledHostApps) ?? Self.defaultEnabledHostApps
         self.terminalDurationThresholdSeconds = try c.decodeIfPresent(Int.self, forKey: .terminalDurationThresholdSeconds) ?? 3
         self.agentDurationThresholdSeconds = try c.decodeIfPresent(Int.self, forKey: .agentDurationThresholdSeconds) ?? 1
         self.ignoredCommands = try c.decodeIfPresent([String].self, forKey: .ignoredCommands) ?? Self.defaultIgnoredCommands
@@ -354,6 +362,18 @@ public struct NotchFlowSettings: Codable, Equatable, Sendable {
 
     public var enabledTerminalSet: Set<TerminalAppKind> {
         Set(TerminalAppKind.allCases.filter { isTerminalEnabled($0) })
+    }
+
+    public func isHostAppEnabled(_ hostApp: HostAppKind) -> Bool {
+        enabledHostApps[hostApp.rawValue] ?? (Self.defaultEnabledHostApps[hostApp.rawValue] ?? true)
+    }
+
+    public mutating func setHostApp(_ hostApp: HostAppKind, enabled: Bool) {
+        enabledHostApps[hostApp.rawValue] = enabled
+    }
+
+    public var enabledHostAppSet: Set<HostAppKind> {
+        Set(HostAppKind.allCases.filter { isHostAppEnabled($0) })
     }
 
     /// Checks whether a command matches any user-configured ignore rule (prefix or exact executable).

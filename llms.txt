@@ -1,6 +1,6 @@
 # NotchFlow — Agent & CLI Quick Install Guide (llms.txt)
 
-> NotchFlow is a native macOS Dynamic Island anchored to the MacBook Pro notch for live AI Coding CLI & multi-terminal tracking (Grok Build, Claude Code, Pi Agent, iTerm2, Terminal, Ghostty, WezTerm, Kitty, Warp) and structured multi-step workflow progress via local Unix Domain Socket IPC.
+> NotchFlow is a native macOS Dynamic Island anchored to the MacBook Pro notch for live AI Coding CLI, ADE host & multi-terminal tracking (Grok Build, Claude Code, Pi Agent, Antigravity, Codex, Orca, Cursor, VS Code, Windsurf, Zed, iTerm2, Terminal, Ghostty, WezTerm, Kitty, Warp) and structured multi-step workflow progress via local Unix Domain Socket IPC.
 
 ## Requirements
 - macOS 14.0+ (Apple Silicon `arm64` for prebuilt DMG; source build requires Xcode 16+ / Swift 6)
@@ -32,12 +32,13 @@ notchflow integrate uninstall <target>       # Cleanly remove hook without touch
 ```
 
 ### What `notchflow setup` configures (non-destructively)
-- **Grok Build CLI**: `~/.grok/hooks/notchflow.json` (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Notification`, `PermissionDenied`, `Stop`, `StopFailure`, `StopCancelled`)
-- **Claude Code**: merges hook entries into `~/.claude/settings.json` (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionRequest`, `Notification`, `Stop`, `StopFailure`)
-- **Pi Agent**: writes `~/.pi/agent/extensions/notchflow.ts` (`input`, `tool_execution_start`, `tool_execution_end`, `message_end`, `ui_prompt_start`, `ui_prompt_end`, `agent_settled`, `session_shutdown`)
+- **Grok Build CLI**: `~/.grok/hooks/notchflow.json` (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Notification`, `PermissionDenied`, `SubagentStart`, `SubagentStop`, `Stop`, `StopFailure`, `StopCancelled`)
+- **Claude Code**: merges hook entries into `~/.claude/settings.json` (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionRequest`, `Notification`, `SubagentStart`, `SubagentStop`, `Stop`, `StopFailure`)
+- **Pi Agent**: writes `~/.pi/agent/extensions/notchflow.ts` (`session_start`, `input`, `tool_execution_start`, `tool_execution_end`, `message_end`, `ui_prompt_start`, `ui_prompt_end`, `agent_settled`, `session_shutdown`, using stable `sessionManager.getSessionId()`)
 - **Antigravity CLI**: merges the `notchflow` entry into `~/.gemini/config/hooks.json` (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`)
 - **Codex CLI**: merges hook entries into `~/.codex/hooks.json` (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `Stop`, `Interrupt`, `SessionEnd`)
 - **Multi-Terminal Zsh**: appends a guarded `eval "$(notchflow shell-hook zsh ...)"` block to `~/.zshrc` scoped to enabled terminals and user-configured command filters
+- **ADE & Editor Hosts**: automatically discovers native sessions from **Orca** (`~/Library/Application Support/orca/agent-session-domain.db`) and groups hook events from **Cursor**, **VS Code**, **Windsurf**, and **Zed** (all individually toggleable in Settings → Sources & Sync)
 
 ## 4. Push Structured Workflows from Any Script or Agent
 Socket path: `~/Library/Caches/NotchFlow/ipc.sock` (override via `NOTCHFLOW_SOCKET` or `--socket`).
