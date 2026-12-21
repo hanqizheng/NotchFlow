@@ -21,16 +21,6 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         }
     }
 
-    var iconColor: Color {
-        switch self {
-        case .sourcesSync: return Color(red: 0.92, green: 0.34, blue: 0.32)
-        case .agentsHooks: return Color(red: 0.24, green: 0.62, blue: 0.98)
-        case .filters: return Color(red: 0.94, green: 0.60, blue: 0.22)
-        case .shortcuts: return Color(red: 0.56, green: 0.44, blue: 0.96)
-        case .general: return Color(red: 0.48, green: 0.52, blue: 0.58)
-        }
-    }
-
     func title(lang: AppLanguage) -> String {
         switch self {
         case .sourcesSync: return L10n.sectionSourcesSync(lang)
@@ -256,11 +246,11 @@ struct SettingsRootView: View {
             HStack(spacing: 10) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(section.iconColor)
+                        .fill(Color.white.opacity(isSelected ? 0.14 : 0.08))
                         .frame(width: 22, height: 22)
                     Image(systemName: section.iconName)
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(isSelected ? .white : .white.opacity(0.75))
                 }
 
                 Text(section.title(lang: lang))
@@ -353,7 +343,6 @@ struct SettingsRootView: View {
             SettingsCardGroup {
                 SettingsRow(
                     icon: "macwindow.on.rectangle",
-                    iconBg: Color(red: 0.92, green: 0.34, blue: 0.32),
                     title: L10n.terminalTrackingTitle(lang),
                     subtitle: L10n.terminalTrackingDesc(lang)
                 ) {
@@ -367,7 +356,6 @@ struct SettingsRootView: View {
 
                 SettingsRow(
                     icon: "arrow.triangle.2.circlepath",
-                    iconBg: Color(red: 0.22, green: 0.72, blue: 0.62),
                     title: L10n.syncTabsOnLaunchTitle(lang),
                     subtitle: L10n.syncTabsOnLaunchDesc(lang)
                 ) {
@@ -412,7 +400,6 @@ struct SettingsRootView: View {
             SettingsCardGroup {
                 SettingsRow(
                     icon: "macwindow.on.rectangle",
-                    iconBg: Color(red: 0.42, green: 0.56, blue: 0.96),
                     title: L10n.windowAutomationTitle(lang),
                     subtitle: L10n.windowAutomationDesc(lang)
                 ) {
@@ -575,7 +562,6 @@ struct SettingsRootView: View {
             SettingsCardGroup {
                 SettingsRow(
                     icon: "wand.and.stars",
-                    iconBg: Color(red: 0.36, green: 0.56, blue: 0.98),
                     title: L10n.autoConnectHooksTitle(lang),
                     subtitle: L10n.autoConnectHooksDesc(lang)
                 ) {
@@ -617,7 +603,6 @@ struct SettingsRootView: View {
             SettingsCardGroup {
                 SettingsRow(
                     icon: "bolt.horizontal.circle.fill",
-                    iconBg: Color(red: 0.16, green: 0.70, blue: 0.90),
                     title: L10n.socketStatusTitle(lang),
                     subtitle: NotchFlowIPC.defaultSocketPath
                 ) {
@@ -642,7 +627,6 @@ struct SettingsRootView: View {
 
                 SettingsRow(
                     icon: "terminal",
-                    iconBg: Color(red: 0.40, green: 0.46, blue: 0.56),
                     title: L10n.cliBinaryTitle(lang),
                     subtitle: IntegrationManager.cliLinkPath
                 ) {
@@ -794,7 +778,6 @@ struct SettingsRootView: View {
             SettingsCardGroup {
                 SettingsRow(
                     icon: "stopwatch.fill",
-                    iconBg: Color(red: 0.36, green: 0.68, blue: 0.34),
                     title: L10n.terminalThresholdTitle(lang),
                     subtitle: L10n.terminalThresholdDesc(lang)
                 ) {
@@ -811,7 +794,6 @@ struct SettingsRootView: View {
 
                 SettingsRow(
                     icon: "sparkles",
-                    iconBg: Color(red: 0.54, green: 0.44, blue: 0.96),
                     title: L10n.agentThresholdTitle(lang),
                     subtitle: L10n.agentThresholdDesc(lang)
                 ) {
@@ -935,7 +917,6 @@ struct SettingsRootView: View {
             SettingsCardGroup {
                 SettingsRow(
                     icon: "command",
-                    iconBg: Color(red: 0.56, green: 0.44, blue: 0.96),
                     title: L10n.globalShortcutTitle(lang),
                     subtitle: L10n.globalShortcutDesc(lang)
                 ) {
@@ -955,7 +936,6 @@ struct SettingsRootView: View {
 
                 SettingsRow(
                     icon: "arrow.up.left.and.arrow.down.right",
-                    iconBg: Color(red: 0.24, green: 0.66, blue: 0.98),
                     title: L10n.expandShortcutTitle(lang),
                     subtitle: L10n.expandShortcutDesc(lang)
                 ) {
@@ -975,7 +955,6 @@ struct SettingsRootView: View {
 
                 SettingsRow(
                     icon: "arrow.up.forward.app.fill",
-                    iconBg: Color(red: 0.28, green: 0.78, blue: 0.54),
                     title: L10n.jumpShortcutTitle(lang),
                     subtitle: L10n.jumpShortcutDesc(lang)
                 ) {
@@ -995,7 +974,6 @@ struct SettingsRootView: View {
 
                 SettingsRow(
                     icon: "rectangle.stack",
-                    iconBg: Color(red: 0.92, green: 0.56, blue: 0.22),
                     title: L10n.switchTabShortcutTitle(lang),
                     subtitle: L10n.switchTabShortcutDesc(lang)
                 ) {
@@ -1019,7 +997,6 @@ struct SettingsRootView: View {
 
                 SettingsRow(
                     icon: "macwindow.on.rectangle",
-                    iconBg: Color(red: 0.42, green: 0.56, blue: 0.96),
                     title: L10n.switchWindowShortcutTitle(lang),
                     subtitle: L10n.switchWindowShortcutDesc(lang)
                 ) {
@@ -1051,7 +1028,6 @@ struct SettingsRootView: View {
             SettingsCardGroup {
                 SettingsRow(
                     icon: "power.circle.fill",
-                    iconBg: Color(red: 0.24, green: 0.74, blue: 0.44),
                     title: L10n.launchAtLoginTitle(lang),
                     subtitle: launchAtLoginSubtitle
                 ) {
@@ -1098,7 +1074,6 @@ struct SettingsRootView: View {
 
                 SettingsRow(
                     icon: "macwindow.on.rectangle",
-                    iconBg: Color(red: 0.20, green: 0.62, blue: 0.96),
                     title: L10n.islandDisplayTitle(lang),
                     subtitle: L10n.islandDisplayDesc(lang)
                 ) {
@@ -1114,7 +1089,6 @@ struct SettingsRootView: View {
             SettingsCardGroup {
                 SettingsRow(
                     icon: "arrow.triangle.swap",
-                    iconBg: Color(red: 0.16, green: 0.72, blue: 0.90),
                     title: L10n.autoFocusTitle(lang),
                     subtitle: L10n.autoFocusDesc(lang)
                 ) {
@@ -1128,7 +1102,6 @@ struct SettingsRootView: View {
 
                 SettingsRow(
                     icon: "cursorarrow.motionlines",
-                    iconBg: Color(red: 0.92, green: 0.56, blue: 0.22),
                     title: L10n.hoverExpandTitle(lang),
                     subtitle: L10n.hoverExpandDesc(lang)
                 ) {
@@ -1143,7 +1116,6 @@ struct SettingsRootView: View {
 
                     SettingsRow(
                         icon: "timer",
-                        iconBg: Color(red: 0.48, green: 0.52, blue: 0.58),
                         title: L10n.hoverDelayTitle(lang),
                         subtitle: "\(settingsStore.hoverExpandDelayMs) ms"
                     ) {
@@ -1170,7 +1142,6 @@ struct SettingsRootView: View {
 
                 SettingsRow(
                     icon: "pin.fill",
-                    iconBg: Color(red: 0.94, green: 0.64, blue: 0.22),
                     title: L10n.retainCompletedTitle(lang),
                     subtitle: L10n.retainCompletedDesc(lang)
                 ) {
@@ -1185,7 +1156,6 @@ struct SettingsRootView: View {
 
                     SettingsRow(
                         icon: "hourglass",
-                        iconBg: Color(red: 0.58, green: 0.46, blue: 0.94),
                         title: L10n.autoDismissDelayTitle(lang),
                         subtitle: "\(Int(settingsStore.defaultAutoDismissSeconds))s"
                     ) {
@@ -1203,7 +1173,6 @@ struct SettingsRootView: View {
 
                 SettingsRow(
                     icon: "clock.arrow.circlepath",
-                    iconBg: Color(red: 0.34, green: 0.72, blue: 0.88),
                     title: L10n.historyLimitTitle(lang),
                     subtitle: "\(settingsStore.maxHistoryCount)"
                 ) {
@@ -1236,11 +1205,11 @@ struct SettingsRootView: View {
         case .iterm2Zsh:
             ZStack {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color(red: 0.18, green: 0.62, blue: 0.92))
+                    .fill(Color.white.opacity(0.08))
                     .frame(width: 24, height: 24)
                 Image(systemName: "terminal.fill")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.white.opacity(0.85))
             }
         case .grok:
             PureBrandLogoView(brand: .grok, size: 24)
@@ -1427,7 +1396,6 @@ private struct SelectableOptionRow: View {
 
 private struct SettingsRow<Accessory: View>: View {
     let icon: String
-    let iconBg: Color
     let title: String
     let subtitle: String
     @ViewBuilder let accessory: () -> Accessory
@@ -1436,11 +1404,11 @@ private struct SettingsRow<Accessory: View>: View {
         HStack(spacing: 12) {
             ZStack {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(iconBg)
+                    .fill(Color.white.opacity(0.08))
                     .frame(width: 24, height: 24)
                 Image(systemName: icon)
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.white.opacity(0.85))
             }
 
             VStack(alignment: .leading, spacing: 2) {
