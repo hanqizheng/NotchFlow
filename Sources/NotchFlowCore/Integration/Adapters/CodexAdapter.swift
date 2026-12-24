@@ -10,14 +10,14 @@ public struct CodexAdapter: AgentAdapter {
         let sessionId = (event["thread_id"] as? String)
             ?? (event["session_id"] as? String)
             ?? "default"
-        let turnId = (event["turn_id"] as? String) ?? (event["turnId"] as? String)
+        let turnId = AgentParsingHelpers.promptId(in: event)
         let cwd = event["cwd"] as? String
         let prompt = AgentParsingHelpers.extractPromptText(from: event, keys: ["prompt", "user_prompt"])
 
         if rawEvent == "subagentstart" || rawEvent == "subagent_start" {
-            let subType = ((event["agent_type"] as? String) ?? (event["subagent_type"] as? String) ?? "subagent")
+            let subType = ((event["agent_type"] as? String) ?? (event["subagent_type"] as? String) ?? (event["subagentType"] as? String) ?? "subagent")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let subId = ((event["agent_id"] as? String) ?? (event["subagent_id"] as? String) ?? subType)
+            let subId = ((event["agent_id"] as? String) ?? (event["subagent_id"] as? String) ?? (event["subagentId"] as? String) ?? subType)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let rawLabel = (event["description"] as? String) ?? (event["task"] as? String) ?? subType
             return HookNormalizationResult(
@@ -27,9 +27,9 @@ public struct CodexAdapter: AgentAdapter {
             )
         }
         if rawEvent == "subagentstop" || rawEvent == "subagent_stop" || rawEvent == "subagentend" || rawEvent == "subagent_end" {
-            let subType = ((event["agent_type"] as? String) ?? (event["subagent_type"] as? String))?
+            let subType = ((event["agent_type"] as? String) ?? (event["subagent_type"] as? String) ?? (event["subagentType"] as? String))?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let subId = ((event["agent_id"] as? String) ?? (event["subagent_id"] as? String) ?? subType ?? "subagent")
+            let subId = ((event["agent_id"] as? String) ?? (event["subagent_id"] as? String) ?? (event["subagentId"] as? String) ?? subType ?? "subagent")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             return HookNormalizationResult(
                 sessionId: sessionId,
@@ -37,10 +37,10 @@ public struct CodexAdapter: AgentAdapter {
                 event: .subagentFinished(id: subId, agentType: subType, summary: AgentParsingHelpers.extractCompletionSummary(from: event), status: .succeeded)
             )
         }
-        if let subTypeRaw = (event["agent_type"] as? String) ?? (event["subagent_type"] as? String),
+        if let subTypeRaw = (event["agent_type"] as? String) ?? (event["subagent_type"] as? String) ?? (event["subagentType"] as? String),
            !subTypeRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let subType = subTypeRaw.trimmingCharacters(in: .whitespacesAndNewlines)
-            let subId = ((event["agent_id"] as? String) ?? (event["subagent_id"] as? String) ?? subType)
+            let subId = ((event["agent_id"] as? String) ?? (event["subagent_id"] as? String) ?? (event["subagentId"] as? String) ?? subType)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             switch rawEvent {
             case "pretooluse", "pre_tool_use", "posttooluse", "post_tool_use":
@@ -137,23 +137,21 @@ public struct CodexAdapter: AgentAdapter {
         case "sessionend", "session_end":
             normalized = .turnCancelled(
                 message: AgentParsingHelpers.formatCancellationMessage(from: event) ?? "Session ended",
-                promptId: nil
+                promptId: turnId
             )
 
         default:
             normalized = .ignore
         }
 
-        return HookNormalizationResult(sessionId: sessionId, workspaceRoot: cwd, event: normalized)
+        return HookNormalizationResult(sessionId: sessionId, workspaceRoot: cwd, event: normalized, promptId: turnId)
     }
 
     public func observeTab(context: AgentProcessObservationContext) -> AgentTabObservation {
         var obs = AgentTabObservation()
         if let match = AgentParsingHelpers.findMatchingHookSessionState(
             brand: .codex,
-            cwd: context.cwd,
-            processStartTime: context.startTime,
-            in: context.stateDir
+            context: context
         ) {
             obs.workflowId = match.state.workflowId
             obs.applyHookState(match.state, now: context.now)
@@ -168,6 +166,11 @@ extension CodexAdapter: NativeHookInstallable {
     public func hookConfigPath(in homeDir: URL) -> String {
         homeDir.appendingPathComponent(".codex/hooks.json").path
     }
+
+    private static let requiredEvents = [
+        "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest",
+        "Stop", "Interrupt", "SessionEnd"
+    ]
 
     public func checkIntegration(context: IntegrationInstallContext) -> IntegrationStatusItem {
         let fm = FileManager.default
@@ -193,14 +196,9 @@ extension CodexAdapter: NativeHookInstallable {
                 detectedPath: detectedPath
             )
         }
-        let serialized = (try? JSONSerialization.data(withJSONObject: hooks))
-            .flatMap { String(data: $0, encoding: .utf8) } ?? ""
-        let installed = serialized.contains("hook-bridge codex")
-            && hooks["UserPromptSubmit"] != nil
-            && hooks["PreToolUse"] != nil
-            && hooks["PermissionRequest"] != nil
-            && hooks["Stop"] != nil
-            && hooks["Interrupt"] != nil
+        let installed = IntegrationManager.hasCommandHooks(
+            hooks, events: Self.requiredEvents, command: "\(context.hookCommandPath) hook-bridge codex"
+        )
         return IntegrationStatusItem(
             target: .codex,
             detected: detectedPath != nil,
@@ -214,15 +212,7 @@ extension CodexAdapter: NativeHookInstallable {
         let path = hookConfigPath(in: context.homeDir)
         try IntegrationManager.mergeCommandHooks(
             filePath: path,
-            events: [
-                "UserPromptSubmit",
-                "PreToolUse",
-                "PostToolUse",
-                "PermissionRequest",
-                "Stop",
-                "Interrupt",
-                "SessionEnd"
-            ],
+            events: Self.requiredEvents,
             commandString: "\(context.hookCommandPath) hook-bridge codex",
             matchToken: "hook-bridge codex"
         )

@@ -235,6 +235,10 @@ public struct IPCResponse: Codable, Sendable, Equatable {
         IPCResponse(ok: true, protocolVersion: NotchFlowIPC.protocolVersion, activeCount: activeCount)
     }
 
+    public static func unknownWorkflow(_ id: String) -> IPCResponse {
+        .failure("Unknown workflowId '\(id)'")
+    }
+
     public static func failure(_ message: String) -> IPCResponse {
         IPCResponse(ok: false, error: message, protocolVersion: NotchFlowIPC.protocolVersion)
     }

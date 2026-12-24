@@ -20,7 +20,13 @@
 
 When you run AI coding agents or long builds across multiple terminal tabs, switching back just to check *"is it still running, finished, or waiting for my approval?"* breaks focus.
 
-NotchFlow turns the MacBook Pro physical notch into a quiet, ultra-lightweight (`0.0%–0.4%` CPU) ambient status bar. It stays compact until you hover, click, or press **`⌥⇧E`**, surfaces prompts that need your decision, prioritizes running tabs first, navigates tabs/windows (`⌥⇧←/→`, `⇧⌘←/→`) and jumps straight to the active terminal tab (`⌥⇧J`), and hides instantly with **`⌥⇧N`**.
+When a permission request, question or confirmation stays open for one second, the notch briefly expands without taking focus. Related alerts within three seconds share a preview. Hover to keep it open. After five seconds the preview folds away, but the request remains in the queue until the agent resumes, finishes or cancels. Unseen requests can remind you once more after a minute. New agent and structured workflow failures get a separate three-second preview.
+
+- **⌥⇧K** cycles through pending requests, starting with the oldest.
+- **⌥⇧J** goes to the previewed or selected task. **⌥⇧E** expands or collapses the island. You can also open the queue from the menu bar.
+- **⌥⇧←/→** and **⇧⌘←/→** switch tasks and windows. **⌥⇧N** hides or shows the island.
+
+Open **Settings → Alerts & Privacy** to choose which events interrupt you. Automatic previews hide task text by default. The queue and task details can show sensitive information. For iTerm2 and Apple Terminal, enable **Window Automation** and allow macOS access to jump to the exact session and suppress alerts from its verified foreground tab. If the session cannot be identified, alerts stay enabled and navigation falls back to the host app or task details.
 
 ---
 
@@ -52,6 +58,14 @@ Downloads the latest verified DMG, installs `/Applications/NotchFlow.app`, links
 curl -fsSL https://raw.githubusercontent.com/hanqizheng/NotchFlow/main/scripts/install.sh | bash
 ```
 
+The installer requires a matching SHA-256 file and checks the staged app signature before replacement. If replacement or setup fails during an upgrade, the previous app bundle is restored. Resolve any configuration conflict before retrying the installer.
+
+Startup, rescans and `notchflow setup` respect native hooks you disconnected. Reconnect in Settings or run `notchflow integrate install <target>`. `notchflow doctor` checks each required event and its handler.
+
+Open a new shell once after upgrading the Zsh hook. Later duration changes apply to the next tracked command. Explicit `--threshold` and `--agent-threshold` values override the corresponding settings.
+
+If `setup` encounters an unrelated file or link at `~/.local/bin/notchflow`, or a hook configuration it cannot safely update, it stops and leaves that item intact. On a fresh installation, resolve the conflict and rerun `/Applications/NotchFlow.app/Contents/MacOS/notchflow setup`.
+
 ### Let Your AI Agent Install & Wire It Up
 
 Paste this into **Claude Code**, **Grok Build**, **Pi**, or **Codex**:
@@ -79,6 +93,10 @@ notchflow run --title "Release" \
   --step "Build:swift build -c release" \
   --step "Test:swift test"                             # Run any commands as a Structured Workflow
 ```
+
+`notchflow run -- printf '%s\n' "A B"` passes each argument literally. Use `--step`, a workflow file, or an explicit shell for pipes and expansion.
+
+NotchFlow prunes inactive Hook sessions at launch and daily, keeping up to 500 for at most 30 days. Run `notchflow cache prune` to apply those limits now or `notchflow cache clear` to remove all inactive entries. Running and waiting sessions are preserved. Set `NOTCHFLOW_PRIVATE=1` in the agent environment to omit titles, working directories, messages and activity text from future Hook cache writes. Session IDs and state remain on disk.
 
 Full CLI & IPC reference: [`llms.txt`](llms.txt).
 

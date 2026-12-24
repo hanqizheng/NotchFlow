@@ -3,9 +3,21 @@ import Foundation
 public struct ClaudeAdapter: AgentAdapter {
     public let brand: BrandKind = .claude
 
-    public init() {}
+    private static let index = ClaudeSessionIndex()
+    private let snapshot: [pid_t: SessionMeta]?
 
-    internal struct SessionMeta: Decodable {
+    public init() { snapshot = nil }
+    private init(snapshot: [pid_t: SessionMeta]) { self.snapshot = snapshot }
+
+    public func preparedForScan(homeDir: URL) -> any AgentAdapter {
+        ClaudeAdapter(snapshot: Self.index.sessions(homeDir: homeDir))
+    }
+
+    private func sessions(homeDir: URL) -> [pid_t: SessionMeta] {
+        snapshot ?? Self.index.sessions(homeDir: homeDir)
+    }
+
+    internal struct SessionMeta: Decodable, Sendable {
         let pid: pid_t
         let sessionId: String
         let cwd: String?
@@ -56,15 +68,15 @@ public struct ClaudeAdapter: AgentAdapter {
             sessionId = rawSessionId
         }
 
-        let promptId = (event["prompt_id"] as? String) ?? (event["promptId"] as? String)
+        let promptId = AgentParsingHelpers.promptId(in: event)
         let cwd = event["cwd"] as? String
         let prompt = AgentParsingHelpers.extractPromptText(from: event, keys: ["prompt", "user_prompt"])
 
         // Explicit SubagentStart / SubagentStop lifecycle events
         if rawEvent == "subagentstart" || rawEvent == "subagent_start" {
-            let subType = ((event["agent_type"] as? String) ?? (event["subagent_type"] as? String) ?? "subagent")
+            let subType = ((event["agent_type"] as? String) ?? (event["subagent_type"] as? String) ?? (event["subagentType"] as? String) ?? "subagent")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let subId = ((event["agent_id"] as? String) ?? (event["subagent_id"] as? String) ?? subType)
+            let subId = ((event["agent_id"] as? String) ?? (event["subagent_id"] as? String) ?? (event["subagentId"] as? String) ?? subType)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let rawLabel = (event["description"] as? String)
                 ?? (event["name"] as? String)
@@ -78,9 +90,9 @@ public struct ClaudeAdapter: AgentAdapter {
             )
         }
         if rawEvent == "subagentstop" || rawEvent == "subagent_stop" || rawEvent == "subagentend" || rawEvent == "subagent_end" {
-            let subType = ((event["agent_type"] as? String) ?? (event["subagent_type"] as? String))?
+            let subType = ((event["agent_type"] as? String) ?? (event["subagent_type"] as? String) ?? (event["subagentType"] as? String))?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let subId = ((event["agent_id"] as? String) ?? (event["subagent_id"] as? String) ?? subType ?? "subagent")
+            let subId = ((event["agent_id"] as? String) ?? (event["subagent_id"] as? String) ?? (event["subagentId"] as? String) ?? subType ?? "subagent")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let summary = AgentParsingHelpers.extractCompletionSummary(from: event)
             return HookNormalizationResult(
@@ -93,10 +105,10 @@ public struct ClaudeAdapter: AgentAdapter {
         // Subagent-scoped tool/turn events carry agent_type / subagent_type.
         // Never allow subagent Stop/turn events to overwrite main session state;
         // translate subagent tool calls into `.subagentActivity` on the parent session.
-        if let subTypeRaw = (event["agent_type"] as? String) ?? (event["subagent_type"] as? String),
+        if let subTypeRaw = (event["agent_type"] as? String) ?? (event["subagent_type"] as? String) ?? (event["subagentType"] as? String),
            !subTypeRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let subType = subTypeRaw.trimmingCharacters(in: .whitespacesAndNewlines)
-            let subId = ((event["agent_id"] as? String) ?? (event["subagent_id"] as? String) ?? subType)
+            let subId = ((event["agent_id"] as? String) ?? (event["subagent_id"] as? String) ?? (event["subagentId"] as? String) ?? subType)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             switch rawEvent {
             case "pretooluse", "pre_tool_use":
@@ -198,43 +210,31 @@ public struct ClaudeAdapter: AgentAdapter {
             normalized = .ignore
         }
 
-        return HookNormalizationResult(sessionId: sessionId, workspaceRoot: cwd, event: normalized)
+        return HookNormalizationResult(sessionId: sessionId, workspaceRoot: cwd, event: normalized, promptId: promptId)
     }
 
     public func resolveNativeSessionTitle(sessionId: String, homeDir: URL) -> String? {
-        let sessionsDir = homeDir.appendingPathComponent(".claude/sessions")
-        guard let files = try? FileManager.default.contentsOfDirectory(at: sessionsDir, includingPropertiesForKeys: nil) else {
-            return nil
-        }
-        for file in files where file.pathExtension == "json" {
-            guard let data = try? Data(contentsOf: file),
-                  let meta = try? JSONDecoder().decode(SessionMeta.self, from: data),
-                  meta.sessionId == sessionId,
-                  let name = meta.name?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !name.isEmpty else {
-                continue
-            }
-            return name
-        }
-        return nil
+        let session = sessions(homeDir: homeDir).values.first { $0.sessionId == sessionId }
+        guard let name = session?.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
+        return name
     }
 
     public func knownSessionPids(homeDir: URL) -> Set<pid_t> {
-        Set(Self.loadSessionsByPid(homeDir: homeDir).keys)
+        Set(sessions(homeDir: homeDir).keys)
     }
 
     public func isBackgroundWorker(pid: pid_t, homeDir: URL) -> Bool {
-        Self.loadSessionsByPid(homeDir: homeDir)[pid]?.isBackgroundWorker ?? false
+        sessions(homeDir: homeDir)[pid]?.isBackgroundWorker ?? false
     }
 
     public func observeTab(context: AgentProcessObservationContext) -> AgentTabObservation {
         var obs = AgentTabObservation()
-        let sessionsByPid = Self.loadSessionsByPid(homeDir: context.homeDir)
+        let sessionsByPid = sessions(homeDir: context.homeDir)
         guard let session = sessionsByPid[context.pid] else {
             return obs
         }
 
-        obs.workflowId = "claude-\(String(session.sessionId.prefix(16)))"
+        obs.workflowId = "claude-\(session.sessionId)"
         if let name = session.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
             obs.title = name
         }
@@ -271,6 +271,15 @@ public struct ClaudeAdapter: AgentAdapter {
         )
 
         if let hookState {
+            if let idle = hostIdleAt, let timestamp = hookState.lastEventAt ?? hookState.lastTurnStartedAt,
+               idle.timeIntervalSince1970 < timestamp {
+                hostIdleAt = nil
+                obs.liveSignal = .none
+            }
+            if !hookState.workflowId.isEmpty && (effectiveSession.sessionId == session.sessionId ||
+                hookState.nativeSessionId == session.sessionId) {
+                obs.workflowId = hookState.workflowId
+            }
             obs.applyHookState(hookState, now: context.now)
             if obs.isActivelyExecuting,
                let idleAt = hostIdleAt,
@@ -278,6 +287,9 @@ public struct ClaudeAdapter: AgentAdapter {
                idleAt >= startedAt {
                 obs.isActivelyExecuting = false
                 obs.finishedAt = idleAt
+                if hookState.lastStatus == .waitingForInput {
+                    obs.terminalStatus = .cancelled
+                }
             }
         }
 
@@ -306,12 +318,12 @@ public struct ClaudeAdapter: AgentAdapter {
                 cwd: cwd,
                 sessionId: effectiveSession.sessionId,
                 homeDir: context.homeDir,
-                sessionIsIdle: hostIdleAt != nil,
+                sessionIsIdle: hostIdleAt != nil || hookState?.started == false,
                 now: context.now
             )
             if !diskSubagents.isEmpty {
                 obs.subagents = Self.mergeSubagents(hookSubagents: obs.subagents, diskSubagents: diskSubagents)
-                if obs.subagents.contains(where: { !$0.status.isTerminal }) && hostIdleAt == nil {
+                if hookState == nil, obs.subagents.contains(where: { !$0.status.isTerminal }), hostIdleAt == nil {
                     obs.isActivelyExecuting = true
                     obs.finishedAt = nil
                 }
@@ -321,7 +333,7 @@ public struct ClaudeAdapter: AgentAdapter {
     }
 
     public func matchesProcessComm(_ commLower: String) -> Bool {
-        commLower.contains("claude") || commLower == "node" || Self.looksLikeSemverComm(commLower)
+        commLower.contains("claude") || Self.looksLikeSemverComm(commLower)
     }
 
     /// Claude Code native binary sometimes exposes its version (e.g. `2.1.351`) as `p_comm`.
@@ -332,42 +344,7 @@ public struct ClaudeAdapter: AgentAdapter {
     }
 
     public func watchFingerprint(homeDir: URL) -> [String] {
-        let dir = homeDir.appendingPathComponent(".claude/sessions")
-        guard let urls = try? FileManager.default.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
-        }
-        var entries: [String] = []
-        let fm = FileManager.default
-        for url in urls where url.pathExtension == "json" {
-            let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970) ?? 0
-            entries.append("\(url.lastPathComponent):\(Int(mtime * 10))")
-            // Also stat the subagents directory of busy sessions (single stat, zero file reads).
-            if let data = try? Data(contentsOf: url),
-               let meta = try? JSONDecoder().decode(SessionMeta.self, from: data),
-               !meta.isBackgroundWorker,
-               meta.status?.lowercased() == "busy",
-               let cwd = meta.cwd {
-                let slug = cwd.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: "_", with: "-")
-                let subDir = homeDir.appendingPathComponent(".claude/projects/\(slug)/\(meta.sessionId)/subagents")
-                if let subFiles = try? fm.contentsOfDirectory(
-                    at: subDir,
-                    includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-                    options: [.skipsHiddenFiles]
-                ) {
-                    for f in subFiles where f.lastPathComponent.hasSuffix(".meta.json") || f.pathExtension == "jsonl" {
-                        let rv = try? f.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-                        let sm = rv?.contentModificationDate?.timeIntervalSince1970 ?? 0
-                        let sz = rv?.fileSize ?? 0
-                        entries.append("sub:\(f.lastPathComponent):\(Int(sm * 2)):\(sz)")
-                    }
-                }
-            }
-        }
-        return entries.sorted()
+        Self.index.fingerprint(homeDir: homeDir)
     }
 
     // MARK: - Private Claude Helpers
@@ -379,22 +356,8 @@ public struct ClaudeAdapter: AgentAdapter {
     }
 
     private static func resolveSessionRouting(sessionId: String, homeDir: URL) -> SessionRouting {
-        let sessionsDir = homeDir.appendingPathComponent(".claude/sessions")
-        guard let files = try? FileManager.default.contentsOfDirectory(at: sessionsDir, includingPropertiesForKeys: nil) else {
-            return .keep
-        }
-        var sessions: [SessionMeta] = []
-        var target: SessionMeta?
-        for file in files where file.pathExtension == "json" {
-            guard let data = try? Data(contentsOf: file),
-                  let meta = try? JSONDecoder().decode(SessionMeta.self, from: data) else {
-                continue
-            }
-            sessions.append(meta)
-            if meta.sessionId == sessionId {
-                target = meta
-            }
-        }
+        let sessions = index.sessions(homeDir: homeDir).values
+        let target = sessions.first { $0.sessionId == sessionId }
         guard let target, target.isBackgroundWorker else {
             return .keep
         }
@@ -404,21 +367,6 @@ public struct ClaudeAdapter: AgentAdapter {
             }
         }
         return .skip
-    }
-
-    private static func loadSessionsByPid(homeDir: URL) -> [pid_t: SessionMeta] {
-        let dir = homeDir.appendingPathComponent(".claude/sessions")
-        guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
-            return [:]
-        }
-        var map: [pid_t: SessionMeta] = [:]
-        for file in files where file.pathExtension == "json" {
-            if let data = try? Data(contentsOf: file),
-               let meta = try? JSONDecoder().decode(SessionMeta.self, from: data) {
-                map[meta.pid] = meta
-            }
-        }
-        return map
     }
 
     private static func loadTranscriptTail(
@@ -535,6 +483,12 @@ public struct ClaudeAdapter: AgentAdapter {
         let finished: Bool?
     }
 
+    static func subagentDirectory(cwd: String, sessionId: String, homeDir: URL) -> URL {
+        let projectSlug = cwd.replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: "_", with: "-")
+        return homeDir.appendingPathComponent(".claude/projects/\(projectSlug)/\(sessionId)/subagents")
+    }
+
     /// Reads `<sessionId>/subagents/agent-*.meta.json` and active JSONL tails to surface live Claude Code subagents.
     internal static func loadSubagents(
         cwd: String,
@@ -543,9 +497,7 @@ public struct ClaudeAdapter: AgentAdapter {
         sessionIsIdle: Bool,
         now: Date
     ) -> [SubagentState] {
-        let projectSlug = cwd.replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: "_", with: "-")
-        let subDir = homeDir.appendingPathComponent(".claude/projects/\(projectSlug)/\(sessionId)/subagents")
+        let subDir = subagentDirectory(cwd: cwd, sessionId: sessionId, homeDir: homeDir)
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(
             at: subDir,
@@ -665,7 +617,7 @@ public struct ClaudeAdapter: AgentAdapter {
         var merged = hookSubagents
         for disk in diskSubagents {
             if let idx = merged.firstIndex(where: { $0.id == disk.id }) {
-                if disk.updatedAt >= merged[idx].updatedAt || (disk.status.isTerminal && !merged[idx].status.isTerminal) {
+                if disk.updatedAt >= merged[idx].updatedAt && (!merged[idx].status.isTerminal || disk.status.isTerminal) {
                     merged[idx].status = disk.status
                     if !disk.label.isEmpty { merged[idx].label = disk.label }
                     if let act = disk.currentAction, !act.isEmpty { merged[idx].currentAction = act }
@@ -694,6 +646,12 @@ extension ClaudeAdapter: NativeHookInstallable {
         homeDir.appendingPathComponent(".claude/settings.json").path
     }
 
+    private static let requiredEvents = [
+        "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure",
+        "PermissionRequest", "Notification", "SubagentStart", "SubagentStop",
+        "Stop", "StopFailure"
+    ]
+
     public func checkIntegration(context: IntegrationInstallContext) -> IntegrationStatusItem {
         let fm = FileManager.default
         let dir = context.homeDir.appendingPathComponent(".claude").path
@@ -712,14 +670,9 @@ extension ClaudeAdapter: NativeHookInstallable {
                 detectedPath: detectedPath
             )
         }
-        let serialized = (try? JSONSerialization.data(withJSONObject: hooks))
-            .flatMap { String(data: $0, encoding: .utf8) } ?? ""
-        let hasPermissionHook = hooks["PermissionRequest"] != nil
-            && hooks["Notification"] != nil
-            && hooks["StopFailure"] != nil
-            && hooks["SubagentStart"] != nil
-            && hooks["SubagentStop"] != nil
-        let installed = serialized.contains("hook-bridge claude") && hasPermissionHook
+        let installed = IntegrationManager.hasCommandHooks(
+            hooks, events: Self.requiredEvents, command: "\(context.hookCommandPath) hook-bridge claude"
+        )
         return IntegrationStatusItem(
             target: .claude,
             detected: detectedPath != nil,
@@ -733,18 +686,7 @@ extension ClaudeAdapter: NativeHookInstallable {
         let path = hookConfigPath(in: context.homeDir)
         try IntegrationManager.mergeCommandHooks(
             filePath: path,
-            events: [
-                "UserPromptSubmit",
-                "PreToolUse",
-                "PostToolUse",
-                "PostToolUseFailure",
-                "PermissionRequest",
-                "Notification",
-                "SubagentStart",
-                "SubagentStop",
-                "Stop",
-                "StopFailure"
-            ],
+            events: Self.requiredEvents,
             commandString: "\(context.hookCommandPath) hook-bridge claude",
             matchToken: "hook-bridge claude"
         )

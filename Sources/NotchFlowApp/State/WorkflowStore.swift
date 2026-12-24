@@ -3,18 +3,35 @@ import Foundation
 import NotchFlowCore
 import Observation
 
-public enum IslandPresentationState: Equatable, Sendable {
-    case idle
-    case compact
-    case expanded
-}
-
 @MainActor
 @Observable
 public final class WorkflowStore {
     public let settingsStore: SettingsStore
     public private(set) var engine = WorkflowEngine(maxHistoryCount: 10)
-    public private(set) var isExpanded = false
+    let attention = AttentionController()
+    private var detailID: String?
+    private var lastPending: UInt64?
+    private(set) var showingQueue = false
+    private(set) var jumpFailedID: String?
+    public private(set) var isExpanded = false {
+        didSet {
+            guard oldValue != isExpanded else { return }
+            if isExpanded {
+                if let preview = peek.first {
+                    detailID = preview.workflowID
+                    showingQueue = !preview.failed
+                } else {
+                    detailID = engine.presentationWorkflow?.id
+                    showingQueue = pending.count > 1 || engine.presentationWorkflow?.status == .waitingForInput
+                }
+            } else {
+                detailID = nil
+                showingQueue = false
+                jumpFailedID = nil
+            }
+            updateAttention()
+        }
+    }
     public private(set) var isHovered = false
     public private(set) var isPinnedExpanded = false
     public private(set) var socketStatus: String = "未启动"
@@ -32,6 +49,14 @@ public final class WorkflowStore {
     public init(settingsStore: SettingsStore = SettingsStore()) {
         self.settingsStore = settingsStore
         self.engine = WorkflowEngine(maxHistoryCount: settingsStore.maxHistoryCount)
+        settingsStore.onAttentionChanged = { [weak self] in self?.updateAttention() }
+        settingsStore.onIslandVisibilityChanged = { [weak self] enabled in
+            if !enabled { self?.collapse() }
+            self?.updateAttention()
+        }
+        settingsStore.onHistoryLimitChanged = { [weak self] limit in
+            self?.engine.setHistoryLimit(limit)
+        }
     }
 
     public var activeWorkflows: [WorkflowState] {
@@ -42,12 +67,72 @@ public final class WorkflowStore {
         engine.recentHistory
     }
 
+    var pending: [AttentionEvent] { attention.queue.pending }
+    var peek: [AttentionEvent] { attention.queue.peek }
+
+    func workflow(_ id: String) -> WorkflowState? {
+        activeWorkflows.first { $0.id == id }
+    }
+
     public var primaryWorkflow: WorkflowState? {
-        engine.primaryWorkflow
+        if isExpanded {
+            if showingQueue, let event = pending.first { return workflow(event.workflowID) }
+            if let detailID, let item = workflow(detailID) { return item }
+        } else if let event = peek.first {
+            return workflow(event.workflowID)
+        }
+        return engine.presentationWorkflow
+    }
+
+    func updateAttention() {
+        attention.update(activeWorkflows, settings: settingsStore.settings, expanded: isExpanded)
+        if showingQueue && pending.isEmpty { showingQueue = false }
+        if let jumpFailedID, workflow(jumpFailedID) == nil { self.jumpFailedID = nil }
+        if let detailID, workflow(detailID) == nil { self.detailID = engine.presentationWorkflow?.id }
+    }
+
+    func openQueue() {
+        guard !pending.isEmpty else { return }
+        if !settingsStore.islandEnabled { settingsStore.islandEnabled = true }
+        cancelHoverTasks()
+        isExpanded = true
+        isPinnedExpanded = true
+        showingQueue = true
+    }
+
+    func showDetail(_ id: String) {
+        guard workflow(id) != nil else { return }
+        if !settingsStore.islandEnabled { settingsStore.islandEnabled = true }
+        cancelHoverTasks()
+        isExpanded = true
+        isPinnedExpanded = true
+        select(workflowId: id)
+    }
+
+    func nextPending() {
+        guard let event = attention.queue.next(after: lastPending) else { return }
+        visit(event)
+    }
+
+    func visit(_ event: AttentionEvent) {
+        guard attention.queue.allEvents.contains(where: { $0.id == event.id }),
+              let item = workflow(event.workflowID) else { return }
+        if !event.failed { lastPending = event.id }
+        attention.viewed(event.id)
+        if canFocusTerminalTab(for: item) {
+            focusTerminalTab(for: item)
+        } else {
+            showDetail(item.id)
+            jumpFailedID = item.id
+        }
+    }
+
+    func dismissPeek() {
+        for event in peek { attention.viewed(event.id) }
     }
 
     public var selectedWorkflowId: String? {
-        engine.selectedWorkflowId
+        primaryWorkflow?.id
     }
 
     public var runningCount: Int {
@@ -58,9 +143,16 @@ public final class WorkflowStore {
         engine.attentionCount
     }
 
+    func islandSize(in metrics: NotchMetrics) -> CGSize {
+        let height = showingQueue ? metrics.pendingHeight(count: pending.count) : measuredExpandedHeight
+        return metrics.islandSize(for: presentationState, workflow: primaryWorkflow,
+                                  workflows: activeWorkflows, measuredHeight: height)
+    }
+
     public var presentationState: IslandPresentationState {
-        guard settingsStore.islandEnabled, primaryWorkflow != nil else { return .idle }
-        return isExpanded ? .expanded : .compact
+        guard settingsStore.islandEnabled, !attention.suspended, !activeWorkflows.isEmpty else { return .idle }
+        if isExpanded { return .expanded }
+        return peek.isEmpty ? .compact : .peek
     }
 
     public func setSocketStatus(_ status: String, error: String? = nil) {
@@ -68,8 +160,20 @@ public final class WorkflowStore {
         self.lastError = error
     }
 
+    private func missingWorkflow(_ id: String) -> IPCResponse {
+        // A deliberate dismissal must not trigger the bridge's offline recovery.
+        if manuallyDismissedTerminalIds.contains(id) { return .failure("Workflow dismissed") }
+        return .unknownWorkflow(id)
+    }
+
     public func handle(_ request: IPCRequest) -> IPCResponse {
         let now = Date()
+        defer {
+            switch request {
+            case .ping, .dismiss: break
+            default: updateAttention()
+            }
+        }
         switch request {
         case .ping:
             return .success(activeCount: engine.activeWorkflows.count)
@@ -127,7 +231,7 @@ public final class WorkflowStore {
 
         case .upsertSteps(let workflowId, let steps):
             guard engine.upsertSteps(workflowId: workflowId, steps: steps, now: now) != nil else {
-                return .failure("Unknown workflowId '\(workflowId)'")
+                return missingWorkflow(workflowId)
             }
             return .success(activeCount: engine.activeWorkflows.count)
 
@@ -142,7 +246,7 @@ public final class WorkflowStore {
                 now: now,
                 autoFocusRunning: settingsStore.autoFocusRunningWorkflow && !isExpanded
             ) != nil else {
-                return .failure("Unknown workflowId '\(workflowId)'")
+                return missingWorkflow(workflowId)
             }
             return .success(activeCount: engine.activeWorkflows.count)
 
@@ -157,7 +261,7 @@ public final class WorkflowStore {
                 status: status,
                 now: now
             ) != nil else {
-                return .failure("Unknown workflowId '\(workflowId)'")
+                return missingWorkflow(workflowId)
             }
             return .success(activeCount: engine.activeWorkflows.count)
 
@@ -169,7 +273,7 @@ public final class WorkflowStore {
                 now: now,
                 autoFocusNextRunning: settingsStore.autoFocusRunningWorkflow && !isExpanded
             ) else {
-                return .failure("Unknown workflowId '\(workflowId)'")
+                return missingWorkflow(workflowId)
             }
             scheduleAutoDismissIfConfigured(for: updated)
             return .success(activeCount: engine.activeWorkflows.count)
@@ -182,7 +286,7 @@ public final class WorkflowStore {
                 now: now,
                 autoFocusNextRunning: settingsStore.autoFocusRunningWorkflow && !isExpanded
             ) else {
-                return .failure("Unknown workflowId '\(workflowId)'")
+                return missingWorkflow(workflowId)
             }
             scheduleAutoDismissIfConfigured(for: updated)
             return .success(activeCount: engine.activeWorkflows.count)
@@ -195,7 +299,7 @@ public final class WorkflowStore {
                 now: now,
                 autoFocusNextRunning: settingsStore.autoFocusRunningWorkflow && !isExpanded
             ) else {
-                return .failure("Unknown workflowId '\(workflowId)'")
+                return missingWorkflow(workflowId)
             }
             scheduleAutoDismissIfConfigured(for: updated)
             return .success(activeCount: engine.activeWorkflows.count)
@@ -207,12 +311,20 @@ public final class WorkflowStore {
     }
 
     public func select(workflowId: String) {
+        guard workflow(workflowId) != nil else { return }
         engine.select(workflowId: workflowId)
+        detailID = workflowId
+        jumpFailedID = nil
+        showingQueue = false
+        if let event = pending.first(where: { $0.workflowID == workflowId && !$0.seen }) {
+            attention.viewed(event.id)
+        }
     }
 
     public func dismiss(workflowId: String) {
+        defer { updateAttention() }
         cancelDismissTimer(for: workflowId)
-        if WorkflowEngine.isManagedTerminalWorkflowId(workflowId) {
+        if activeWorkflows.contains(where: { $0.id == workflowId && $0.isTerminalManaged }) {
             manuallyDismissedTerminalIds.insert(workflowId)
         }
         _ = engine.dismiss(workflowId: workflowId)
@@ -225,11 +337,11 @@ public final class WorkflowStore {
     }
 
     public func dismissCompleted() {
-        let terminalIds = engine.activeWorkflows.filter { $0.status.isTerminal }.map(\.id)
-        for id in terminalIds {
-            cancelDismissTimer(for: id)
-            if WorkflowEngine.isManagedTerminalWorkflowId(id) {
-                manuallyDismissedTerminalIds.insert(id)
+        defer { updateAttention() }
+        for workflow in engine.activeWorkflows where workflow.status.isTerminal {
+            cancelDismissTimer(for: workflow.id)
+            if workflow.isTerminalManaged {
+                manuallyDismissedTerminalIds.insert(workflow.id)
             }
         }
         engine.dismissCompleted()
@@ -242,7 +354,8 @@ public final class WorkflowStore {
     }
 
     public func clearAll() {
-        for wf in engine.activeWorkflows where WorkflowEngine.isManagedTerminalWorkflowId(wf.id) {
+        defer { updateAttention() }
+        for wf in engine.activeWorkflows where wf.isTerminalManaged {
             manuallyDismissedTerminalIds.insert(wf.id)
         }
         for task in dismissTasks.values {
@@ -266,28 +379,33 @@ public final class WorkflowStore {
         let windowMeta: [String: TerminalWindowTabMeta] = settingsStore.enableWindowAutomation
             ? TerminalWindowInspector.inspectWindows(for: enabledTerminals.filter(\.supportsWindowAutomation))
             : [:]
-        let tabs = TerminalSessionDiscovery.discoverExistingTabs(
+        guard let snapshot = TerminalSessionDiscovery.discoverSnapshot(
             enabledTerminals: enabledTerminals,
             enabledHostApps: enabledHostApps,
             windowMetadata: windowMeta
-        )
-        let result = reconcileITermTabs(tabs)
+        ) else { return 0 }
+        let result = reconcileITermTabs(snapshot.tabs, unavailableHosts: snapshot.unavailableHosts)
         return result.added
     }
 
     @discardableResult
-    public func reconcileITermTabs(_ tabs: [DiscoveredTerminalTab]) -> (added: Int, removed: Int) {
+    public func reconcileITermTabs(
+        _ tabs: [DiscoveredTerminalTab], unavailableHosts: Set<HostAppKind> = []
+    ) -> (added: Int, removed: Int) {
         guard settingsStore.terminalTrackingEnabled else { return (0, 0) }
+        defer { updateAttention() }
         let liveIds = Set(tabs.map(\.workflowId))
         // Clean up dismissed memory for tabs that have actually been closed
-        manuallyDismissedTerminalIds = manuallyDismissedTerminalIds.intersection(liveIds)
+        if unavailableHosts.isEmpty {
+            manuallyDismissedTerminalIds.formIntersection(liveIds)
+        }
 
         let policy = TerminalVisibilityPolicy(settings: settingsStore.settings)
         let result = engine.reconcileDiscoveredTabs(
             tabs,
             policy: policy,
             ignoredWorkflowIds: manuallyDismissedTerminalIds,
-            authoritativeHosts: HostAppAdapterRegistry.authoritativeHosts,
+            authoritativeHosts: HostAppAdapterRegistry.authoritativeHosts.subtracting(unavailableHosts),
             now: Date()
         )
         if engine.activeWorkflows.isEmpty {
@@ -300,15 +418,24 @@ public final class WorkflowStore {
     }
 
     public func focusTerminalTab(for workflow: WorkflowState) {
-        if settingsStore.enableWindowAutomation,
-           let app = workflow.terminalApp,
-           app.supportsWindowAutomation,
-           let tty = workflow.terminalTTY, !tty.isEmpty {
+        guard let current = self.workflow(workflow.id), current.terminalTTY == workflow.terminalTTY,
+              current.hostApp == workflow.hostApp else { return }
+        if let event = pending.first(where: { $0.workflowID == workflow.id && !$0.seen }) {
+            lastPending = event.id
+            attention.viewed(event.id)
+        }
+        if canFocusTab(workflow), let app = workflow.terminalApp, let tty = workflow.terminalTTY {
             if isExpanded {
                 collapse()
             }
-            DispatchQueue.global(qos: .userInitiated).async {
-                _ = TerminalWindowInspector.focusTab(app: app, tty: tty)
+            Task { [weak self] in
+                let success = await Task.detached(priority: .userInitiated) {
+                    TerminalWindowInspector.focusTab(app: app, tty: tty)
+                }.value
+                guard !success, let self, !self.isExpanded, self.settingsStore.islandEnabled,
+                      self.workflow(workflow.id)?.terminalTTY == tty else { return }
+                self.showDetail(workflow.id)
+                self.jumpFailedID = workflow.id
             }
             return
         }
@@ -317,44 +444,79 @@ public final class WorkflowStore {
             if isExpanded {
                 collapse()
             }
-            Self.activateHostApp(hostApp)
+            Task { [weak self] in
+                let success = await Self.activateHostApp(hostApp)
+                guard !success, let self, !self.isExpanded, self.settingsStore.islandEnabled,
+                      self.workflow(workflow.id)?.hostApp == hostApp else { return }
+                self.showDetail(workflow.id)
+                self.jumpFailedID = workflow.id
+            }
         }
+    }
+
+    func destinationLabel(for workflow: WorkflowState) -> String {
+        let zh = settingsStore.language == .zhHans
+        guard canFocusTerminalTab(for: workflow) else { return zh ? "查看任务详情" : "Show task details" }
+        if let host = workflow.hostApp, !canFocusTab(workflow) {
+            return zh ? "打开 \(host.displayName)" : "Open \(host.displayName)"
+        }
+        return zh ? "前往终端标签页" : "Go to terminal tab"
+    }
+
+    func unavailableLabel(for workflow: WorkflowState) -> String {
+        let zh = settingsStore.language == .zhHans
+        if let app = workflow.terminalApp, app.supportsWindowAutomation {
+            if !settingsStore.enableWindowAutomation {
+                return zh ? "开启窗口自动化后可跳转到 \(app.displayName) 标签页。" :
+                    "Enable Window Automation to jump to \(app.displayName) tabs."
+            }
+            return zh ? "无法定位标签页。请检查窗口自动化权限和终端会话。" :
+                "Could not locate this tab. Check Window Automation permissions and the terminal session."
+        }
+        return zh ? "当前会话无法精确跳转，请在原窗口处理。" :
+            "Direct navigation is unavailable. Respond in the original window."
     }
 
     public func canFocusTerminalTab(for workflow: WorkflowState?) -> Bool {
         guard let workflow else { return false }
-        if settingsStore.enableWindowAutomation,
-           let app = workflow.terminalApp,
-           app.supportsWindowAutomation,
-           let tty = workflow.terminalTTY, !tty.isEmpty {
-            return true
-        }
-        return workflow.hostApp != nil
+        return canFocusTab(workflow) || workflow.hostApp != nil
     }
 
-    private static func activateHostApp(_ hostApp: HostAppKind) {
+    private func canFocusTab(_ workflow: WorkflowState) -> Bool {
+        settingsStore.enableWindowAutomation && workflow.terminalApp?.supportsWindowAutomation == true
+            && workflow.terminalTTY?.isEmpty == false
+    }
+
+    private static func activateHostApp(_ hostApp: HostAppKind) async -> Bool {
         for bundleId in hostApp.bundleIdentifiers {
             if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first {
-                running.activate()
-                return
+                return running.activate()
             }
         }
         for appPath in hostApp.appPaths where FileManager.default.fileExists(atPath: appPath) {
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
-            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: appPath), configuration: config)
-            return
+            do {
+                _ = try await NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: appPath), configuration: config)
+                return true
+            } catch { continue }
         }
+        return false
+    }
+
+    var jumpTarget: WorkflowState? {
+        guard let primary = primaryWorkflow, canFocusTerminalTab(for: primary) else { return nil }
+        return primary
     }
 
     public func focusPrimaryTerminalTab() {
-        engine.ensureValidSelection()
-        if let primary = primaryWorkflow, canFocusTerminalTab(for: primary) {
-            focusTerminalTab(for: primary)
-            return
-        }
-        if let fallback = WorkflowState.prioritizedForDisplay(activeWorkflows).first(where: { canFocusTerminalTab(for: $0) }) {
-            focusTerminalTab(for: fallback)
+        if let event = peek.first ?? (showingQueue ? pending.first : nil) {
+            visit(event)
+        } else if let jumpTarget {
+            focusTerminalTab(for: jumpTarget)
+        } else if let primary = primaryWorkflow {
+            showDetail(primary.id)
+            jumpFailedID = primary.id
         }
     }
 
@@ -363,20 +525,20 @@ public final class WorkflowStore {
         if !settingsStore.islandEnabled {
             settingsStore.islandEnabled = true
         }
-        engine.ensureValidSelection()
         if let targetId = WorkflowState.adjacentTabWorkflowId(
             in: activeWorkflows,
-            currentId: selectedWorkflowId ?? primaryWorkflow?.id,
+            currentId: primaryWorkflow?.id,
             multiWindowPolicy: settingsStore.multiWindowPolicy,
             step: step
         ) {
-            engine.select(workflowId: targetId)
+            select(workflowId: targetId)
         }
         // Keep the island pinned open across shortcut navigation even if the newly selected
         // tab is shorter than the previous one and moves the pointer below the bottom edge.
         cancelHoverTasks()
         isPinnedExpanded = true
         isExpanded = true
+        showingQueue = false
     }
 
     public func cycleWindowViaShortcut(step: Int) {
@@ -384,17 +546,17 @@ public final class WorkflowStore {
         if !settingsStore.islandEnabled {
             settingsStore.islandEnabled = true
         }
-        engine.ensureValidSelection()
         if let targetId = WorkflowState.adjacentWindowWorkflowId(
             in: activeWorkflows,
-            currentId: selectedWorkflowId ?? primaryWorkflow?.id,
+            currentId: primaryWorkflow?.id,
             step: step
         ) {
-            engine.select(workflowId: targetId)
+            select(workflowId: targetId)
         }
         cancelHoverTasks()
         isPinnedExpanded = true
         isExpanded = true
+        showingQueue = false
     }
 
     public func toggleExpanded() {
@@ -402,7 +564,6 @@ public final class WorkflowStore {
         if !settingsStore.islandEnabled {
             settingsStore.islandEnabled = true
         }
-        engine.ensureValidSelection()
         cancelHoverTasks()
         if isExpanded {
             collapse()
@@ -417,7 +578,6 @@ public final class WorkflowStore {
         if !settingsStore.islandEnabled {
             settingsStore.islandEnabled = true
         }
-        engine.ensureValidSelection()
         cancelHoverTasks()
         if isExpanded {
             collapse()
@@ -449,6 +609,10 @@ public final class WorkflowStore {
         isHovered = hovering
         cancelHoverTasks()
 
+        if !isExpanded && !peek.isEmpty {
+            attention.hold(hovering)
+            return
+        }
         if hovering {
             if isExpanded && isPinnedExpanded {
                 // Once the user moves the pointer into a shortcut-expanded island,
@@ -464,7 +628,6 @@ public final class WorkflowStore {
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 guard !Task.isCancelled else { return }
                 if let self, self.isHovered, self.settingsStore.islandEnabled, self.primaryWorkflow != nil {
-                    self.engine.ensureValidSelection()
                     self.isPinnedExpanded = false
                     self.isExpanded = true
                 }
@@ -519,6 +682,7 @@ public final class WorkflowStore {
                 try? await Task.sleep(for: .milliseconds(400))
                 guard !Task.isCancelled else { return }
             }
+            guard self.workflow(workflowId)?.status.isTerminal == true else { return }
             self.dismiss(workflowId: workflowId)
         }
     }

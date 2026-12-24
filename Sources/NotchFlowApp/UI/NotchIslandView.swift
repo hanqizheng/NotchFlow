@@ -14,6 +14,7 @@ private struct ExpandedContentHeightKey: PreferenceKey {
 struct NotchIslandView: View {
     let store: WorkflowStore
     let metricsProvider: () -> NotchMetrics
+    var onSizeChanged: (() -> Void)?
 
     var body: some View {
         let metrics = metricsProvider()
@@ -23,9 +24,9 @@ struct NotchIslandView: View {
             NeonPalette.color(for: $0.status, customAccentHex: $0.accentColorHex)
         } ?? NeonPalette.runningCyan
 
-        let islandSize = targetSize(for: state, workflow: primary, metrics: metrics)
-        let topEarRadius: CGFloat = state == .expanded ? metrics.expandedEarRadius : metrics.compactEarRadius
-        let bottomRadius: CGFloat = state == .expanded ? 24 : 16
+        let islandSize = store.islandSize(in: metrics)
+        let topEarRadius: CGFloat = state == .expanded || state == .peek ? metrics.expandedEarRadius : metrics.compactEarRadius
+        let bottomRadius: CGFloat = state == .expanded || state == .peek ? 24 : 16
         let isVisible = state != .idle
         let shape = NotchShape(topCornerRadius: topEarRadius, bottomCornerRadius: bottomRadius)
 
@@ -56,38 +57,52 @@ struct NotchIslandView: View {
                         .frame(height: metrics.compactHeight)
                         .padding(.horizontal, topEarRadius)
                         .transition(.opacity)
+                    case .peek:
+                        if let event = store.peek.first {
+                            AttentionPeek(store: store, event: event, workflow: primary, notchHeight: metrics.notchHeight)
+                                .frame(width: islandSize.width, alignment: .top)
+                                .transition(.opacity)
+                        }
                     case .expanded:
-                        ExpandedIslandView(
-                            workflow: primary,
-                            allWorkflows: store.activeWorkflows,
-                            notchHeight: metrics.notchHeight,
-                            neonColor: statusColor,
-                            language: store.settingsStore.language,
-                            multiWindowPolicy: store.settingsStore.multiWindowPolicy,
-                            windowAutomationEnabled: store.settingsStore.enableWindowAutomation,
-                            hideShortcutLabel: store.settingsStore.toggleShortcut.displayLabel,
-                            jumpShortcutLabel: store.settingsStore.jumpShortcut.displayLabel,
-                            onSelectWorkflow: { id in
-                                withAnimation(.spring(response: 0.26, dampingFraction: 0.96)) {
-                                    store.select(workflowId: id)
-                                }
-                            },
-                            onFocusTerminalTab: { wf in
-                                withAnimation(stateSpring) {
-                                    store.focusTerminalTab(for: wf)
-                                }
-                            },
-                            onHideIsland: {
-                                withAnimation(stateSpring) {
-                                    store.settingsStore.islandEnabled = false
-                                }
-                            },
-                            onCollapse: {
-                                withAnimation(stateSpring) {
-                                    store.collapse()
-                                }
+                        Group {
+                            if store.showingQueue {
+                                PendingQueueView(store: store, metrics: metrics)
+                            } else {
+                                ExpandedIslandView(
+                                    store: store,
+                                    workflow: primary,
+                                    allWorkflows: store.activeWorkflows,
+                                    notchHeight: metrics.notchHeight,
+                                    maximumHeight: metrics.maximumExpandedHeight,
+                                    neonColor: statusColor,
+                                    language: store.settingsStore.language,
+                                    multiWindowPolicy: store.settingsStore.multiWindowPolicy,
+                                    windowAutomationEnabled: store.settingsStore.enableWindowAutomation,
+                                    hideShortcutLabel: store.settingsStore.toggleShortcut.displayLabel,
+                                    jumpShortcutLabel: store.settingsStore.jumpShortcut.displayLabel,
+                                    onSelectWorkflow: { id in
+                                        withAnimation(.spring(response: 0.26, dampingFraction: 0.96)) {
+                                            store.select(workflowId: id)
+                                        }
+                                    },
+                                    onFocusTerminalTab: { wf in
+                                        withAnimation(stateSpring) {
+                                            store.focusTerminalTab(for: wf)
+                                        }
+                                    },
+                                    onHideIsland: {
+                                        withAnimation(stateSpring) {
+                                            store.settingsStore.islandEnabled = false
+                                        }
+                                    },
+                                    onCollapse: {
+                                        withAnimation(stateSpring) {
+                                            store.collapse()
+                                        }
+                                    }
+                                )
                             }
-                        )
+                        }
                         .frame(width: metrics.expandedWidth - (metrics.expandedEarRadius * 2), alignment: .topLeading)
                         .padding(.horizontal, metrics.expandedEarRadius)
                         .fixedSize(horizontal: false, vertical: true)
@@ -122,12 +137,13 @@ struct NotchIslandView: View {
                 }
             }
             .onPreferenceChange(ExpandedContentHeightKey.self) { height in
-                guard height > 0 else { return }
+                guard height > 0, !store.showingQueue else { return }
                 let rounded = ceil(height)
                 if store.measuredExpandedHeight != rounded {
                     store.measuredExpandedHeight = rounded
                 }
             }
+            .onChange(of: islandSize) { _, _ in onSizeChanged?() }
             .onChange(of: state) { _, newState in
                 if newState != .expanded {
                     store.measuredExpandedHeight = nil
@@ -138,36 +154,9 @@ struct NotchIslandView: View {
             .animation(sizeSpring, value: islandSize.height)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    }
-
-    private func targetSize(
-        for state: IslandPresentationState,
-        workflow: WorkflowState?,
-        metrics: NotchMetrics
-    ) -> CGSize {
-        switch state {
-        case .idle:
-            return CGSize(width: metrics.notchWidth, height: metrics.notchHeight)
-        case .compact:
-            let isActivity = workflow?.isActivityMode ?? false
-            let stackCandidates = store.activeWorkflows.filter { !$0.status.isTerminal || $0.status == .failed }
-            let stackedCount = max(1, min(stackCandidates.count, 3))
-            return CGSize(
-                width: metrics.compactWidth(isActivityMode: isActivity, stackedCount: stackedCount),
-                height: max(metrics.notchHeight, metrics.compactHeight)
-            )
-        case .expanded:
-            let stepCount = workflow?.steps.count ?? 1
-            let hasMultiBar = store.activeWorkflows.count > 1
-            let fallbackHeight = metrics.expandedHeight(
-                stepCount: stepCount,
-                hasMultiWorkflowBar: hasMultiBar
-            )
-            let exactHeight = store.measuredExpandedHeight ?? fallbackHeight
-            return CGSize(
-                width: metrics.expandedWidth,
-                height: max(metrics.notchHeight, min(exactHeight, metrics.panelCanvasSize.height - 24))
-            )
+        .onExitCommand {
+            if state == .peek { store.dismissPeek() }
+            if state == .expanded { store.collapse() }
         }
     }
 }

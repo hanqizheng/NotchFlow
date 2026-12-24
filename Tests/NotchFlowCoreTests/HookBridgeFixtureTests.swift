@@ -51,6 +51,148 @@ final class HookBridgeFixtureTests: XCTestCase {
         )
     }
 
+    func testOfflineStartRecoversWaitingParentBeforeRetryingChild() throws {
+        let ctx = makeContext(env: ["__CFBundleIdentifier": "com.stablyai.orca"])
+        func data(_ name: String) throws -> Data {
+            try JSONSerialization.data(withJSONObject: ["session_id": "offline", "hook_event_name": name,
+                "prompt": "Original title", "prompt_id": "one", "agent_id": "child", "tool_name": "Read"])
+        }
+        for event in ["UserPromptSubmit", "PermissionRequest"] {
+            _ = HookBridgeProcessor.process(brand: .claude, stdinData: try data(event), context: ctx) { _ in
+                throw UnixSocketError.connectFailed(path: "test", errno: ECONNREFUSED)
+            }
+        }
+        var batches: [[IPCRequest]] = []
+        let result = HookBridgeProcessor.process(brand: .claude, stdinData: try data("SubagentStart"), context: ctx) {
+            batches.append($0)
+            if batches.count == 1 { throw UnixSocketError.serverError("Unknown workflowId 'claude-offline'") }
+        }
+        XCTAssertEqual(batches.count, 2)
+        XCTAssertEqual(batches.first, result.requests)
+        let recovered = try XCTUnwrap(batches.last)
+        guard recovered.count == 3, case .start(let def) = recovered[0],
+              case .activity(_, _, _, _, .waitingForInput, .permission) = recovered[1]
+        else { return XCTFail("Expected start, permission, then original child event") }
+        XCTAssertEqual(def.title, "Original title")
+        XCTAssertEqual(def.hostApp, .orca)
+        XCTAssertEqual(recovered.last, result.requests.first)
+        let state = try XCTUnwrap(HookBridgeProcessor.cachedState(for: "claude-offline", in: stateDir))
+        XCTAssertEqual(state.turn, 1)
+        XCTAssertEqual(state.subagents?.count, 1)
+        XCTAssertEqual(state.lastStatus, .waitingForInput)
+    }
+
+    func testHookOnlyRetriesAnExplicitUnknownWorkflowOnce() throws {
+        for (index, error) in [UnixSocketError.serverError("Unknown workflowId 'pi-case0'"),
+                              .serverError("unavailable"), .readFailed(ETIMEDOUT)].enumerated() {
+            let sid = "case\(index)"
+            _ = try feed(brand: .pi, ["session_id": sid, "hook_event_name": "UserPromptSubmit"])
+            let data = try JSONSerialization.data(withJSONObject: ["session_id": sid, "hook_event_name": "Stop"])
+            var batches: [[IPCRequest]] = []
+            let result = HookBridgeProcessor.process(brand: .pi, stdinData: data, context: makeContext()) {
+                batches.append($0)
+                throw error
+            }
+            XCTAssertEqual(batches.count, index == 0 ? 2 : 1)
+            XCTAssertEqual(batches.last?.last, result.requests.last)
+            XCTAssertEqual(HookBridgeProcessor.cachedState(for: "pi-\(sid)", in: stateDir)?.started, false)
+        }
+    }
+
+    func testLateTurnEventsCannotCancelOrOverwriteCurrentPrompt() throws {
+        for brand in [BrandKind.claude, .codex, .grok] {
+            func send(_ name: String, _ turn: String) throws -> HookBridgeOutcome {
+                try feed(brand: brand, [
+                    "hook_event_name": name, "session_id": "race",
+                    name == "UserPromptSubmit" ? "promptId" : "turn_id": turn, "prompt": turn,
+                    "tool_name": "Read", "is_interrupt": true, "notification_type": "idle_prompt"
+                ])
+            }
+            let key = "\(brand.rawValue)-race"
+            XCTAssertFalse(try send("UserPromptSubmit", "first").requests.isEmpty)
+            XCTAssertFalse(try send("UserPromptSubmit", "second").requests.isEmpty)
+            let before = try XCTUnwrap(HookBridgeProcessor.cachedState(for: key, in: stateDir))
+            XCTAssertEqual(before.initialTitle, "first")
+            XCTAssertTrue(try send("UserPromptSubmit", "second").requests.isEmpty)
+            for event in ["UserPromptSubmit", "PermissionRequest", "PreToolUse", "PostToolUse",
+                          "PostToolUseFailure", "Notification", "Stop", "StopCancelled"] {
+                XCTAssertTrue(try send(event, "first").requests.isEmpty, "\(brand) \(event)")
+            }
+            XCTAssertEqual(HookBridgeProcessor.cachedState(for: key, in: stateDir), before)
+            XCTAssertFalse(try send("PostToolUseFailure", "second").requests.isEmpty)
+            XCTAssertEqual(HookBridgeProcessor.cachedState(for: key, in: stateDir)?.lastStatus, .cancelled)
+            XCTAssertTrue(try send("PreToolUse", "second").requests.isEmpty)
+            XCTAssertFalse(try send("PreToolUse", "third").requests.isEmpty)
+            XCTAssertTrue(try send("Stop", "second").requests.isEmpty)
+        }
+    }
+
+    func testConcurrentSubagentsSurviveAndLateActivityCannotReopenParent() throws {
+        let ctx = makeContext()
+        _ = try feed(brand: .claude, ["hook_event_name": "UserPromptSubmit", "session_id": "workers", "prompt_id": "main"])
+        _ = try feed(brand: .claude, ["hook_event_name": "PermissionRequest", "session_id": "workers"])
+        let events = try (0..<8).map { n in
+            try JSONSerialization.data(withJSONObject: [
+                "hook_event_name": "SubagentStart", "session_id": "workers",
+                "agent_id": "child-\(n)", "prompt_id": "child-prompt-\(n)"
+            ])
+        }
+        DispatchQueue.concurrentPerform(iterations: events.count) { index in
+            _ = HookBridgeProcessor.process(brand: .claude, stdinData: events[index], context: ctx)
+        }
+        func state() throws -> HookBridgeSessionState {
+            try XCTUnwrap(HookBridgeProcessor.cachedState(for: "claude-workers", in: stateDir))
+        }
+        let waiting = try state()
+        XCTAssertEqual(Set(waiting.subagents?.map(\.id) ?? []), Set((0..<8).map { "child-\($0)" }))
+        XCTAssertEqual(waiting.lastStatus, .waitingForInput)
+        XCTAssertEqual(waiting.attentionKind, .permission)
+        XCTAssertEqual(waiting.lastPromptId, "main")
+        func child(_ name: String, _ id: String) throws -> HookBridgeOutcome {
+            try feed(brand: .claude, ["hook_event_name": name, "session_id": "workers",
+                                      "subagentType": "worker", "subagentId": id])
+        }
+        XCTAssertTrue(try child("Stop", "child-0").requests.isEmpty)
+        XCTAssertFalse(try child("SubagentStop", "child-0").requests.isEmpty)
+        XCTAssertTrue(try child("PostToolUse", "child-0").requests.isEmpty)
+        _ = try feed(brand: .claude, ["hook_event_name": "Stop", "session_id": "workers"])
+        let done = try state()
+        XCTAssertEqual(done.lastStatus, .succeeded)
+        XCTAssertTrue(done.subagents?.allSatisfy { $0.status.isTerminal } == true)
+        for event in ["SubagentStart", "PreToolUse", "PostToolUse", "SubagentStop"] {
+            XCTAssertTrue(try child(event, "late").requests.isEmpty)
+        }
+        XCTAssertEqual(try state(), done)
+        _ = try feed(brand: .claude, ["hook_event_name": "UserPromptSubmit", "session_id": "workers", "prompt_id": "next"])
+        XCTAssertTrue(try child("PostToolUse", "child-1").requests.isEmpty)
+        XCTAssertTrue(try child("SubagentStop", "child-1").requests.isEmpty)
+        XCTAssertFalse(try child("SubagentStart", "child-1").requests.isEmpty)
+    }
+
+    func testWaitingCacheSurvivesRestartUntilAnswerOrCancellation() throws {
+        func send(_ name: String) throws {
+            _ = try feed(brand: .codex, ["thread_id": "paused", "hook_event_name": name,
+                                          "tool_name": "Read", "tool_use_id": name])
+        }
+        func restored() throws -> AgentTabObservation {
+            var obs = AgentTabObservation()
+            let state = try XCTUnwrap(HookBridgeProcessor.cachedState(for: "codex-paused", in: stateDir))
+            obs.applyHookState(state, now: makeContext().now)
+            return obs
+        }
+        try send("UserPromptSubmit")
+        for answer in ["PostToolUse", "PreToolUse", "StopCancelled"] {
+            try send("PermissionRequest")
+            guard case .waiting(.permission, _, _) = try restored().liveSignal else { return XCTFail("lost permission") }
+            try send(answer)
+            let obs = try restored()
+            XCTAssertEqual(obs.liveSignal, .none)
+            XCTAssertFalse(obs.activities.contains { $0.status == .waitingForInput })
+            XCTAssertEqual(obs.isActivelyExecuting, answer != "StopCancelled")
+        }
+        XCTAssertEqual(try restored().terminalStatus, .cancelled)
+    }
+
     // MARK: - 1. Grok Build Fixtures
 
     func testGrokLifecycleToolsAttentionAndStalePromptId() throws {
@@ -998,6 +1140,118 @@ final class HookBridgeFixtureTests: XCTestCase {
         XCTAssertTrue(adapter.isHostRunning(in: guiAndDaemon))
         XCTAssertEqual(adapter.hostWatchPids(in: guiAndDaemon), [59043])
         XCTAssertTrue(HostAppAdapterRegistry.authoritativeHosts.contains(.orca))
+    }
+
+    func testUnavailableOrcaSnapshotPreservesCardsUntilConfirmedEmpty() throws {
+        let url = OrcaSessionDiscovery.databaseURL(homeDir: homeDir)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let gui = HostProcessSnapshot(pid: 1001, ppid: 1, comm: "Orca")
+        var engine = WorkflowEngine()
+        engine.start(WorkflowDefinition(id: "pi-preserve", title: "Open", brand: .pi, mode: .activity, hostApp: .orca))
+        func scan() -> Int {
+            let snapshot = HostAppAdapterRegistry.snapshot(in: [gui], enabledHostApps: [.orca],
+                                                           homeDir: homeDir, stateDir: stateDir, now: Date())
+            return engine.reconcileDiscoveredTabs(snapshot.tabs, policy: TerminalVisibilityPolicy(),
+                authoritativeHosts: HostAppAdapterRegistry.authoritativeHosts.subtracting(snapshot.unavailable)).removed
+        }
+        XCTAssertEqual(scan(), 0)
+        try createSyntheticOrcaDB(at: url, rows: [])
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, "BEGIN EXCLUSIVE", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(scan(), 0)
+        XCTAssertEqual(sqlite3_exec(db, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, "INSERT INTO agent_session_tabs VALUES ('tab', 'missing', 0)", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(scan(), 0)
+        XCTAssertEqual(sqlite3_exec(db, "DELETE FROM agent_session_tabs", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(scan(), 1)
+    }
+
+    func testOrcaNativeIDsWithSamePrefixStayDistinctBeforeAndAfterHook() throws {
+        let ids = ["0123456789abcdef-a", "0123456789abcdef-b"]
+        let url = tmpRoot.appendingPathComponent("sessions.db")
+        try createSyntheticOrcaDB(at: url, rows: ids.enumerated().map { index, id in
+            (index, "tab-\(index)", ["provider": "codex"], id)
+        })
+        func discoveredIDs() -> [String] {
+            OrcaSessionDiscovery.discoverTabs(livePids: [], homeDir: homeDir,
+                                              stateDir: stateDir, dbURL: url).map(\.workflowId)
+        }
+        let before = discoveredIDs()
+        XCTAssertEqual(Set(before).count, 2)
+        for (index, id) in ids.enumerated() {
+            let output = try feed(brand: .codex, ["hook_event_name": "UserPromptSubmit", "thread_id": id],
+                                  env: ["__CFBundleIdentifier": "com.stablyai.orca"])
+            guard case .start(let def) = output.requests.first else { return XCTFail("missing start") }
+            XCTAssertEqual(def.id, before[index])
+        }
+        XCTAssertEqual(discoveredIDs(), before)
+    }
+
+    func testOrcaWaitingRelayExitNewTurnAndNewerFailedSnapshot() throws {
+        let t = makeContext().now
+        let sid = "native-12345"
+        let env = ["__CFBundleIdentifier": "com.stablyai.orca"]
+        func send(_ name: String, at offset: Double) throws {
+            _ = try feed(brand: .pi, ["hook_event_name": name, "session_id": sid, "kind": "select"],
+                         env: env, now: t.addingTimeInterval(offset))
+        }
+        try send("UserPromptSubmit", at: 0)
+        try send("UIPromptStart", at: 1)
+        var engine = WorkflowEngine()
+        func scan(_ offset: Double, alive: Bool = true, outcome: String? = nil) throws -> WorkflowState {
+            let url = tmpRoot.appendingPathComponent(UUID().uuidString)
+            var record: [String: Any] = ["provider": "pi", "lease": ["ownerProcess": ["pid": 1002]]]
+            if let outcome {
+                record["lastTurn"] = ["state": "settled", "outcome": outcome, "reply": "done",
+                                      "at": t.addingTimeInterval(offset).timeIntervalSince1970 * 1000]
+            }
+            try createSyntheticOrcaDB(at: url, rows: [(0, "tab", record, "/tmp/test_\(sid).jsonl")])
+            let now = t.addingTimeInterval(offset)
+            let tabs = OrcaSessionDiscovery.discoverTabs(livePids: alive ? [1002] : [], homeDir: homeDir,
+                                                        stateDir: stateDir, dbURL: url, now: now)
+            _ = engine.reconcileDiscoveredTabs(tabs, policy: TerminalVisibilityPolicy(), now: now)
+            return try XCTUnwrap(engine.primaryWorkflow)
+        }
+        let waiting = try scan(2)
+        XCTAssertEqual(waiting.status, .waitingForInput)
+        XCTAssertEqual(waiting.attentionKind, .question)
+        let stopped = try scan(3, alive: false)
+        XCTAssertEqual(stopped.status, .succeeded)
+        XCTAssertNil(stopped.attentionKind)
+        XCTAssertTrue(stopped.activityLog.allSatisfy { $0.status.isTerminal })
+        XCTAssertEqual(try scan(4).status, .succeeded, "A recycled PID cannot resurrect the prior turn")
+        try send("UserPromptSubmit", at: 5)
+        XCTAssertEqual(try scan(6).status, .running)
+        XCTAssertEqual(try scan(7, outcome: "failed").status, .failed)
+        XCTAssertEqual(engine.primaryWorkflow?.statusMessage, "done")
+        try send("UserPromptSubmit", at: 8)
+        XCTAssertEqual(try scan(9).status, .running)
+        XCTAssertEqual(try scan(10, outcome: "aborted").status, .cancelled)
+    }
+
+    func testAntigravityUnavailableDBIsNotAResumeSignal() throws {
+        let dir = homeDir.appendingPathComponent(".gemini/antigravity-cli/conversations")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let state = HookBridgeSessionState(workflowId: "antigravity-test", started: true)
+        HookBridgeProcessor.saveState(state, for: "antigravity-test", in: stateDir)
+        let ctx = AgentProcessObservationContext(pid: 101, startTime: .distantPast, cwd: nil,
+                                                  homeDir: homeDir, stateDir: stateDir)
+        func signal() -> HostLiveSignal { AntigravityAdapter().observeTab(context: ctx).liveSignal }
+        XCTAssertEqual(signal(), .none)
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dir.appendingPathComponent("test.db").path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(signal(), .none)
+        XCTAssertEqual(sqlite3_exec(db, "CREATE TABLE steps(idx INTEGER, status INTEGER, metadata BLOB)", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(signal(), .none)
+        XCTAssertEqual(sqlite3_exec(db, "INSERT INTO steps VALUES(1,9,NULL)", nil, nil, nil), SQLITE_OK)
+        guard case .waiting = signal() else { return XCTFail("expected waiting") }
+        XCTAssertEqual(sqlite3_exec(db, "BEGIN EXCLUSIVE", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(signal(), .none)
+        XCTAssertEqual(sqlite3_exec(db, "ROLLBACK; UPDATE steps SET status=2", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(signal(), .running)
     }
 
     private func createSyntheticOrcaDB(

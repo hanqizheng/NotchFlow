@@ -19,7 +19,7 @@ struct NotchFlowCLI {
         }
 
         let rest = Array(arguments.dropFirst())
-        let parsed = parseFlags(rest)
+        let parsed = try parseFlags(rest, wrappingCommand: command == "run")
         let socketPath = parsed.options["socket"] ?? NotchFlowIPC.defaultSocketPath
 
         switch command {
@@ -98,7 +98,7 @@ struct NotchFlowCLI {
             let status: StepStatus?
             if let rawStatus = parsed.options["status"] {
                 guard let s = StepStatus(rawValue: rawStatus) else {
-                    throw CLIError.invalidArgument("Invalid --status '\(rawStatus)'. Expected pending|running|succeeded|failed|skipped")
+                    throw CLIError.invalidArgument("Invalid --status '\(rawStatus)'. Expected pending|running|waitingForInput|succeeded|failed|skipped")
                 }
                 status = s
             } else {
@@ -164,6 +164,10 @@ struct NotchFlowCLI {
             _ = try UnixSocketClient.sendOnce(.dismiss(workflowId: workflowId), socketPath: socketPath)
 
         case "run":
+            let sources = [parsed.options["file"] != nil, parsed.options["step"] != nil, !parsed.positionals.isEmpty]
+            guard sources.filter({ $0 }).count <= 1 else {
+                throw CLIError.invalidArgument("Choose one of --file, --step, or a command")
+            }
             if let file = parsed.options["file"] {
                 let code = try WorkflowRunner.runFromFile(path: file, socketPath: socketPath)
                 if code != 0 { exit(code) }
@@ -183,19 +187,13 @@ struct NotchFlowCLI {
                 if code != 0 { exit(code) }
                 return
             }
-            // Allow `notchflow run -- <any shell command>` or `notchflow run <command...>`
-            let cmdTokens: [String]
-            if let sep = rest.firstIndex(of: "--") {
-                cmdTokens = Array(rest[rest.index(after: sep)...])
-            } else {
-                cmdTokens = parsed.positionals
-            }
-            guard !cmdTokens.isEmpty else {
+            let cmdTokens = parsed.positionals
+            guard let executable = cmdTokens.first, !executable.isEmpty else {
                 throw CLIError.missingArgument("Usage: notchflow run --file <workflow.json> | --step \"名称:命令\" ... | -- <command>")
             }
             let code = try WorkflowRunner.wrapSingleCommand(
                 title: parsed.options["title"],
-                command: cmdTokens.joined(separator: " "),
+                arguments: cmdTokens,
                 socketPath: socketPath
             )
             if code != 0 { exit(code) }
@@ -211,6 +209,8 @@ struct NotchFlowCLI {
             print(ZshHookGenerator.script(
                 thresholdSeconds: threshold,
                 agentThresholdSeconds: agentThreshold,
+                followTerminalThreshold: parsed.options["threshold"] == nil,
+                followAgentThreshold: parsed.options["agent-threshold"] == nil,
                 enabledTerminals: saved.enabledTerminalSet,
                 ignoredCommands: saved.ignoredCommands
             ))
@@ -225,6 +225,13 @@ struct NotchFlowCLI {
 
         case "setup":
             try handleSetup()
+
+        case "cache":
+            guard rest == ["prune"] || rest == ["clear"] else {
+                throw CLIError.invalidArgument("Usage: notchflow cache <prune|clear>")
+            }
+            let removed = try HookSessionCache.prune(maxInactive: rest == ["clear"] ? 0 : 500)
+            print("Removed \(removed) inactive Hook session(s).")
 
         case "doctor":
             try handleDoctor(socketPath: socketPath)
@@ -243,7 +250,7 @@ struct NotchFlowCLI {
         print("✓ Linked CLI at \(IntegrationManager.cliLinkPath)")
         let logs = try IntegrationManager.installDetectedAll(cliBinaryPath: currentBinary)
         if logs.isEmpty {
-            print("No supported terminal or AI CLI detected (iTerm2 / Grok Build / Claude Code / Pi).")
+            print("No detected integrations require setup.")
         } else {
             for line in logs {
                 print("✓ \(line)")
@@ -343,7 +350,7 @@ struct NotchFlowCLI {
         return value
     }
 
-    private static func parseFlags(_ args: [String]) -> ParsedFlags {
+    private static func parseFlags(_ args: [String], wrappingCommand: Bool) throws -> ParsedFlags {
         var options: [String: String] = [:]
         var repeated: [String: [String]] = [:]
         var positionals: [String] = []
@@ -356,17 +363,24 @@ struct NotchFlowCLI {
             }
             if token.hasPrefix("--") {
                 let key = String(token.dropFirst(2))
-                if index + 1 < args.count {
-                    let value = args[index + 1]
-                    options[key] = value
-                    repeated[key, default: []].append(value)
-                    index += 2
-                    continue
+                if wrappingCommand && !["file", "step", "title", "subtitle", "icon", "accent", "socket"].contains(key) {
+                    throw CLIError.invalidArgument("Unknown run option --\(key)")
                 }
+                guard index + 1 < args.count, args[index + 1] != "--" else {
+                    throw CLIError.missingArgument("Missing value for --\(key)")
+                }
+                let value = args[index + 1]
+                options[key] = value
+                repeated[key, default: []].append(value)
+                index += 2
+            } else if wrappingCommand {
+                // All tokens from the executable onwards belong to the child.
+                positionals.append(contentsOf: args[index...])
+                break
             } else {
                 positionals.append(token)
+                index += 1
             }
-            index += 1
         }
         return ParsedFlags(options: options, repeated: repeated, positionals: positionals)
     }
@@ -378,14 +392,15 @@ struct NotchFlowCLI {
         USAGE:
           notchflow setup
           notchflow doctor
+          notchflow cache <prune|clear>
           notchflow ping
-          notchflow integrate <status|install|uninstall> [all|iterm2-zsh|grok|claude|pi]
+          notchflow integrate <status|install|uninstall> [all|iterm2-zsh|grok|claude|pi|antigravity|codex]
           notchflow run --file <workflow.json>
           notchflow run --title <title> --step "Build:swift build" --step "Test:swift test"
-          notchflow run [--title <title>] -- <any shell command>
-          notchflow shell-hook zsh [--threshold <seconds>]
+          notchflow run [--title <title>] -- <executable> [args...]
+          notchflow shell-hook zsh [--threshold <seconds>] [--agent-threshold <seconds>]
           notchflow start --id <id> --title <title> [--subtitle <text>] [--icon <sf-symbol>] [--accent <#RRGGBB>] [--dismiss <sec>] (--step <id:title[:weight]> ... | --steps-json <json> | --file <workflow.json>)
-          notchflow step --id <workflowId> --step <stepId> [--status pending|running|succeeded|failed|skipped] [--progress 0..1] [--detail <text>] [--title <text>]
+          notchflow step --id <workflowId> --step <stepId> [--status pending|running|waitingForInput|succeeded|failed|skipped] [--progress 0..1] [--detail <text>] [--title <text>]
           notchflow activity --id <workflowId> --action <text> [--detail <text>] [--status running|waitingForInput|succeeded|failed] [--attention permission|question|confirmation]
           notchflow upsert-steps --id <workflowId> (--step <id:title[:weight]> ... | --steps-json <json>)
           notchflow finish --id <workflowId> [--message <text>]

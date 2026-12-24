@@ -1216,7 +1216,7 @@ final class WorkflowEngineTests: XCTestCase {
         XCTAssertEqual(stopGroups.count, 1)
     }
 
-    func testPrioritizedForCompactStackOrdersFailedWaitingRunningSucceededCancelled() {
+    func testPrioritizedForCompactStackOrdersWaitingFailedRunningSucceededCancelled() {
         let now = Date(timeIntervalSince1970: 50_000)
         var engine = WorkflowEngine()
         _ = engine.start(WorkflowDefinition(id: "wf-done", title: "Done", brand: .pi, mode: .activity), now: now)
@@ -1234,7 +1234,7 @@ final class WorkflowEngineTests: XCTestCase {
         _ = engine.complete(workflowId: "wf-cancel", status: .cancelled, message: "abort", now: now.addingTimeInterval(4))
 
         let ordered = WorkflowState.prioritizedForCompactStack(engine.activeWorkflows, preferredId: "wf-run-1")
-        XCTAssertEqual(ordered.map(\.id), ["wf-fail", "wf-wait", "wf-run-1", "wf-run-2", "wf-done", "wf-cancel"])
+        XCTAssertEqual(ordered.map(\.id), ["wf-wait", "wf-fail", "wf-run-1", "wf-run-2", "wf-done", "wf-cancel"])
 
         // When only running tasks exist, preferredId rises to the top of the stack
         let runningOnly = engine.activeWorkflows.filter { $0.status == .running }

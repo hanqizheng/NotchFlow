@@ -68,6 +68,7 @@ public enum TerminalWindowInspector {
                             try
                                 if (tty of s) is "\(safeTTY)" then
                                     select t
+                                    select s
                                     select w
                                     activate
                                     return "ok"
@@ -124,19 +125,19 @@ public enum TerminalWindowInspector {
                 try
                     set wName to (name of w) as text
                 end try
-                set isFront to (wId is frontId) or (wIdx is 1 and frontId is "")
+                set isFront to (wId is frontId and frontId is not "")
+                set curSid to ""
+                try
+                    set curSid to (unique id of current session of current tab of w) as text
+                end try
                 set tIdx to 0
                 repeat with t in tabs of w
                     set tIdx to tIdx + 1
-                    set curSid to ""
-                    try
-                        set curSid to (unique id of current session of t) as text
-                    end try
                     repeat with s in sessions of t
                         try
                             set sTty to (tty of s) as text
                             set sUid to (unique id of s) as text
-                            set isAct to (sUid is curSid)
+                            set isAct to (curSid is not "" and sUid is curSid)
                             set end of outLines to (wId & "\t" & wIdx & "\t" & tIdx & "\t" & isFront & "\t" & isAct & "\t" & sTty & "\t" & wName)
                         end try
                     end repeat

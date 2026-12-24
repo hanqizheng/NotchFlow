@@ -9,34 +9,16 @@ struct CompactIslandView: View {
     let statusColor: Color
     let language: AppLanguage
 
-    /// Workflows ordered strictly by compact-stack priority:
-    /// `failed` > `waitingForInput` > `running` > `succeeded` > `cancelled`.
-    private var compactOrderedWorkflows: [WorkflowState] {
-        WorkflowState.prioritizedForCompactStack(allWorkflows, preferredId: workflow.id)
-    }
-
-    /// Workflows eligible for the overlapping icon stack: failed, waitingForInput, and running.
-    /// Falls back to `[leadWorkflow]` when all tabs are idle/completed so idle mode stays minimal.
     private var stackedWorkflows: [WorkflowState] {
-        let notable = compactOrderedWorkflows.filter { !$0.status.isTerminal || $0.status == .failed }
-        if !notable.isEmpty {
-            return notable
-        }
-        return [leadWorkflow]
+        [workflow] + WorkflowState.prioritizedForCompactStack(
+            allWorkflows.filter { $0.id != workflow.id && $0.isCompactCandidate }
+        )
     }
 
-    /// The top-most workflow in the stack (highest status priority). Right-wing duration/status always tracks this item.
-    private var leadWorkflow: WorkflowState {
-        compactOrderedWorkflows.first ?? workflow
-    }
-
-    private var leadStatusColor: Color {
-        NeonPalette.color(for: leadWorkflow.status, customAccentHex: leadWorkflow.accentColorHex)
-    }
+    private var waitingCount: Int { allWorkflows.filter { $0.status.needsUserAttention }.count }
 
     private var hasAnyLiveTimer: Bool {
-        stackedWorkflows.contains(where: { $0.isActivityMode && !$0.status.isTerminal })
-            || (leadWorkflow.isActivityMode && !leadWorkflow.status.isTerminal)
+        waitingCount == 0 && workflow.showsLiveTabDuration
     }
 
     var body: some View {
@@ -58,23 +40,23 @@ struct CompactIslandView: View {
 
     private var leftWing: some View {
         HStack(spacing: 5) {
-            if leadWorkflow.isActivityMode {
+            if workflow.isActivityMode {
                 overlappingBrandStack
             } else {
-                if let brand = leadWorkflow.brand {
+                if let brand = workflow.brand {
                     BrandIconBadge(
                         brand: brand,
-                        status: leadWorkflow.status,
-                        statusColor: leadStatusColor,
+                        status: workflow.status,
+                        statusColor: statusColor,
                         size: 20,
                         enableNeon: false
                     )
                     .fixedSize()
                 } else {
                     AnimatedStatusLogo(
-                        status: leadWorkflow.status,
-                        iconName: leadWorkflow.icon,
-                        neonColor: leadStatusColor,
+                        status: workflow.status,
+                        iconName: workflow.icon,
+                        neonColor: statusColor,
                         size: 14,
                         enableNeon: false
                     )
@@ -84,16 +66,17 @@ struct CompactIslandView: View {
                 stepCounterView
             }
         }
-        .padding(.leading, leadWorkflow.isActivityMode ? 9 : 9)
+        .padding(.leading, 9)
         .padding(.trailing, 4)
     }
 
-    /// Renders up to 3 overlapping brand badges ordered by priority (`failed` > `waitingForInput` > `running` > `succeeded`).
+    /// Renders up to 3 overlapping brand badges ordered by priority (`waitingForInput` > `failed` > `running` > `succeeded`).
     /// Index 0 (highest priority) sits on the leftmost/frontmost layer (`x = 0`) and each lower-priority icon
     /// peeks out to the right so every badge's bottom-right corner status dot stays unobstructed.
     private var overlappingBrandStack: some View {
-        let visible = Array(stackedWorkflows.prefix(3))
-        let overflowCount = max(0, stackedWorkflows.count - visible.count)
+        let stack = stackedWorkflows
+        let visible = Array(stack.prefix(3))
+        let overflowCount = max(0, stack.count - visible.count)
         let badgeSize: CGFloat = visible.count > 1 ? 19 : 20
         let overlapStep: CGFloat = visible.count >= 3 ? 11 : 12
         let totalStackWidth = badgeSize + CGFloat(max(0, visible.count - 1)) * overlapStep
@@ -140,10 +123,10 @@ struct CompactIslandView: View {
             Text("\(currentStepNumber)")
                 .font(.system(size: 16, weight: .heavy, design: .rounded))
                 .monospacedDigit()
-                .foregroundStyle(leadWorkflow.status.isTerminal ? leadStatusColor : .white)
+                .foregroundStyle(workflow.status.isTerminal ? statusColor : .white)
                 .contentTransition(.numericText())
 
-            Text("/\(leadWorkflow.steps.count)")
+            Text("/\(workflow.steps.count)")
                 .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(.white.opacity(0.48))
@@ -156,8 +139,11 @@ struct CompactIslandView: View {
 
     private func rightWing(now: Date) -> some View {
         VStack(alignment: .trailing, spacing: 2.5) {
-            if leadWorkflow.status == .waitingForInput {
-                Text(L10n.attentionCompactBadge(leadWorkflow.attentionKind, lang: language))
+            if waitingCount > 0 {
+                let label = waitingCount == 1 && workflow.status == .waitingForInput
+                    ? L10n.attentionCompactBadge(workflow.attentionKind, lang: language)
+                    : (language == .zhHans ? "\(waitingCount) 待办" : "\(waitingCount) pending")
+                Text(label)
                     .font(.system(size: 12, weight: .semibold, design: .rounded))
                     .foregroundStyle(NeonPalette.waitingAmber)
                     .lineLimit(1)
@@ -165,12 +151,12 @@ struct CompactIslandView: View {
             } else {
                 Text(rightCompactLabel(now: now))
                     .font(.system(
-                        size: leadWorkflow.isActivityMode ? 12.5 : 14,
+                        size: workflow.isActivityMode ? 12.5 : 14,
                         weight: .bold,
-                        design: leadWorkflow.isActivityMode ? .monospaced : .rounded
+                        design: workflow.isActivityMode ? .monospaced : .rounded
                     ))
                     .monospacedDigit()
-                    .foregroundStyle(leadWorkflow.status.isTerminal ? leadStatusColor : .white.opacity(0.95))
+                    .foregroundStyle(workflow.status.isTerminal ? statusColor : .white.opacity(0.95))
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                     .contentTransition(.numericText())
@@ -185,11 +171,11 @@ struct CompactIslandView: View {
     }
 
     private var workflowPagerDots: some View {
-        let visible = Array(compactOrderedWorkflows.prefix(5))
+        let visible = [workflow] + WorkflowState.prioritizedForCompactStack(allWorkflows.filter { $0.id != workflow.id }).prefix(4)
         return HStack(spacing: 3) {
             ForEach(visible) { item in
-                let isLead = item.id == leadWorkflow.id
-                let isActive = !item.status.isTerminal || item.status == .failed
+                let isLead = item.id == workflow.id
+                let isActive = item.isCompactCandidate
                 let itemColor = NeonPalette.color(for: item.status, customAccentHex: item.accentColorHex)
                 let fillOpacity: Double = isLead ? 1.0 : (isActive ? 0.82 : 0.28)
                 let dotWidth: CGFloat = isLead ? 10 : (isActive ? 5.5 : 3.5)
@@ -202,26 +188,26 @@ struct CompactIslandView: View {
     }
 
     private var currentStepNumber: Int {
-        if leadWorkflow.status == .succeeded {
-            return leadWorkflow.steps.count
+        if workflow.status == .succeeded {
+            return workflow.steps.count
         }
-        if let idx = leadWorkflow.steps.firstIndex(where: { $0.status == .running }) {
+        if let idx = workflow.steps.firstIndex(where: { $0.status == .running }) {
             return idx + 1
         }
-        return leadWorkflow.completedStepCount
+        return workflow.completedStepCount
     }
 
     private func rightCompactLabel(now: Date) -> String {
-        if leadWorkflow.isActivityMode {
+        if workflow.isActivityMode {
             // Always match the top-most (highest-priority) workflow in the overlapping stack.
-            return DurationFormatter.compact(leadWorkflow.elapsedDuration(at: now))
+            return DurationFormatter.compact(workflow.elapsedDuration(at: now))
         }
 
-        switch leadWorkflow.status {
+        switch workflow.status {
         case .running:
-            return "\(Int((leadWorkflow.overallProgress * 100).rounded()))%"
+            return "\(Int((workflow.overallProgress * 100).rounded()))%"
         case .waitingForInput:
-            return L10n.attentionCompactBadge(leadWorkflow.attentionKind, lang: language)
+            return L10n.attentionCompactBadge(workflow.attentionKind, lang: language)
         case .succeeded:
             return "100%"
         case .failed:

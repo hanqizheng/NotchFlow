@@ -2,6 +2,10 @@ import Foundation
 
 /// Shared stateless parsing utilities reused across per-brand `AgentAdapter` implementations.
 enum AgentParsingHelpers {
+    static func promptId(in event: [String: Any]) -> String? {
+        extractPromptText(from: event, keys: ["turn_id", "turnId", "prompt_id", "promptId"])
+    }
+
     static func shortText(_ text: String, limit: Int) -> String {
         let collapsed = text
             .replacingOccurrences(of: "\n", with: " ")
@@ -283,7 +287,7 @@ enum AgentParsingHelpers {
             || lowerTool.contains("mode")
             || lowerTool.contains("plan")
         if isDeclinedInteractive && isUserAbortError {
-            return .turnCancelled(message: err ?? "Cancelled by user", promptId: nil)
+            return .turnCancelled(message: err ?? "Cancelled by user", promptId: promptId(in: event))
         }
         let failDetail: String?
         if let err, let inputDetail, !err.isEmpty, err != inputDetail {
@@ -313,7 +317,7 @@ enum AgentParsingHelpers {
             return .attentionRequested(entryId: nil, action: action, detail: detail, kind: .question, prompt: nil)
         }
         if notifType == "idle_prompt" {
-            return .turnFinished(summary: extractCompletionSummary(from: event), promptId: nil)
+            return .turnFinished(summary: extractCompletionSummary(from: event), promptId: promptId(in: event))
         }
         return .ignore
     }
@@ -385,52 +389,50 @@ enum AgentParsingHelpers {
         sessionId: String,
         in stateDir: URL = HookBridgeProcessor.defaultStateDir
     ) -> HookBridgeSessionState? {
-        let rawKey = "\(brand.rawValue)-\(sessionId)"
-        let url = HookBridgeProcessor.stateURL(for: rawKey, in: stateDir)
-        guard let data = try? Data(contentsOf: url),
-              let state = try? JSONDecoder().decode(HookBridgeSessionState.self, from: data) else {
-            return nil
-        }
-        return state
+        HookBridgeProcessor.cachedState(for: "\(brand.rawValue)-\(sessionId)", in: stateDir)
     }
 
-    /// Finds the most recently updated cached HookBridge session state matching `(brand, cwd, processStartTime)`
-    /// for CLIs that do not publish a PID-to-session file on disk (Antigravity / Codex).
+    /// A controlling TTY is stronger evidence than a recently updated file in
+    /// the same directory. Older hooks and detached processes may have no TTY.
     static func findMatchingHookSessionState(
         brand: BrandKind,
-        cwd: String?,
-        processStartTime: Date,
-        in stateDir: URL = HookBridgeProcessor.defaultStateDir
+        context: AgentProcessObservationContext
     ) -> (sessionId: String, state: HookBridgeSessionState)? {
         guard let urls = try? FileManager.default.contentsOfDirectory(
-            at: stateDir,
+            at: context.stateDir,
             includingPropertiesForKeys: [.contentModificationDateKey],
             options: [.skipsHiddenFiles]
         ) else {
             return nil
         }
         let prefix = "\(brand.rawValue)-"
-        let cutoff = processStartTime.addingTimeInterval(-15)
+        let cutoff = context.startTime.addingTimeInterval(-15)
         let candidates = urls
             .filter { $0.pathExtension == "json" && $0.lastPathComponent.hasPrefix(prefix) }
             .compactMap { url -> (URL, Date)? in
                 let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                 return mtime >= cutoff ? (url, mtime) : nil
             }
-            .sorted { $0.1 > $1.1 }
+            .sorted { $0.1 == $1.1 ? $0.0.path < $1.0.path : $0.1 > $1.1 }
 
+        var fallback: (String, HookBridgeSessionState)?
         for (url, _) in candidates {
             guard let data = try? Data(contentsOf: url),
                   let state = try? JSONDecoder().decode(HookBridgeSessionState.self, from: data) else {
                 continue
             }
-            if let cwd, let root = state.workspaceRoot, !root.isEmpty, root != cwd {
+            guard !state.workflowId.isEmpty, !context.claimedWorkflowIds.contains(state.workflowId),
+                  state.hostApp == nil else { continue }
+            let stem = url.deletingPathExtension().lastPathComponent
+            let sessionId = state.nativeSessionId ?? String(stem.dropFirst(prefix.count))
+            if let tty = context.terminalTTY, let owner = state.terminalTTY {
+                if tty == owner { return (sessionId, state) }
                 continue
             }
-            let stem = url.deletingPathExtension().lastPathComponent
-            let sessionId = stem.hasPrefix(prefix) ? String(stem.dropFirst(prefix.count)) : stem
-            return (sessionId, state)
+            if let cwd = context.cwd, let root = state.workspaceRoot, !root.isEmpty, root != cwd { continue }
+            if context.terminalTTY == nil { return (sessionId, state) }
+            if fallback == nil { fallback = (sessionId, state) }
         }
-        return nil
+        return fallback
     }
 }

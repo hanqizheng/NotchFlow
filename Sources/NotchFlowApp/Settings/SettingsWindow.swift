@@ -3,6 +3,7 @@ import NotchFlowCore
 import SwiftUI
 
 enum SettingsSection: String, CaseIterable, Identifiable {
+    case attention
     case sourcesSync
     case agentsHooks
     case filters
@@ -13,6 +14,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 
     var iconName: String {
         switch self {
+        case .attention: return "bell.badge"
         case .sourcesSync: return "macwindow.on.rectangle"
         case .agentsHooks: return "point.3.connected.trianglepath.dotted"
         case .filters: return "line.3.horizontal.decrease.circle.fill"
@@ -23,6 +25,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 
     func title(lang: AppLanguage) -> String {
         switch self {
+        case .attention: return lang == .zhHans ? "提醒与隐私" : "Alerts & Privacy"
         case .sourcesSync: return L10n.sectionSourcesSync(lang)
         case .agentsHooks: return L10n.sectionAgentsHooks(lang)
         case .filters: return L10n.sectionFilters(lang)
@@ -92,7 +95,6 @@ struct SettingsRootView: View {
     @Bindable var settingsStore: SettingsStore
     let cliBinaryPath: String
 
-    @State private var selectedSection: SettingsSection = .sourcesSync
     @State private var searchText: String = ""
     @State private var integrationItems: [IntegrationStatusItem] = IntegrationManager.statusAll()
     @State private var launchAtLoginStatus: LaunchAtLoginStatus = LaunchAtLoginManager.currentStatus()
@@ -108,6 +110,7 @@ struct SettingsRootView: View {
         return SettingsSection.allCases.filter { sec in
             sec.title(lang: lang).lowercased().contains(q)
                 || sec.rawValue.lowercased().contains(q)
+                || (sec == .attention && ["peek", "alert", "privacy", "提醒", "隐私", "待办", "授权"].contains(where: { q.contains($0) }))
                 || (sec == .sourcesSync && (q.contains("term") || q.contains("iterm") || q.contains("ghostty") || q.contains("wez") || q.contains("kitty") || q.contains("warp") || q.contains("orca") || q.contains("cursor") || q.contains("vscode") || q.contains("windsurf") || q.contains("zed") || q.contains("ade") || q.contains("host") || q.contains("window") || q.contains("tab") || q.contains("窗口") || q.contains("宿主") || q.contains("标签") || q.contains("模式") || q.contains("同步")))
                 || (sec == .agentsHooks && (q.contains("hook") || q.contains("agent") || q.contains("claude") || q.contains("grok") || q.contains("pi") || q.contains("codex") || q.contains("antigravity") || q.contains("socket") || q.contains("ipc") || q.contains("cli") || q.contains("zsh") || q.contains("接入") || q.contains("协议")))
                 || (sec == .filters && (q.contains("filter") || q.contains("ignore") || q.contains("threshold") || q.contains("brand") || q.contains("node") || q.contains("rust") || q.contains("go") || q.contains("deepseek") || q.contains("过滤") || q.contains("忽略") || q.contains("阈值") || q.contains("运行时")))
@@ -239,9 +242,9 @@ struct SettingsRootView: View {
     }
 
     private func sidebarRow(_ section: SettingsSection) -> some View {
-        let isSelected = selectedSection == section
+        let isSelected = settingsStore.selectedSection == section
         return Button {
-            selectedSection = section
+            settingsStore.selectedSection = section
         } label: {
             HStack(spacing: 10) {
                 ZStack {
@@ -289,7 +292,7 @@ struct SettingsRootView: View {
     private var detailPane: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Text(selectedSection.title(lang: lang))
+                Text(settingsStore.selectedSection.title(lang: lang))
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.white)
 
@@ -317,7 +320,9 @@ struct SettingsRootView: View {
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 18) {
-                    switch selectedSection {
+                    switch settingsStore.selectedSection {
+                    case .attention:
+                        AttentionSettingsView(settings: settingsStore)
                     case .sourcesSync:
                         sourcesSyncContent
                     case .agentsHooks:
@@ -333,6 +338,7 @@ struct SettingsRootView: View {
                 .padding(.horizontal, 22)
                 .padding(.vertical, 18)
             }
+            .id(settingsStore.selectedSection)
         }
     }
 
@@ -806,6 +812,10 @@ struct SettingsRootView: View {
                     .font(.system(size: 12, design: .monospaced))
                 }
 
+                if let error = settingsStore.shellRefreshError {
+                    Text(error).foregroundStyle(.orange)
+                }
+
                 SettingsRowDivider()
 
                 VStack(alignment: .leading, spacing: 8) {
@@ -914,6 +924,13 @@ struct SettingsRootView: View {
                 .buttonStyle(RaycastPillButtonStyle())
             }
 
+            if !settingsStore.shortcutFailures.isEmpty {
+                let keys = settingsStore.shortcutFailures.values.sorted().joined(separator: ", ")
+                Text(lang == .zhHans ? "快捷键注册失败，可能已被占用。请重新设置 \(keys)" :
+                     "Could not register \(keys). Choose another shortcut or check for conflicts.")
+                    .foregroundStyle(.orange)
+            }
+
             SettingsCardGroup {
                 SettingsRow(
                     icon: "command",
@@ -948,6 +965,20 @@ struct SettingsRootView: View {
                             settingsStore.resetExpandShortcut()
                         }
                         .buttonStyle(RaycastPillButtonStyle())
+                    }
+                }
+
+                SettingsRowDivider()
+
+                SettingsRow(
+                    icon: "tray.full",
+                    title: lang == .zhHans ? "前往下一个待办" : "Next pending request",
+                    subtitle: lang == .zhHans ? "从等待最久的会话开始循环" : "Cycle through requests, oldest first"
+                ) {
+                    HStack(spacing: 8) {
+                        ShortcutRecorderButton(binding: $settingsStore.nextPendingShortcut, language: lang)
+                        Button(L10n.resetDefault(lang)) { settingsStore.nextPendingShortcut = .defaultNextPending }
+                            .buttonStyle(RaycastPillButtonStyle())
                     }
                 }
 
@@ -1269,281 +1300,6 @@ struct SettingsRootView: View {
                     toastMessage = nil
                 }
             }
-        }
-    }
-}
-
-// MARK: - Native Liquid Glass (macOS 26+) & Translucent Backdrop Components
-
-private struct SettingsWindowBackdropView: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = .sidebar
-        view.blendingMode = .behindWindow
-        view.state = .active
-        view.autoresizingMask = [.width, .height]
-        view.appearance = NSAppearance(named: .darkAqua)
-        return view
-    }
-
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
-}
-
-private struct LiquidGlassCapsuleModifier: ViewModifier {
-    var fallbackOpacity: Double = 0.08
-    var interactive: Bool = false
-
-    func body(content: Content) -> some View {
-        #if compiler(>=6.2)
-        if #available(macOS 26.0, *) {
-            if interactive {
-                content.glassEffect(.regular.interactive(), in: .capsule)
-            } else {
-                content.glassEffect(.regular, in: .capsule)
-            }
-        } else {
-            content.background(
-                Capsule()
-                    .fill(Color.white.opacity(fallbackOpacity))
-            )
-        }
-        #else
-        content.background(
-            Capsule()
-                .fill(Color.white.opacity(fallbackOpacity))
-        )
-        #endif
-    }
-}
-
-private struct SettingsSectionLabel: View {
-    let title: String
-    init(_ title: String) { self.title = title }
-
-    var body: some View {
-        Text(title)
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(.white.opacity(0.6))
-            .padding(.leading, 4)
-            .padding(.bottom, -6)
-    }
-}
-
-private struct SettingsCardGroup<Content: View>: View {
-    @ViewBuilder let content: () -> Content
-
-    var body: some View {
-        VStack(spacing: 0) {
-            content()
-        }
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.white.opacity(0.045))
-        )
-    }
-}
-
-private struct SettingsRowDivider: View {
-    var body: some View {
-        Rectangle()
-            .fill(Color.white.opacity(0.06))
-            .frame(height: 1)
-            .padding(.leading, 50)
-    }
-}
-
-private struct SelectableOptionRow: View {
-    let title: String
-    let subtitle: String
-    let selected: Bool
-    let accent: Color
-    let onSelect: () -> Void
-
-    var body: some View {
-        Button(action: onSelect) {
-            HStack(spacing: 12) {
-                ZStack {
-                    Circle()
-                        .fill(selected ? accent.opacity(0.22) : Color.white.opacity(0.08))
-                        .frame(width: 20, height: 20)
-                    if selected {
-                        Circle()
-                            .fill(accent)
-                            .frame(width: 9, height: 9)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                        .foregroundStyle(.white)
-                    Text(subtitle)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.white.opacity(0.5))
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 8)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(selected ? Color.white.opacity(0.04) : Color.clear)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-private struct SettingsRow<Accessory: View>: View {
-    let icon: String
-    let title: String
-    let subtitle: String
-    @ViewBuilder let accessory: () -> Accessory
-
-    var body: some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.white.opacity(0.08))
-                    .frame(width: 24, height: 24)
-                Image(systemName: icon)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.85))
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.white)
-                Text(subtitle)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.5))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-
-            Spacer(minLength: 10)
-
-            accessory()
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-    }
-}
-
-private struct StatusChip: View {
-    let text: String
-    let color: Color
-
-    var body: some View {
-        Text(text)
-            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-            .foregroundStyle(color)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2.5)
-            .background(
-                Capsule().fill(color.opacity(0.14))
-            )
-    }
-}
-
-private struct RaycastPillButtonStyle: ButtonStyle {
-    var emphasized: Bool = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        let label = configuration.label
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(.white.opacity(configuration.isPressed ? 0.72 : 0.94))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-
-        #if compiler(>=6.2)
-        if #available(macOS 26.0, *) {
-            label
-                .glassEffect(
-                    emphasized
-                        ? .regular.tint(Color.white.opacity(0.14)).interactive()
-                        : .regular.interactive(),
-                    in: .capsule
-                )
-        } else {
-            label
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(
-                            emphasized
-                                ? Color.white.opacity(configuration.isPressed ? 0.22 : 0.16)
-                                : Color.white.opacity(configuration.isPressed ? 0.16 : 0.10)
-                        )
-                )
-        }
-        #else
-        label
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(
-                        emphasized
-                            ? Color.white.opacity(configuration.isPressed ? 0.22 : 0.16)
-                            : Color.white.opacity(configuration.isPressed ? 0.16 : 0.10)
-                    )
-            )
-        #endif
-    }
-}
-
-// MARK: - Interactive Shortcut Recorder
-
-private struct ShortcutRecorderButton: View {
-    @Binding var binding: ShortcutBinding
-    let language: AppLanguage
-    @State private var isRecording = false
-    @State private var monitor: Any?
-
-    var body: some View {
-        Button {
-            if isRecording {
-                stopRecording()
-            } else {
-                startRecording()
-            }
-        } label: {
-            Text(isRecording ? L10n.recordingPrompt(language) : binding.displayLabel)
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .foregroundStyle(isRecording ? Color(red: 0.34, green: 0.80, blue: 1.0) : .white)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 5.5)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(isRecording ? Color(red: 0.24, green: 0.62, blue: 0.98).opacity(0.22) : Color.white.opacity(0.12))
-                )
-        }
-        .buttonStyle(.plain)
-        .onDisappear {
-            stopRecording()
-        }
-    }
-
-    private func startRecording() {
-        isRecording = true
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            if event.keyCode == 53 {
-                stopRecording()
-                return nil
-            }
-            if let captured = GlobalHotKeyManager.binding(from: event) {
-                binding = captured
-                stopRecording()
-                return nil
-            }
-            return event
-        }
-    }
-
-    private func stopRecording() {
-        isRecording = false
-        if let monitor {
-            NSEvent.removeMonitor(monitor)
-            self.monitor = nil
         }
     }
 }

@@ -41,7 +41,7 @@ let package = Package(
         ),
         .testTarget(
             name: "NotchFlowCoreTests",
-            dependencies: ["NotchFlowCore"],
+            dependencies: ["NotchFlowCore", "NotchFlowCLI", "NotchFlowApp"],
             path: "Tests/NotchFlowCoreTests"
         )
     ]

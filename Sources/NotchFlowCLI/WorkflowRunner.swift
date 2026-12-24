@@ -79,9 +79,14 @@ enum WorkflowRunner {
 
     static func wrapSingleCommand(
         title: String?,
-        command: String,
+        arguments: [String],
         socketPath: String
     ) throws -> Int32 {
+        guard let name = arguments.first, let executable = resolveExecutable(name) else {
+            fputs("notchflow: command not found: \(arguments.first ?? "")\n", stderr)
+            return 127
+        }
+        let command = arguments.joined(separator: " ") // Display only.
         let displayTitle = title ?? summarizeCommand(command)
         let cwdPath = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).standardizedFileURL.path
         let homePath = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
@@ -91,16 +96,33 @@ enum WorkflowRunner {
             title: displayTitle,
             subtitle: subtitle,
             brand: brand,
-            command: command,
+            executable: executable,
+            arguments: arguments,
             socketPath: socketPath
         )
+    }
+
+    private static func resolveExecutable(_ name: String) -> String? {
+        if name.contains("/") { return URL(fileURLWithPath: name).path }
+        let path = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
+        for directory in path.split(separator: ":", omittingEmptySubsequences: false) {
+            let base = directory.isEmpty ? "." : String(directory)
+            let candidate = URL(fileURLWithPath: base, isDirectory: true).appendingPathComponent(name).path
+            var isDirectory: ObjCBool = false
+            if FileManager.default.fileExists(atPath: candidate, isDirectory: &isDirectory),
+               !isDirectory.boolValue, FileManager.default.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+        return nil
     }
 
     private static func executeActivityCommand(
         title: String,
         subtitle: String?,
         brand: BrandKind,
-        command: String,
+        executable: String,
+        arguments: [String],
         socketPath: String
     ) throws -> Int32 {
         let workflowId = "act-\(brand.rawValue)-\(ProcessInfo.processInfo.processIdentifier)-\(Int(Date().timeIntervalSince1970))"
@@ -132,12 +154,12 @@ enum WorkflowRunner {
             accentColor: brand.defaultAccentHex,
             autoDismissSeconds: nil,
             currentAction: title,
-            currentDetail: command,
+            currentDetail: arguments.joined(separator: " "),
             steps: []
         )))
 
-        let result = runShellCommand(
-            command,
+        let result = runProcess(
+            executable: executable, arguments: Array(arguments.dropFirst()),
             cwd: nil,
             onOutputLine: { line in
                 let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -219,8 +241,8 @@ enum WorkflowRunner {
                 title: nil
             ))
 
-            let result = runShellCommand(
-                step.command,
+            let result = runProcess(
+                executable: "/bin/zsh", arguments: ["-lc", step.command],
                 cwd: step.cwd ?? spec.cwd,
                 onOutputLine: { line in
                     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -278,14 +300,15 @@ enum WorkflowRunner {
         let lastErrorLine: String?
     }
 
-    private static func runShellCommand(
-        _ command: String,
+    private static func runProcess(
+        executable: String,
+        arguments: [String],
         cwd: String?,
         onOutputLine: @escaping @Sendable (String) -> Void
     ) -> CommandResult {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        process.arguments = ["-lc", command]
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
         if let cwd, !cwd.isEmpty {
             process.currentDirectoryURL = URL(fileURLWithPath: cwd)
         }
@@ -297,34 +320,30 @@ enum WorkflowRunner {
 
         let capture = OutputCapture(onOutputLine: onOutputLine)
 
-        outPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if !data.isEmpty { capture.handleChunk(data, isStdErr: false) }
-        }
-        errPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if !data.isEmpty { capture.handleChunk(data, isStdErr: true) }
-        }
-
         do {
             try process.run()
-            process.waitUntilExit()
         } catch {
+            fputs("notchflow: \(error.localizedDescription)\n", stderr)
             return CommandResult(exitCode: 127, lastLine: nil, lastErrorLine: error.localizedDescription)
         }
 
-        outPipe.fileHandleForReading.readabilityHandler = nil
-        errPipe.fileHandleForReading.readabilityHandler = nil
-
-        let trailingOut = outPipe.fileHandleForReading.readDataToEndOfFile()
-        if !trailingOut.isEmpty { capture.handleChunk(trailingOut, isStdErr: false) }
-        let trailingErr = errPipe.fileHandleForReading.readDataToEndOfFile()
-        if !trailingErr.isEmpty { capture.handleChunk(trailingErr, isStdErr: true) }
-
+        // One reader per stream, through EOF. A trailing read must not race an
+        // outstanding readability callback or deliver output after completion.
+        let readers = DispatchGroup()
+        for (pipe, isError) in [(outPipe, false), (errPipe, true)] {
+            let handle = pipe.fileHandleForReading
+            DispatchQueue.global(qos: .userInitiated).async(group: readers) {
+                while let data = try? handle.read(upToCount: 16 * 1024), !data.isEmpty {
+                    capture.handleChunk(data, isStdErr: isError)
+                }
+            }
+        }
+        process.waitUntilExit()
+        readers.wait()
         let (finalOut, finalErr) = capture.snapshot()
 
         return CommandResult(
-            exitCode: process.terminationStatus,
+            exitCode: process.terminationReason == .uncaughtSignal ? 128 + process.terminationStatus : process.terminationStatus,
             lastLine: finalOut,
             lastErrorLine: finalErr
         )
@@ -398,194 +417,5 @@ enum WorkflowRunner {
             return trimmed
         }
         return String(trimmed.prefix(25)) + "…"
-    }
-}
-
-enum ZshHookGenerator {
-    static func script(
-        thresholdSeconds: Int = 3,
-        agentThresholdSeconds: Int = 1,
-        enabledTerminals: Set<TerminalAppKind> = Set(TerminalAppKind.allCases),
-        ignoredCommands: [String] = NotchFlowSettings.defaultIgnoredCommands
-    ) -> String {
-        let termProgramPatterns = enabledTerminals
-            .flatMap(\.termProgramValues)
-            .sorted()
-            .joined(separator: "|")
-        let termGuard: String
-        if termProgramPatterns.isEmpty {
-            termGuard = "return 0"
-        } else {
-            let kittyCheck = enabledTerminals.contains(.kitty) ? " || [[ -n \"$KITTY_WINDOW_ID\" ]]" : ""
-            termGuard = """
-            case "$TERM_PROGRAM" in
-              \(termProgramPatterns)) ;;
-              *) [[ -n "$ITERM_SESSION_ID" ]] && true\(kittyCheck) || return 0 ;;
-            esac
-            """
-        }
-
-        var ignorePatterns = ["notchflow*"]
-        for raw in ignoredCommands {
-            let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleaned.isEmpty else { continue }
-            let escaped = cleaned
-                .replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"")
-            ignorePatterns.append("\"\(escaped)\"|\"\(escaped) \"*")
-        }
-        let ignoreCasePattern = ignorePatterns.joined(separator: "|")
-
-        return """
-        # NotchFlow Multi-Terminal (Zsh) integration — raw terminal command sync
-        \(termGuard)
-
-        typeset -g __nf_cmd=""
-        typeset -g __nf_id=""
-        typeset -g __nf_brand=""
-        typeset -g __nf_start=0
-        typeset -g __nf_timer_pid=""
-        typeset -g __nf_threshold=\(max(0, thresholdSeconds))
-        typeset -g __nf_agent_threshold=\(max(0, agentThresholdSeconds))
-
-        __nf_detect_brand() {
-          local cmd="$1"
-          local word=""
-          for w in ${=cmd}; do
-            [[ "$w" == *=* && "$w" != -* ]] && continue
-            word="${w:t:l}"
-            break
-          done
-          case "$word" in
-            claude|claude-code)      echo "claude:native" ;;
-            grok|grok-build)         echo "grok:native" ;;
-            pi|pi-agent)
-              if [[ -f "$HOME/.pi/agent/extensions/notchflow.ts" ]]; then
-                echo "pi:native"
-              else
-                echo "pi:shell"
-              fi
-              ;;
-            codex|codex-cli)
-              if [[ -f "$HOME/.codex/hooks.json" ]] && grep -q "hook-bridge codex" "$HOME/.codex/hooks.json" 2>/dev/null; then
-                echo "codex:native"
-              else
-                echo "codex:shell"
-              fi
-              ;;
-            antigravity|agy)
-              if [[ -f "$HOME/.gemini/config/hooks.json" ]] && grep -q "hook-bridge antigravity" "$HOME/.gemini/config/hooks.json" 2>/dev/null; then
-                echo "antigravity:native"
-              else
-                echo "antigravity:shell"
-              fi
-              ;;
-            deepseek|deepseek-cli)   echo "deepseek:shell" ;;
-            node|npm|pnpm|yarn|npx|tsx|ts-node|bun|vite|next|nuxt|vitest|jest)
-                                     echo "node:shell" ;;
-            go|gofmt|golangci-lint|dlv)
-                                     echo "go:shell" ;;
-            cargo|rustc|rustup|rustfmt)
-                                     echo "rust:shell" ;;
-            *)                       echo "terminal:shell" ;;
-          esac
-        }
-
-        __nf_preexec() {
-          local cmd="$1"
-          case "$cmd" in
-            \(ignoreCasePattern))
-              __nf_cmd=""
-              return
-              ;;
-          esac
-
-          local detected="$(__nf_detect_brand "$cmd")"
-          local brand="${detected%%:*}"
-          local adapter="${detected##*:}"
-
-          # Grok Build and Claude Code report live tool events via native hooks
-          if [[ "$adapter" == "native" ]]; then
-            __nf_cmd=""
-            return
-          fi
-
-          __nf_cmd="$cmd"
-          __nf_brand="$brand"
-          # Reuse one stable workflow ID aligned with TTY discovery (term-tty-ttysXXX) so commands run in an
-          # already-discovered terminal tab merge seamlessly into the same tab.
-          local tty_short="${TTY:t}"
-          if [[ -n "$tty_short" ]]; then
-            __nf_id="term-tty-${tty_short}"
-          else
-            local pane_key="${ITERM_SESSION_ID:-shell-$$}"
-            pane_key="${pane_key//[^a-zA-Z0-9_-]/_}"
-            __nf_id="term-${pane_key}"
-          fi
-          __nf_start=$EPOCHSECONDS
-
-          local dir=""
-          if [[ "$PWD" != "$HOME" ]]; then
-            dir="${PWD:t}"
-          fi
-          local short_cmd="${cmd[1,32]}"
-          local delay="$__nf_threshold"
-          if [[ "$brand" == "codex" || "$brand" == "pi" || "$brand" == "antigravity" || "$brand" == "deepseek" ]]; then
-            delay="$__nf_agent_threshold"
-          fi
-
-          (
-            sleep "$delay"
-            if [[ -n "$dir" ]]; then
-              command notchflow start \\
-                --id "$__nf_id" \\
-                --title "$short_cmd" \\
-                --subtitle "$dir" \\
-                --brand "$brand" \\
-                --mode activity \\
-                --action "$short_cmd" \\
-                --detail "$cmd" >/dev/null 2>&1
-            else
-              command notchflow start \\
-                --id "$__nf_id" \\
-                --title "$short_cmd" \\
-                --brand "$brand" \\
-                --mode activity \\
-                --action "$short_cmd" \\
-                --detail "$cmd" >/dev/null 2>&1
-            fi
-          ) &!
-          __nf_timer_pid=$!
-        }
-
-        __nf_precmd() {
-          local exit_code=$?
-          if [[ -n "$__nf_timer_pid" ]]; then
-            kill "$__nf_timer_pid" 2>/dev/null
-            __nf_timer_pid=""
-          fi
-          if [[ -n "$__nf_cmd" ]]; then
-            local elapsed=$(( EPOCHSECONDS - __nf_start ))
-            local min_wait="$__nf_threshold"
-            if [[ "$__nf_brand" == "codex" || "$__nf_brand" == "pi" || "$__nf_brand" == "antigravity" || "$__nf_brand" == "deepseek" ]]; then
-              min_wait="$__nf_agent_threshold"
-            fi
-            if (( elapsed >= min_wait )); then
-              if (( exit_code == 0 )); then
-                (command notchflow finish --id "$__nf_id" >/dev/null 2>&1 &)
-              else
-                (command notchflow fail --id "$__nf_id" --message "exit ${exit_code}" >/dev/null 2>&1 &)
-              fi
-            fi
-            __nf_cmd=""
-            __nf_brand=""
-          fi
-        }
-
-        autoload -Uz add-zsh-hook
-        zmodload zsh/datetime 2>/dev/null
-        add-zsh-hook preexec __nf_preexec
-        add-zsh-hook precmd __nf_precmd
-        """
     }
 }

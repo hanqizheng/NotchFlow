@@ -28,13 +28,27 @@ TMP_DIR="$(mktemp -d)"
 MOUNT_POINT="$TMP_DIR/mnt"
 mkdir -p "$MOUNT_POINT"
 
+STAGE=""
+MOUNTED=0
+COMMITTED=0
 cleanup() {
-  if mount | grep -q "$MOUNT_POINT"; then
-    hdiutil detach "$MOUNT_POINT" -force >/dev/null 2>&1 || true
+  if [[ -n "$STAGE" ]]; then
+    if [[ "$COMMITTED" == 0 && -d "$STAGE/previous.app" ]]; then
+      if [[ -e "$APP_DST" ]]; then
+        mv "$APP_DST" "$STAGE/failed.app" || return 1
+      fi
+      mv "$STAGE/previous.app" "$APP_DST" || return 1
+      echo "Restored previous NotchFlow.app." >&2
+    fi
+    rm -rf "$STAGE"
+  fi
+  if [[ "$MOUNTED" == 1 ]]; then
+    hdiutil detach "$MOUNT_POINT" -force >/dev/null 2>&1 || return 1
   fi
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
 if [[ -n "${NOTCHFLOW_VERSION:-}" ]]; then
   TAG="v${NOTCHFLOW_VERSION#v}"
@@ -44,25 +58,46 @@ else
   echo "Resolving latest NotchFlow release..."
   RELEASE_JSON="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest")"
   DMG_URL="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(a["browser_download_url"] for a in d.get("assets",[]) if a["name"].endswith("-arm64.dmg")))' <<< "$RELEASE_JSON")"
-  SHA_URL="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(next((a["browser_download_url"] for a in d.get("assets",[]) if a["name"].endswith("-arm64.dmg.sha256")), ""))' <<< "$RELEASE_JSON")"
+  SHA_URL="$(python3 -c 'import json,sys; assets=json.load(sys.stdin)["assets"]; print(next((a["browser_download_url"] for a in assets if a["name"] == sys.argv[1]+".sha256"), ""))' "${DMG_URL##*/}" <<< "$RELEASE_JSON")"
+fi
+
+if [[ -z "$SHA_URL" ]]; then
+  echo "Error: missing SHA-256 file for ${DMG_URL##*/}" >&2
+  exit 1
+fi
+EXPECTED_SHA="$(curl -fsSL "$SHA_URL" | awk '{print tolower($1)}')"
+if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "Error: invalid SHA-256 file." >&2
+  exit 1
 fi
 
 DMG_FILE="$TMP_DIR/NotchFlow.dmg"
 echo "Downloading $DMG_URL ..."
 curl -fL --progress-bar "$DMG_URL" -o "$DMG_FILE"
-
-if [[ -n "$SHA_URL" ]]; then
-  EXPECTED_SHA="$(curl -fsSL "$SHA_URL" | awk '{print $1}')"
-  ACTUAL_SHA="$(shasum -a 256 "$DMG_FILE" | awk '{print $1}')"
-  if [[ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]]; then
-    echo "Error: SHA-256 mismatch! Expected $EXPECTED_SHA, got $ACTUAL_SHA" >&2
-    exit 1
-  fi
-  echo "✓ Verified SHA-256 ($ACTUAL_SHA)"
+ACTUAL_SHA="$(shasum -a 256 "$DMG_FILE" | awk '{print $1}')"
+if [[ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]]; then
+  echo "Error: SHA-256 mismatch! Expected $EXPECTED_SHA, got $ACTUAL_SHA" >&2
+  exit 1
 fi
+echo "✓ Verified SHA-256 ($ACTUAL_SHA)"
 
 echo "Mounting installer image..."
-hdiutil attach "$DMG_FILE" -mountpoint "$MOUNT_POINT" -nobrowse -quiet
+hdiutil attach "$DMG_FILE" -mountpoint "$MOUNT_POINT" -nobrowse -quiet -readonly
+MOUNTED=1
+
+# Stage on the destination volume so replacement and recovery use renames.
+STAGE="$(mktemp -d "$(dirname "$APP_DST")/.notchflow.XXXXXXXX")"
+CANDIDATE="$STAGE/NotchFlow.app"
+ditto "$MOUNT_POINT/NotchFlow.app" "$CANDIDATE"
+for binary in NotchFlowApp notchflow; do
+  executable="$CANDIDATE/Contents/MacOS/$binary"
+  if [[ ! -f "$executable" || ! -x "$executable" || -L "$executable" ]]; then
+    echo "Error: missing or invalid $binary in bundle." >&2
+    exit 1
+  fi
+done
+codesign --verify --deep --strict "$CANDIDATE"
+xattr -cr "$CANDIDATE" 2>/dev/null || true
 
 if pgrep -x NotchFlowApp >/dev/null 2>&1; then
   pkill -x NotchFlowApp || true
@@ -70,15 +105,18 @@ if pgrep -x NotchFlowApp >/dev/null 2>&1; then
 fi
 
 echo "Installing to $APP_DST ..."
-rm -rf "$APP_DST"
-ditto "$MOUNT_POINT/NotchFlow.app" "$APP_DST"
-xattr -cr "$APP_DST" 2>/dev/null || true
+if [[ -e "$APP_DST" ]]; then
+  [[ -d "$APP_DST" && ! -L "$APP_DST" ]] || exit 1
+  mv "$APP_DST" "$STAGE/previous.app"
+fi
+mv "$CANDIDATE" "$APP_DST"
 
 CLI_BIN="$APP_DST/Contents/MacOS/notchflow"
 if [[ "${NOTCHFLOW_NO_SETUP:-0}" != "1" ]]; then
   echo "Linking CLI & auto-connecting detected AI CLIs / iTerm2..."
   "$CLI_BIN" setup
 fi
+COMMITTED=1
 
 if [[ "${NOTCHFLOW_NO_LAUNCH:-0}" != "1" ]]; then
   echo "Launching NotchFlow..."

@@ -8,16 +8,30 @@ public final class SettingsStore {
     public var settings: NotchFlowSettings
     public var onShortcutChanged: ((ShortcutBinding) -> Void)?
     public var onExpandShortcutChanged: ((ShortcutBinding) -> Void)?
+    var selectedSection: SettingsSection = .attention
+    var openAttentionSettings: (() -> Void)?
+    public var onAttentionChanged: (() -> Void)?
+    public var onNextPendingShortcutChanged: ((ShortcutBinding) -> Void)?
     public var onJumpShortcutChanged: ((ShortcutBinding) -> Void)?
     public var onSwitchWindowPrevShortcutChanged: ((ShortcutBinding) -> Void)?
     public var onSwitchWindowNextShortcutChanged: ((ShortcutBinding) -> Void)?
     public var onSwitchTabPrevShortcutChanged: ((ShortcutBinding) -> Void)?
     public var onSwitchTabNextShortcutChanged: ((ShortcutBinding) -> Void)?
     public var onIslandVisibilityChanged: ((Bool) -> Void)?
+    public private(set) var shellRefreshError: String?
+    var shortcutFailures: [GlobalHotKeyManager.Action: String] = [:]
+    public var onHistoryLimitChanged: ((Int) -> Void)?
     public var onTerminalSyncSettingsChanged: (() -> Void)?
 
-    public init() {
-        self.settings = SettingsRepository.load()
+    private let saveSettings: (NotchFlowSettings) -> Void
+
+    public convenience init() {
+        self.init(settings: SettingsRepository.load(), save: SettingsRepository.save)
+    }
+
+    init(settings: NotchFlowSettings, save: @escaping (NotchFlowSettings) -> Void) {
+        self.settings = settings
+        self.saveSettings = save
     }
 
     public var language: AppLanguage {
@@ -57,6 +71,24 @@ public final class SettingsStore {
             settings.expandShortcut = newValue
             persist()
             onExpandShortcutChanged?(newValue)
+        }
+    }
+
+    public var attention: AttentionPreferences {
+        get { settings.attention }
+        set {
+            settings.attention = newValue
+            persist()
+            onAttentionChanged?()
+        }
+    }
+
+    public var nextPendingShortcut: ShortcutBinding {
+        get { settings.nextPendingShortcut }
+        set {
+            settings.nextPendingShortcut = newValue
+            persist()
+            onNextPendingShortcutChanged?(newValue)
         }
     }
 
@@ -208,8 +240,9 @@ public final class SettingsStore {
     public var maxHistoryCount: Int {
         get { settings.maxHistoryCount }
         set {
-            settings.maxHistoryCount = newValue
+            settings.maxHistoryCount = max(1, newValue)
             persist()
+            onHistoryLimitChanged?(settings.maxHistoryCount)
         }
     }
 
@@ -222,11 +255,21 @@ public final class SettingsStore {
         }
     }
 
+    private func refreshShellThresholds() {
+        do {
+            try IntegrationManager.refreshZshThresholds()
+            shellRefreshError = nil
+        } catch {
+            shellRefreshError = error.localizedDescription
+        }
+    }
+
     public var terminalDurationThresholdSeconds: Int {
         get { settings.terminalDurationThresholdSeconds }
         set {
             settings.terminalDurationThresholdSeconds = max(0, newValue)
             persist()
+            refreshShellThresholds()
             onTerminalSyncSettingsChanged?()
         }
     }
@@ -236,6 +279,7 @@ public final class SettingsStore {
         set {
             settings.agentDurationThresholdSeconds = max(0, newValue)
             persist()
+            refreshShellThresholds()
             onTerminalSyncSettingsChanged?()
         }
     }
@@ -273,6 +317,7 @@ public final class SettingsStore {
     public func resetAllShortcuts() {
         toggleShortcut = .defaultToggleIsland
         expandShortcut = .defaultToggleExpand
+        nextPendingShortcut = .defaultNextPending
         jumpShortcut = .defaultJumpToTerminal
         switchWindowPrevShortcut = .defaultSwitchWindowPrev
         switchWindowNextShortcut = .defaultSwitchWindowNext
@@ -303,6 +348,6 @@ public final class SettingsStore {
     }
 
     private func persist() {
-        SettingsRepository.save(settings)
+        saveSettings(settings)
     }
 }

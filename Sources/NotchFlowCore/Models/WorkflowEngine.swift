@@ -114,9 +114,17 @@ public struct TerminalVisibilityPolicy: Sendable, Equatable {
 public struct WorkflowEngine: Sendable, Equatable {
     public private(set) var activeWorkflows: [WorkflowState] = []
     public private(set) var recentHistory: [WorkflowState] = []
-    public private(set) var selectedWorkflowId: String?
+    public private(set) var selectedWorkflowId: String? {
+        didSet {
+            if oldValue != selectedWorkflowId { hasManualSelection = false }
+        }
+    }
+    private var hasManualSelection = false
 
-    public let maxHistoryCount: Int
+    /// A new IPC turn can precede its host's first persisted tab record.
+    public private(set) var nextHostRecheck: Date?
+    private var observedHostIds = Set<String>()
+    public private(set) var maxHistoryCount: Int
 
     public init(maxHistoryCount: Int = 10) {
         self.maxHistoryCount = max(1, maxHistoryCount)
@@ -130,6 +138,21 @@ public struct WorkflowEngine: Sendable, Equatable {
         return activeWorkflows.first(where: { $0.status.needsUserAttention })
             ?? activeWorkflows.first(where: { !$0.status.isTerminal })
             ?? activeWorkflows.first
+    }
+
+    /// The compact island, first expanded tab and jump shortcut share this target.
+    public var presentationWorkflow: WorkflowState? {
+        if hasManualSelection { return primaryWorkflow }
+        guard let first = activeWorkflows.min(by: {
+            $0.status.compactStackPriority < $1.status.compactStackPriority
+        }) else { return nil }
+        if let selected = primaryWorkflow, selected.status == first.status { return selected }
+        return first
+    }
+
+    public mutating func setHistoryLimit(_ limit: Int) {
+        maxHistoryCount = max(1, limit)
+        trimHistory()
     }
 
     public var runningCount: Int {
@@ -146,9 +169,10 @@ public struct WorkflowEngine: Sendable, Equatable {
         now: Date = Date(),
         autoFocusRunning: Bool = true
     ) -> WorkflowState {
+        let canFocus = autoFocusRunning && !hasManualSelection && primaryWorkflow?.status.needsUserAttention != true
         if let idx = activeWorkflows.firstIndex(where: { $0.id == definition.id }) {
             activeWorkflows[idx].applyDefinitionUpdate(definition, now: now)
-            if autoFocusRunning {
+            if canFocus {
                 selectedWorkflowId = definition.id
             }
             return activeWorkflows[idx]
@@ -156,7 +180,7 @@ public struct WorkflowEngine: Sendable, Equatable {
 
         let state = WorkflowState(from: definition, now: now)
         activeWorkflows.insert(state, at: 0)
-        if autoFocusRunning || selectedWorkflowId == nil {
+        if canFocus || selectedWorkflowId == nil {
             selectedWorkflowId = state.id
         }
         return state
@@ -317,8 +341,9 @@ public struct WorkflowEngine: Sendable, Equatable {
         )
         var state = WorkflowState(from: def, now: now)
         state.startedAt = tab.startedAt
-        state.updatedAt = now
+        state.updatedAt = tab.signalAt ?? tab.finishedAt ?? now
         state.hostApp = tab.hostApp
+        if tab.hostApp != nil { observedHostIds.insert(tab.workflowId) }
         state.terminalApp = tab.terminalApp
         state.terminalTTY = tab.terminalApp != nil ? tab.tty : nil
         state.terminalWindowId = tab.windowId
@@ -336,12 +361,7 @@ public struct WorkflowEngine: Sendable, Equatable {
             state.statusMessage = msg
         }
         if !tab.isActivelyExecuting {
-            state.status = tab.terminalStatus ?? .succeeded
-            state.finishedAt = tab.finishedAt ?? tab.startedAt
-            let settledStepStatus: StepStatus = (state.status == .cancelled) ? .skipped : (state.status == .failed ? .failed : .succeeded)
-            for idx in state.activityLog.indices where state.activityLog[idx].status == .running || state.activityLog[idx].status == .waitingForInput {
-                state.activityLog[idx].status = settledStepStatus
-            }
+            state.complete(status: tab.terminalStatus ?? .succeeded, message: nil, now: tab.finishedAt ?? tab.startedAt)
         } else if let attention = tab.attentionKind {
             state.status = .waitingForInput
             state.attentionKind = attention
@@ -413,20 +433,23 @@ public struct WorkflowEngine: Sendable, Equatable {
         let hasWindowFocusInfo = tabs.contains(where: { $0.windowId != nil })
         let existingById = Dictionary(uniqueKeysWithValues: activeWorkflows.map { ($0.id, $0) })
 
+        // Public callers can supply repeated discoveries. Apply the first visible
+        // record once, keeping its TTY, window metadata and ordering consistent.
+        var liveIds = Set<String>()
         let visibleTabs = tabs.filter { tab in
             policy.shouldDisplay(
                 tab,
                 existingState: existingById[tab.workflowId],
                 hasWindowFocusInfo: hasWindowFocusInfo,
                 now: now
-            )
+            ) && liveIds.insert(tab.workflowId).inserted
         }
-        let liveIds = Set(visibleTabs.map(\.workflowId))
 
         let reconciledADEHosts = authoritativeHosts.union(tabs.compactMap(\.hostApp))
         var removed = 0
+        var nextRecheck: Date?
         let staleIds = activeWorkflows.compactMap { wf -> String? in
-            guard wf.isActivityMode, Self.isManagedTerminalWorkflowId(wf.id) else { return nil }
+            guard wf.isTerminalManaged else { return nil }
             if liveIds.contains(wf.id) { return nil }
             // Headless ADE sessions (e.g. Orca) are reconciled against their own `HostAppAdapter`.
             // - For authoritative hosts (registered in `HostAppAdapterRegistry`), quitting the host or closing
@@ -441,7 +464,9 @@ public struct WorkflowEngine: Sendable, Equatable {
                 // IPC turn whose record might not have flushed to disk yet; if the host returned 0 tabs (app closed),
                 // evict unconditionally so quitting the ADE clears all of its cards immediately.
                 let hostHasAnyTabInScan = tabs.contains(where: { $0.hostApp == hostApp })
-                if hostHasAnyTabInScan && !wf.status.isTerminal {
+                let deadline = wf.startedAt.addingTimeInterval(3)
+                if hostHasAnyTabInScan, !wf.status.isTerminal, !observedHostIds.contains(wf.id), now < deadline {
+                    nextRecheck = min(nextRecheck ?? deadline, deadline)
                     return nil
                 }
                 return wf.id
@@ -454,7 +479,9 @@ public struct WorkflowEngine: Sendable, Equatable {
             }
             return wf.id
         }
+        nextHostRecheck = nextRecheck
         for staleId in staleIds {
+            observedHostIds.remove(staleId)
             if let idx = activeWorkflows.firstIndex(where: { $0.id == staleId }) {
                 let wf = activeWorkflows.remove(at: idx)
                 recordHistory(wf)
@@ -472,6 +499,7 @@ public struct WorkflowEngine: Sendable, Equatable {
                 // Keep terminal & ADE host topology metadata synchronized in place
                 if let hostApp = tab.hostApp {
                     activeWorkflows[existingIdx].hostApp = hostApp
+                    observedHostIds.insert(tab.workflowId)
                 }
                 activeWorkflows[existingIdx].terminalApp = tab.terminalApp
                 activeWorkflows[existingIdx].terminalTTY = tab.terminalApp != nil ? tab.tty : nil
@@ -480,6 +508,14 @@ public struct WorkflowEngine: Sendable, Equatable {
                 activeWorkflows[existingIdx].terminalWindowIndex = tab.windowIndex
                 activeWorkflows[existingIdx].terminalTabIndex = tab.tabIndex
                 activeWorkflows[existingIdx].isInFocusedWindow = tab.isInFocusedWindow
+
+                // Keep topology, but never replay stale activities or results over newer IPC.
+                let previous = activeWorkflows[existingIdx]
+                let isHostTab = tab.hostApp != nil && tab.terminalApp == nil
+                if let at = tab.signalAt, at < previous.updatedAt { continue }
+                if isHostTab, !tab.isActivelyExecuting, let end = tab.finishedAt, end < previous.updatedAt { continue }
+                if isHostTab, tab.isActivelyExecuting, previous.status.isTerminal,
+                   tab.startedAt <= (previous.finishedAt ?? previous.updatedAt) { continue }
 
                 // Upgrade generic placeholder title once CLI writes its real session title
                 let currentTitle = activeWorkflows[existingIdx].title
@@ -495,7 +531,7 @@ public struct WorkflowEngine: Sendable, Equatable {
                 if activeWorkflows[existingIdx].activityLog.count <= 1 && tab.recentActivities.count > activeWorkflows[existingIdx].activityLog.count {
                     activeWorkflows[existingIdx].activityLog = Array(tab.recentActivities.suffix(WorkflowState.maxActivityLogEntries))
                 }
-                if !tab.subagents.isEmpty {
+                if !tab.subagents.isEmpty && !activeWorkflows[existingIdx].status.isTerminal {
                     Self.mergeDiscoveredSubagents(tab.subagents, into: &activeWorkflows[existingIdx].subagents)
                 }
                 if activeWorkflows[existingIdx].currentAction == activeWorkflows[existingIdx].subtitle
@@ -546,6 +582,30 @@ public struct WorkflowEngine: Sendable, Equatable {
                     }
                 }
 
+                if isHostTab {
+                    if !tab.isActivelyExecuting, let terminal = tab.terminalStatus, terminal.isTerminal {
+                        let end = tab.finishedAt ?? now
+                        if previous.status != terminal || previous.statusMessage != tab.statusMessage {
+                            activeWorkflows[existingIdx].complete(status: terminal, message: tab.statusMessage, now: end)
+                            if selectedWorkflowId == tab.workflowId { focusNextRunningIfCurrentTerminal() }
+                        }
+                        continue
+                    }
+                    if tab.isActivelyExecuting, previous.status.isTerminal {
+                        activeWorkflows[existingIdx].status = .running
+                        activeWorkflows[existingIdx].startedAt = tab.startedAt
+                        activeWorkflows[existingIdx].updatedAt = tab.signalAt ?? tab.startedAt
+                        activeWorkflows[existingIdx].finishedAt = nil
+                        activeWorkflows[existingIdx].statusMessage = nil
+                        activeWorkflows[existingIdx].currentAction = tab.currentAction
+                        activeWorkflows[existingIdx].currentDetail = tab.currentDetail
+                        activeWorkflows[existingIdx].subagents = Array(tab.subagents.suffix(WorkflowState.maxSubagents))
+                        if !tab.recentActivities.isEmpty {
+                            activeWorkflows[existingIdx].activityLog = Array(tab.recentActivities.suffix(WorkflowState.maxActivityLogEntries))
+                        }
+                    }
+                }
+
                 // Reconcile host-published live signals uniformly across all adapters
                 switch tab.liveSignal {
                 case .idle(let idleAt):
@@ -564,6 +624,9 @@ public struct WorkflowEngine: Sendable, Equatable {
 
                 case .waiting(let attention, let signalAction, let signalDetail):
                     if tab.isActivelyExecuting {
+                        if previous.status.isTerminal && tab.startedAt <= (previous.finishedAt ?? previous.updatedAt) {
+                            continue
+                        }
                         let resolvedAction = signalAction?.trimmingCharacters(in: .whitespacesAndNewlines)
                         let nextAction = (resolvedAction?.isEmpty == false) ? resolvedAction! : tab.currentAction
                         let nextDetail = signalDetail ?? tab.currentDetail
@@ -582,7 +645,7 @@ public struct WorkflowEngine: Sendable, Equatable {
                                !activeWorkflows[existingIdx].activityLog[lastIdx].status.isTerminal {
                                 activeWorkflows[existingIdx].activityLog[lastIdx].status = .waitingForInput
                             }
-                            activeWorkflows[existingIdx].updatedAt = now
+                            activeWorkflows[existingIdx].updatedAt = tab.signalAt ?? now
                             let currentNeedsAttention = selectedWorkflowId.flatMap { id in
                                 activeWorkflows.first(where: { $0.id == id })?.status.needsUserAttention
                             } ?? false
@@ -601,7 +664,7 @@ public struct WorkflowEngine: Sendable, Equatable {
                            activeWorkflows[existingIdx].activityLog[lastIdx].status == .waitingForInput {
                             activeWorkflows[existingIdx].activityLog[lastIdx].status = .running
                         }
-                        activeWorkflows[existingIdx].updatedAt = now
+                        activeWorkflows[existingIdx].updatedAt = tab.signalAt ?? now
                     }
 
                 case .none:
@@ -614,7 +677,7 @@ public struct WorkflowEngine: Sendable, Equatable {
 
         // Align terminal tab ordering with discovered window/tab topology while keeping non-terminal workflows ahead
         if visibleTabs.count > 1 && hasWindowFocusInfo {
-            let orderIndex = Dictionary(uniqueKeysWithValues: visibleTabs.enumerated().map { ($0.element.workflowId, $0.offset) })
+            let orderIndex = Dictionary(visibleTabs.enumerated().map { ($0.element.workflowId, $0.offset) }, uniquingKeysWith: min)
             activeWorkflows.sort { lhs, rhs in
                 let lo = orderIndex[lhs.id]
                 let ro = orderIndex[rhs.id]
@@ -649,7 +712,7 @@ public struct WorkflowEngine: Sendable, Equatable {
     ) {
         for sub in discovered {
             if let idx = existing.firstIndex(where: { $0.id == sub.id }) {
-                if sub.updatedAt >= existing[idx].updatedAt || (sub.status.isTerminal && !existing[idx].status.isTerminal) {
+                if sub.updatedAt >= existing[idx].updatedAt && (!existing[idx].status.isTerminal || sub.status.isTerminal) {
                     existing[idx].status = sub.status
                     if !sub.agentType.isEmpty { existing[idx].agentType = sub.agentType }
                     if !sub.label.isEmpty { existing[idx].label = sub.label }
@@ -672,7 +735,7 @@ public struct WorkflowEngine: Sendable, Equatable {
     }
 
     public mutating func focusNextRunningIfCurrentTerminal() {
-        guard let currentId = selectedWorkflowId,
+        guard !hasManualSelection, let currentId = selectedWorkflowId,
               let current = activeWorkflows.first(where: { $0.id == currentId }),
               current.status.isTerminal else {
             return
@@ -689,7 +752,7 @@ public struct WorkflowEngine: Sendable, Equatable {
     }
 
     private mutating func focusIfCurrentNotRunning(targetId: String) {
-        if selectedWorkflowId == targetId { return }
+        if hasManualSelection || selectedWorkflowId == targetId { return }
         if let currentId = selectedWorkflowId,
            let current = activeWorkflows.first(where: { $0.id == currentId }),
            !current.status.isTerminal {
@@ -704,6 +767,7 @@ public struct WorkflowEngine: Sendable, Equatable {
             return nil
         }
         let removed = activeWorkflows.remove(at: idx)
+        observedHostIds.remove(removed.id)
         recordHistory(removed)
         reconcileSelection()
         return removed
@@ -712,6 +776,7 @@ public struct WorkflowEngine: Sendable, Equatable {
     public mutating func select(workflowId: String) {
         guard activeWorkflows.contains(where: { $0.id == workflowId }) else { return }
         selectedWorkflowId = workflowId
+        hasManualSelection = true
     }
 
     public mutating func ensureValidSelection() {
@@ -721,6 +786,7 @@ public struct WorkflowEngine: Sendable, Equatable {
     public mutating func dismissCompleted() {
         let completed = activeWorkflows.filter { $0.status.isTerminal }
         for workflow in completed {
+            observedHostIds.remove(workflow.id)
             recordHistory(workflow)
         }
         activeWorkflows.removeAll { $0.status.isTerminal }
@@ -732,12 +798,18 @@ public struct WorkflowEngine: Sendable, Equatable {
             recordHistory(workflow)
         }
         activeWorkflows.removeAll()
+        observedHostIds.removeAll()
+        nextHostRecheck = nil
         selectedWorkflowId = nil
     }
 
     private mutating func recordHistory(_ workflow: WorkflowState) {
         recentHistory.removeAll { $0.id == workflow.id }
         recentHistory.insert(workflow, at: 0)
+        trimHistory()
+    }
+
+    private mutating func trimHistory() {
         if recentHistory.count > maxHistoryCount {
             recentHistory.removeLast(recentHistory.count - maxHistoryCount)
         }
@@ -750,5 +822,13 @@ public struct WorkflowEngine: Sendable, Equatable {
         }
         selectedWorkflowId = activeWorkflows.first(where: { !$0.status.isTerminal })?.id
             ?? activeWorkflows.first?.id
+    }
+}
+
+extension WorkflowState {
+    public var isTerminalManaged: Bool {
+        guard isActivityMode else { return false }
+        return isNativeHook == true || terminalTTY != nil || terminalApp != nil || hostApp != nil
+            || WorkflowEngine.isTTYAnchoredWorkflowId(id)
     }
 }

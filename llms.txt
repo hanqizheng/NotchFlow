@@ -5,12 +5,24 @@
 ## Requirements
 - macOS 14.0+ (Apple Silicon `arm64` for prebuilt DMG; source build requires Xcode 16+ / Swift 6)
 
+## Agent attention queue
+
+Use ⌥⇧K to visit pending requests in order, ⌥⇧J to open the current request, and ⌥⇧E to expand the island. Opening a request does not approve or resolve it. On resume, cancellation or completion, the request is removed. Settings → Alerts & Privacy controls previews, the one-minute reminder and optional task text. Window Automation is opt-in for precise iTerm2 and Terminal navigation and foreground suppression. When the target is unknown, use the host app or task details.
+
 ## 1. One-Line Install & Auto-Connect (Recommended for Humans & AI Agents)
-Run this single command to download the latest signed-checksum DMG, install `/Applications/NotchFlow.app`, clear Gatekeeper quarantine, symlink `~/.local/bin/notchflow`, auto-connect all detected native hooks (Grok Build, Claude Code, Pi Agent, iTerm2 Zsh), and launch the app:
+Run this single command to download the latest checksum-verified DMG, install `/Applications/NotchFlow.app`, clear Gatekeeper quarantine, symlink `~/.local/bin/notchflow`, connect eligible detected hooks, and launch the app:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hanqizheng/NotchFlow/main/scripts/install.sh | bash
 ```
+
+The installer requires a matching SHA-256 file and checks the staged app signature before replacement. If replacement or setup fails during an upgrade, the previous app bundle is restored. Resolve any configuration conflict before retrying the installer.
+
+Startup, rescans and `notchflow setup` respect native hooks you disconnected. Reconnect in Settings or run `notchflow integrate install <target>`. `notchflow doctor` checks each required event and its handler.
+
+Open a new shell once after upgrading the Zsh hook. Later duration changes apply to the next tracked command. Explicit `--threshold` and `--agent-threshold` values override the corresponding settings.
+
+If setup stops on a conflicting file or symlink at `~/.local/bin/notchflow` or an unreadable or malformed hook configuration, preserve the conflicting item. Report its path. On a fresh installation, rerun `/Applications/NotchFlow.app/Contents/MacOS/notchflow setup` once the conflict is resolved.
 
 ## 2. Verify Installation
 ```bash
@@ -19,13 +31,13 @@ curl -fsSL https://raw.githubusercontent.com/hanqizheng/NotchFlow/main/scripts/i
 Expected output shows:
 - `[OK] App IPC socket reachable` (`~/Library/Caches/NotchFlow/ipc.sock`)
 - `[OK] CLI symlink ready` (`~/.local/bin/notchflow`)
-- `[ON]` for each detected host (`grok`, `claude`, `pi`, `antigravity`, `codex`, `iterm2-zsh`)
+- `[ON]` for each connected host (`grok`, `claude`, `pi`, `antigravity`, `codex`, `iterm2-zsh`)
 
 If `~/.local/bin` is not in `PATH`, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc`.
 
 ## 3. Manage Native Hooks via CLI
 ```bash
-notchflow setup                              # Symlink CLI + auto-connect all detected hosts
+notchflow setup                              # Symlink CLI + connect eligible detected hosts
 notchflow integrate status                   # Inspect detected vs connected hooks
 notchflow integrate install <target>         # target: all | grok | claude | pi | antigravity | codex | iterm2-zsh
 notchflow integrate uninstall <target>       # Cleanly remove hook without touching other config
@@ -37,13 +49,19 @@ notchflow integrate uninstall <target>       # Cleanly remove hook without touch
 - **Pi Agent**: writes `~/.pi/agent/extensions/notchflow.ts` (`session_start`, `input`, `tool_execution_start`, `tool_execution_end`, `message_end`, `ui_prompt_start`, `ui_prompt_end`, `agent_settled`, `session_shutdown`, using stable `sessionManager.getSessionId()`)
 - **Antigravity CLI**: merges the `notchflow` entry into `~/.gemini/config/hooks.json` (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`)
 - **Codex CLI**: merges hook entries into `~/.codex/hooks.json` (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `Stop`, `Interrupt`, `SessionEnd`)
-- **Multi-Terminal Zsh**: appends a guarded `eval "$(notchflow shell-hook zsh ...)"` block to `~/.zshrc` scoped to enabled terminals and user-configured command filters
+- **Multi-Terminal Zsh**: appends a guarded `eval "$(notchflow shell-hook zsh)"` block to `~/.zshrc` scoped to enabled terminals and user-configured command filters
 - **ADE & Editor Hosts**: automatically discovers native sessions from **Orca** (`~/Library/Application Support/orca/agent-session-domain.db`) and groups hook events from **Cursor**, **VS Code**, **Windsurf**, and **Zed** (all individually toggleable in Settings → Sources & Sync)
 
 ## 4. Push Structured Workflows from Any Script or Agent
 Socket path: `~/Library/Caches/NotchFlow/ipc.sock` (override via `NOTCHFLOW_SOCKET` or `--socket`).
 
+### Hook session cache
+
+At launch and daily, the app removes inactive Hook session records older than 30 days and keeps at most 500 inactive records. `notchflow cache prune` applies the same policy immediately. `notchflow cache clear` removes all inactive entries. Both skip running, waiting, locked and unrecognized files. Set `NOTCHFLOW_PRIVATE=1` in the agent environment to omit titles, working directories, messages and activity text from subsequent Hook cache writes. IDs, state and timestamps remain. This does not change live IPC or the agent’s own files.
+
 ### Option A: Wrap commands directly
+
+`notchflow run -- printf '%s\n' "A B"` passes arguments literally. Put wrapper options before the executable. For pipelines or expansion use an explicit shell, `--step` or a workflow file.
 ```bash
 notchflow run --title "Release Pipeline" \
   --step "Build:swift build -c release" \

@@ -57,6 +57,8 @@ public enum NormalizedHookEvent: Sendable, Equatable {
 public struct HookNormalizationResult: Sendable, Equatable {
     public let sessionId: String
     public let workspaceRoot: String?
+    /// Only main-session events carry a parent turn identifier.
+    public let promptId: String?
     public let event: NormalizedHookEvent
     public let stdoutText: String?
 
@@ -64,11 +66,13 @@ public struct HookNormalizationResult: Sendable, Equatable {
         sessionId: String,
         workspaceRoot: String? = nil,
         event: NormalizedHookEvent,
+        promptId: String? = nil,
         stdoutText: String? = nil
     ) {
         self.sessionId = sessionId
         self.workspaceRoot = workspaceRoot
         self.event = event
+        self.promptId = promptId
         self.stdoutText = stdoutText
     }
 
@@ -82,6 +86,8 @@ public struct AgentProcessObservationContext: Sendable {
     public let pid: pid_t
     public let startTime: Date
     public let cwd: String?
+    public let terminalTTY: String?
+    public let claimedWorkflowIds: Set<String>
     public let homeDir: URL
     public let stateDir: URL
     public let now: Date
@@ -90,6 +96,8 @@ public struct AgentProcessObservationContext: Sendable {
         pid: pid_t,
         startTime: Date,
         cwd: String?,
+        terminalTTY: String? = nil,
+        claimedWorkflowIds: Set<String> = [],
         homeDir: URL = FileManager.default.homeDirectoryForCurrentUser,
         stateDir: URL = HookBridgeProcessor.defaultStateDir,
         now: Date = Date()
@@ -97,6 +105,8 @@ public struct AgentProcessObservationContext: Sendable {
         self.pid = pid
         self.startTime = startTime
         self.cwd = cwd
+        self.terminalTTY = terminalTTY
+        self.claimedWorkflowIds = claimedWorkflowIds
         self.homeDir = homeDir
         self.stateDir = stateDir
         self.now = now
@@ -112,6 +122,8 @@ public struct AgentTabObservation: Sendable, Equatable {
     public var activities: [ActivityEntry]
     public var subagents: [SubagentState]
     public var isActivelyExecuting: Bool
+    /// Event time for replayed Hook signals. Fresh host observations leave this nil.
+    public var signalAt: Date?
     public var liveSignal: HostLiveSignal
     public var startedAt: Date?
     public var finishedAt: Date?
@@ -164,7 +176,15 @@ public struct AgentTabObservation: Sendable, Equatable {
         if let cachedSubagents = hookState.subagents, !cachedSubagents.isEmpty {
             subagents = cachedSubagents
         }
-        if let lastStatus = hookState.lastStatus, !hookState.started {
+        if hookState.started, liveSignal == .none,
+           hookState.lastStatus == .waitingForInput ||
+            (hookState.lastEventAt == nil && hookState.recentActivities?.last?.status == .waitingForInput) {
+            signalAt = hookState.lastEventAt.map(Date.init(timeIntervalSince1970:))
+                ?? hookState.recentActivities?.last?.timestamp ?? startedAt
+            liveSignal = .waiting(kind: hookState.attentionKind ?? .confirmation,
+                                  action: hookState.lastAction, detail: hookState.lastDetail)
+        }
+        if let lastStatus = hookState.lastStatus, lastStatus.isTerminal, !hookState.started {
             terminalStatus = lastStatus
         }
         if let msg = hookState.lastMessage?.trimmingCharacters(in: .whitespacesAndNewlines), !msg.isEmpty {
@@ -206,6 +226,9 @@ public protocol AgentAdapter: Sendable {
     /// Returns PIDs known to belong to this host CLI from host session registries (used to identify wrapped runtimes like `node`).
     func knownSessionPids(homeDir: URL) -> Set<pid_t>
 
+    /// Prepare shared metadata once for all terminals in a full scan.
+    func preparedForScan(homeDir: URL) -> any AgentAdapter
+
     /// Returns true if the given PID belongs to an internal background/spare worker that must be excluded from visible terminal tabs.
     func isBackgroundWorker(pid: pid_t, homeDir: URL) -> Bool
 
@@ -224,6 +247,7 @@ public protocol AgentAdapter: Sendable {
 public extension AgentAdapter {
     var defaultStdout: String? { nil }
     func resolveNativeSessionTitle(sessionId: String, homeDir: URL) -> String? { nil }
+    func preparedForScan(homeDir: URL) -> any AgentAdapter { self }
     func knownSessionPids(homeDir: URL) -> Set<pid_t> { [] }
     func isBackgroundWorker(pid: pid_t, homeDir: URL) -> Bool { false }
     func watchFingerprint(homeDir: URL) -> [String] { [] }

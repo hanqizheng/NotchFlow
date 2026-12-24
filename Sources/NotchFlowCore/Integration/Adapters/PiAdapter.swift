@@ -10,11 +10,12 @@ public struct PiAdapter: AgentAdapter {
         let sessionId = (event["session_id"] as? String) ?? "default"
         let cwd = event["cwd"] as? String
 
+        let promptId = AgentParsingHelpers.promptId(in: event)
         let normalized: NormalizedHookEvent
         switch rawEvent {
         case "userpromptsubmit", "user_prompt_submit":
             let prompt = AgentParsingHelpers.extractPromptText(from: event, keys: ["prompt"])
-            normalized = .turnStarted(prompt: prompt, promptId: nil, onlyIfNotStarted: false)
+            normalized = .turnStarted(prompt: prompt, promptId: promptId, onlyIfNotStarted: false)
 
         case "pretooluse", "pre_tool_use":
             let id = event["tool_use_id"] as? String
@@ -62,27 +63,27 @@ public struct PiAdapter: AgentAdapter {
 
         case "stop":
             let summary = AgentParsingHelpers.extractCompletionSummary(from: event)
-            normalized = .turnFinished(summary: summary, promptId: nil)
+            normalized = .turnFinished(summary: summary, promptId: promptId)
 
         case "stopfailure", "stop_failure":
-            normalized = .turnFailed(message: AgentParsingHelpers.formatFailureMessage(from: event), promptId: nil)
+            normalized = .turnFailed(message: AgentParsingHelpers.formatFailureMessage(from: event), promptId: promptId)
 
         case "stopcancelled", "stop_cancelled", "interrupt":
             normalized = .turnCancelled(
                 message: AgentParsingHelpers.formatCancellationMessage(from: event) ?? "Cancelled by user",
-                promptId: nil
+                promptId: promptId
             )
 
         default:
             normalized = .ignore
         }
 
-        return HookNormalizationResult(sessionId: sessionId, workspaceRoot: cwd, event: normalized)
+        return HookNormalizationResult(sessionId: sessionId, workspaceRoot: cwd, event: normalized, promptId: promptId)
     }
 
     public func observeTab(context: AgentProcessObservationContext) -> AgentTabObservation {
         // Resolve transcript first so we can match either stable session UUID hook state or legacy PID hook state.
-        let transcriptInfo = context.cwd.flatMap { cwd in
+        var transcriptInfo = context.cwd.flatMap { cwd in
             Self.loadTranscriptTailWithSessionId(
                 cwd: cwd,
                 processStartTime: context.startTime,
@@ -92,13 +93,21 @@ public struct PiAdapter: AgentAdapter {
 
         let resolvedWorkflowId: String
         let hookState: HookBridgeSessionState?
-        if let stableId = transcriptInfo?.sessionId,
-           let stableState = AgentParsingHelpers.loadHookSessionState(
-               brand: .pi,
-               sessionId: stableId,
-               in: context.stateDir
-           ) {
-            resolvedWorkflowId = stableState.workflowId.isEmpty ? "pi-\(String(stableId.prefix(16)))" : stableState.workflowId
+        let transcriptState = transcriptInfo?.sessionId.flatMap {
+            AgentParsingHelpers.loadHookSessionState(brand: .pi, sessionId: $0, in: context.stateDir)
+        }
+        if let cached = transcriptState,
+           cached.hostApp != nil || (context.terminalTTY != nil && cached.terminalTTY != nil && cached.terminalTTY != context.terminalTTY) {
+            transcriptInfo = nil
+        }
+        if let tty = context.terminalTTY,
+           let match = AgentParsingHelpers.findMatchingHookSessionState(brand: .pi, context: context),
+           match.state.terminalTTY == tty {
+            resolvedWorkflowId = match.state.workflowId
+            hookState = match.state
+            if transcriptInfo?.sessionId != match.sessionId { transcriptInfo = nil }
+        } else if let stableId = transcriptInfo?.sessionId, let stableState = transcriptState {
+            resolvedWorkflowId = stableState.workflowId.isEmpty ? "pi-\(stableId)" : stableState.workflowId
             hookState = stableState
         } else if let pidState = AgentParsingHelpers.loadHookSessionState(
             brand: .pi,
@@ -108,7 +117,7 @@ public struct PiAdapter: AgentAdapter {
             resolvedWorkflowId = pidState.workflowId.isEmpty ? "pi-pi-\(context.pid)" : pidState.workflowId
             hookState = pidState
         } else if let stableId = transcriptInfo?.sessionId {
-            resolvedWorkflowId = "pi-\(String(stableId.prefix(16)))"
+            resolvedWorkflowId = "pi-\(stableId)"
             hookState = nil
         } else {
             resolvedWorkflowId = "pi-pi-\(context.pid)"
@@ -291,10 +300,7 @@ extension PiAdapter: NativeHookInstallable {
         let detectedPath = exe ?? (fm.fileExists(atPath: dir) ? dir : nil)
         let path = hookConfigPath(in: context.homeDir)
         let raw = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
-        let installed = fm.fileExists(atPath: path)
-            && raw.contains("ui_prompt_start")
-            && raw.contains("last_assistant_message")
-            && raw.contains("getSessionId")
+        let installed = raw == Self.extensionSource(context: context)
         return IntegrationStatusItem(
             target: .pi,
             detected: detectedPath != nil,
@@ -304,14 +310,23 @@ extension PiAdapter: NativeHookInstallable {
         )
     }
 
-    public func installIntegration(context: IntegrationInstallContext) throws -> String {
-        let fm = FileManager.default
-        let path = hookConfigPath(in: context.homeDir)
-        let dir = URL(fileURLWithPath: path).deletingLastPathComponent()
-        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    private static let header = "// Auto-generated by NotchFlow — native Pi lifecycle extension."
 
-        let extSource = """
-        // Auto-generated by NotchFlow — native Pi lifecycle extension.
+    private func extensionFile(in home: URL) throws -> IntegrationFile {
+        let file = try IntegrationFile(hookConfigPath(in: home))
+        if let text = try file.text(), !text.hasPrefix(Self.header) { throw file.invalidFormat() }
+        return file
+    }
+
+    public func installIntegration(context: IntegrationInstallContext) throws -> String {
+        let file = try extensionFile(in: context.homeDir)
+        try file.write(Data(Self.extensionSource(context: context).utf8))
+        return "Pi Agent: installed ~/.pi/agent/extensions/notchflow.ts"
+    }
+
+    private static func extensionSource(context: IntegrationInstallContext) -> String {
+        """
+        \(Self.header)
         // Streams real-time tool calls, interactive UI prompts, error details, and turn summaries over NotchFlow's Unix socket.
         import { spawn } from "node:child_process";
         import path from "node:path";
@@ -331,17 +346,22 @@ extension PiAdapter: NativeHookInstallable {
           return FALLBACK_SESSION_ID;
         }
 
+        // Serialize the bridge processes without blocking Pi's event callbacks.
+        let bridgeQueue = Promise.resolve();
         function pushBridge(payload: Record<string, unknown>) {
-          try {
+          let input: string;
+          try { input = JSON.stringify(payload); } catch { return; }
+          bridgeQueue = bridgeQueue.then(() => new Promise<void>((resolve) => {
             const child = spawn(NOTCHFLOW_BIN, ["hook-bridge", "pi"], {
               stdio: ["pipe", "ignore", "ignore"],
               detached: false,
+              timeout: 5000,
             });
-            child.on("error", () => {});
-            child.stdin?.end(JSON.stringify(payload));
-          } catch {
-            // Silently ignore if NotchFlow is not running
-          }
+            child.once("close", () => resolve());
+            child.once("error", () => resolve());
+            child.stdin?.on("error", () => {});
+            child.stdin?.end(input);
+          })).catch(() => {});
         }
 
         function extractContentText(content: unknown): string | undefined {
@@ -533,7 +553,7 @@ extension PiAdapter: NativeHookInstallable {
 
           pi.on("session_shutdown", async (_event: any, ctx: any) => {
             sessionId = resolveSessionId(ctx) || sessionId;
-            if (!turnActive) return;
+            if (!turnActive) return bridgeQueue;
             turnActive = false;
             pushBridge({
               hook_event_name: "StopCancelled",
@@ -541,20 +561,15 @@ extension PiAdapter: NativeHookInstallable {
               cwd,
               reason: "shutdown",
             });
+            await bridgeQueue;
           });
         }
         """
 
-        try extSource.write(toFile: path, atomically: true, encoding: .utf8)
-        return "Pi Agent: installed ~/.pi/agent/extensions/notchflow.ts"
     }
 
     public func uninstallIntegration(context: IntegrationInstallContext) throws -> String {
-        let fm = FileManager.default
-        let path = hookConfigPath(in: context.homeDir)
-        if fm.fileExists(atPath: path) {
-            try fm.removeItem(atPath: path)
-        }
+        try extensionFile(in: context.homeDir).delete()
         return "Pi Agent: removed ~/.pi/agent/extensions/notchflow.ts"
     }
 }

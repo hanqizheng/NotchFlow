@@ -9,6 +9,7 @@ public enum UnixSocketError: Error, LocalizedError, Sendable {
     case readFailed(Int32)
     case serverError(String)
     case emptyResponse
+    case lineTooLong
 
     public var errorDescription: String? {
         switch self {
@@ -24,6 +25,8 @@ public enum UnixSocketError: Error, LocalizedError, Sendable {
             return "Failed to read from socket: \(String(cString: strerror(code)))"
         case .serverError(let message):
             return "NotchFlow rejected request: \(message)"
+        case .lineTooLong:
+            return "IPC line exceeds \(NotchFlowIPC.maxLineBytes) bytes"
         case .emptyResponse:
             return "NotchFlow closed the connection without responding"
         }
@@ -32,7 +35,10 @@ public enum UnixSocketError: Error, LocalizedError, Sendable {
 
 public final class UnixSocketClient: @unchecked Sendable {
     public let socketPath: String
+    private let lock = NSLock()
     private var fd: Int32 = -1
+    private var unread = Data()
+    private var skippedReplies = 0
 
     public init(socketPath: String = NotchFlowIPC.defaultSocketPath) {
         self.socketPath = socketPath
@@ -43,13 +49,20 @@ public final class UnixSocketClient: @unchecked Sendable {
     }
 
     public func connect(timeoutSeconds: Double = 2.0) throws {
+        try lock.withLock { try connectLocked(timeoutSeconds: timeoutSeconds) }
+    }
+
+    private func connectLocked(timeoutSeconds: Double = 2.0) throws {
         if fd >= 0 { return }
+        guard timeoutSeconds.isFinite, timeoutSeconds >= 0, timeoutSeconds < Double(Int.max) else {
+            throw UnixSocketError.connectFailed(path: socketPath, errno: EINVAL)
+        }
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let pathBytes = Array(socketPath.utf8CString)
         let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
-        guard pathBytes.count <= maxLen else {
+        guard !socketPath.isEmpty, !socketPath.utf8.contains(0), pathBytes.count <= maxLen else {
             throw UnixSocketError.socketPathTooLong(socketPath)
         }
 
@@ -90,6 +103,12 @@ public final class UnixSocketClient: @unchecked Sendable {
     }
 
     public func disconnect() {
+        lock.withLock { disconnectLocked() }
+    }
+
+    private func disconnectLocked() {
+        unread.removeAll()
+        skippedReplies = 0
         if fd >= 0 {
             Darwin.close(fd)
             fd = -1
@@ -98,23 +117,33 @@ public final class UnixSocketClient: @unchecked Sendable {
 
     @discardableResult
     public func send(_ request: IPCRequest, awaitReply: Bool = true) throws -> IPCResponse? {
-        if fd < 0 {
-            try connect()
-        }
-
         let line = try NDJSONCodec.encodeLine(request)
-        try writeAll(line)
-
-        guard awaitReply else {
-            return nil
+        guard line.count - 1 <= NotchFlowIPC.maxLineBytes else { throw UnixSocketError.lineTooLong }
+        return try lock.withLock {
+            try connectLocked()
+            let response: IPCResponse
+            do {
+                // Every request has one reply on the wire, even if its caller didn't wait.
+                if awaitReply {
+                    while skippedReplies > 0 {
+                        _ = try readLine()
+                        skippedReplies -= 1
+                    }
+                }
+                try writeAll(line)
+                guard awaitReply else {
+                    skippedReplies += 1
+                    return nil
+                }
+                response = try NDJSONCodec.decodeLine(IPCResponse.self, from: readLine())
+            } catch {
+                // A late or partial response must never be consumed by a later request.
+                disconnectLocked()
+                throw error
+            }
+            guard response.ok else { throw UnixSocketError.serverError(response.error ?? "unknown error") }
+            return response
         }
-
-        let replyData = try readLine()
-        let response = try NDJSONCodec.decodeLine(IPCResponse.self, from: replyData)
-        if !response.ok {
-            throw UnixSocketError.serverError(response.error ?? "unknown error")
-        }
-        return response
     }
 
     @discardableResult
@@ -138,31 +167,31 @@ public final class UnixSocketClient: @unchecked Sendable {
                     if errno == EINTR { continue }
                     throw UnixSocketError.writeFailed(errno)
                 }
+                guard written > 0 else { throw UnixSocketError.writeFailed(EPIPE) }
                 totalWritten += written
             }
         }
     }
 
     private func readLine() throws -> Data {
-        var buffer = Data()
-        var chunk = [UInt8](repeating: 0, count: 1024)
-        while buffer.count < NotchFlowIPC.maxLineBytes {
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        var scanned = unread.startIndex
+        while true {
+            if let newline = unread[scanned...].firstIndex(of: 0x0A) {
+                guard newline - unread.startIndex <= NotchFlowIPC.maxLineBytes else { throw UnixSocketError.lineTooLong }
+                let line = Data(unread[..<newline])
+                unread.removeSubrange(...newline)
+                return line
+            }
+            guard unread.count <= NotchFlowIPC.maxLineBytes else { throw UnixSocketError.lineTooLong }
+            scanned = unread.endIndex
             let count = Darwin.read(fd, &chunk, chunk.count)
             if count < 0 {
                 if errno == EINTR { continue }
                 throw UnixSocketError.readFailed(errno)
             }
-            if count == 0 {
-                break
-            }
-            buffer.append(contentsOf: chunk[0..<count])
-            if let newlineIdx = buffer.firstIndex(of: 0x0A) {
-                return Data(buffer[..<newlineIdx])
-            }
+            guard count > 0 else { throw UnixSocketError.emptyResponse }
+            unread.append(contentsOf: chunk[..<count])
         }
-        if buffer.isEmpty {
-            throw UnixSocketError.emptyResponse
-        }
-        return buffer
     }
 }

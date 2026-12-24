@@ -4,25 +4,33 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
 ASSETS_DIR="$ROOT_DIR/assets"
-VERSION="${NOTCHFLOW_VERSION:-0.1.0}"
 ARCH="$(uname -m)"
 VOLUME_NAME="NotchFlow Installer"
-DMG_NAME="NotchFlow-${VERSION}-${ARCH}.dmg"
-FINAL_DMG="$DIST_DIR/$DMG_NAME"
 APP_BUNDLE="$DIST_DIR/NotchFlow.app"
 BG_PNG="$ASSETS_DIR/dmg-background.png"
 
 # Ensure latest release app bundle exists (or pass SKIP_BUILD=1 to reuse dist/NotchFlow.app)
 if [ "${SKIP_BUILD:-0}" != "1" ] || [ ! -d "$APP_BUNDLE" ]; then
-  NOTCHFLOW_VERSION="$VERSION" "$ROOT_DIR/scripts/bundle-app.sh"
+  "$ROOT_DIR/scripts/bundle-app.sh"
 fi
+
+# Even when reusing a build, name the image after the app it contains.
+VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP_BUNDLE/Contents/Info.plist")"
+if [[ ! "$VERSION" =~ ^[0-9][A-Za-z0-9.+-]*$ || "$VERSION" != "${NOTCHFLOW_VERSION:-$VERSION}" ]]; then
+  echo "Invalid or mismatched app version: $VERSION (requested ${NOTCHFLOW_VERSION:-default})" >&2
+  exit 1
+fi
+DMG_NAME="NotchFlow-${VERSION}-${ARCH}.dmg"
+FINAL_DMG="$DIST_DIR/$DMG_NAME"
 
 # Generate curved-grid studio background if not already present (or regenerate with REGEN_BG=1)
 if [ "${REGEN_BG:-0}" = "1" ] || [ ! -f "$BG_PNG" ]; then
   python3 "$ROOT_DIR/scripts/generate-dmg-bg.py" "$BG_PNG"
 fi
 
-WORK_DIR="$(mktemp -d)"
+source "$ROOT_DIR/scripts/release-staging.sh"
+begin_staging "$DIST_DIR"
+WORK_DIR="$STAGE"
 STAGE_DIR="$WORK_DIR/stage"
 RW_DMG="$WORK_DIR/NotchFlow-rw.dmg"
 MOUNT_DIR="/Volumes/$VOLUME_NAME"
@@ -31,7 +39,7 @@ cleanup() {
   if [ -d "$MOUNT_DIR" ]; then
     hdiutil detach "$MOUNT_DIR" -force >/dev/null 2>&1 || true
   fi
-  rm -rf "$WORK_DIR"
+  finish_staging
 }
 trap cleanup EXIT
 
@@ -106,11 +114,11 @@ sleep 0.5
 hdiutil detach "$MOUNT_DIR" >/dev/null
 
 echo "Compressing final UDZO DMG..."
-rm -f "$FINAL_DMG"
-hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -o "$FINAL_DMG" >/dev/null
+hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -o "$STAGE/$DMG_NAME" >/dev/null
 
 # Generate SHA256 checksum for GitHub Release verification (using basename so `shasum -a 256 -c` works anywhere)
-(cd "$DIST_DIR" && shasum -a 256 "$DMG_NAME" > "$DMG_NAME.sha256")
+(cd "$STAGE" && shasum -a 256 "$DMG_NAME" > "$DMG_NAME.sha256")
+publish_pair "$DMG_NAME" "$DMG_NAME.sha256"
 
 echo ""
 echo "Created DMG: $FINAL_DMG"

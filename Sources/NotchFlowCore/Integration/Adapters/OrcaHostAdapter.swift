@@ -37,9 +37,14 @@ public struct OrcaHostAdapter: HostAppAdapter {
         stateDir: URL,
         now: Date
     ) -> [DiscoveredTerminalTab] {
+        tabSnapshot(in: processes, homeDir: homeDir, stateDir: stateDir, now: now) ?? []
+    }
+
+    public func tabSnapshot(in processes: [HostProcessSnapshot], homeDir: URL, stateDir: URL,
+                            now: Date) -> [DiscoveredTerminalTab]? {
         let livePids = Set(processes.map(\.pid))
         let hostPid = hostWatchPids(in: processes).first ?? 0
-        return OrcaSessionDiscovery.discoverTabs(
+        return OrcaSessionDiscovery.tabSnapshot(
             livePids: livePids,
             hostAppPid: hostPid,
             homeDir: homeDir,
@@ -129,9 +134,13 @@ public enum OrcaSessionDiscovery {
         homeDir: URL = FileManager.default.homeDirectoryForCurrentUser,
         dbURL: URL? = nil
     ) -> [SessionTabRecord] {
+        openTabSnapshot(homeDir: homeDir, dbURL: dbURL) ?? []
+    }
+
+    static func openTabSnapshot(homeDir: URL, dbURL: URL? = nil) -> [SessionTabRecord]? {
         let target = dbURL ?? databaseURL(homeDir: homeDir)
         guard FileManager.default.fileExists(atPath: target.path) else {
-            return []
+            return nil
         }
 
         var db: OpaquePointer?
@@ -142,10 +151,10 @@ public enum OrcaSessionDiscovery {
             db = nil
             guard sqlite3_open_v2(target.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, db != nil else {
                 if let db { sqlite3_close(db) }
-                return []
+                return nil
             }
         }
-        guard let db else { return [] }
+        guard let db else { return nil }
         defer { sqlite3_close(db) }
 
         sqlite3_busy_timeout(db, 100)
@@ -155,20 +164,23 @@ public enum OrcaSessionDiscovery {
         let sql = """
         SELECT t.position, r.session_id, r.record_json, r.adopted_native_id
         FROM agent_session_tabs t
-        JOIN agent_session_records r ON t.session_id = r.session_id
+        LEFT JOIN agent_session_records r ON t.session_id = r.session_id
         ORDER BY t.position ASC;
         """
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            return []
+            return nil
         }
         defer { sqlite3_finalize(stmt) }
 
         var records: [SessionTabRecord] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while true {
+            let result = sqlite3_step(stmt)
+            if result == SQLITE_DONE { return records }
+            guard result == SQLITE_ROW else { return nil }
             let position = Int(sqlite3_column_int(stmt, 0))
             guard let sidPtr = sqlite3_column_text(stmt, 1),
                   let jsonPtr = sqlite3_column_text(stmt, 2) else {
-                continue
+                return nil
             }
             let sessionId = String(cString: sidPtr)
             let recordJSON = String(cString: jsonPtr)
@@ -181,9 +193,12 @@ public enum OrcaSessionDiscovery {
                 adoptedNativeId: adoptedNativeId
             ) {
                 records.append(parsed)
+            } else {
+                // Ignore genuinely unsupported providers, but never evict on corrupt records.
+                guard let object = try? JSONSerialization.jsonObject(with: Data(recordJSON.utf8)) as? [String: Any],
+                      let provider = object["provider"] as? String, !provider.isEmpty else { return nil }
             }
         }
-        return records
     }
 
     /// Converts open Orca tabs into `DiscoveredTerminalTab` entries that reconcile cleanly alongside terminal tabs.
@@ -195,7 +210,15 @@ public enum OrcaSessionDiscovery {
         dbURL: URL? = nil,
         now: Date = Date()
     ) -> [DiscoveredTerminalTab] {
-        let records = loadOpenTabs(homeDir: homeDir, dbURL: dbURL)
+        tabSnapshot(livePids: livePids, hostAppPid: hostAppPid, homeDir: homeDir,
+                    stateDir: stateDir, dbURL: dbURL, now: now) ?? []
+    }
+
+    static func tabSnapshot(
+        livePids: Set<pid_t>, hostAppPid: pid_t = 0, homeDir: URL, stateDir: URL,
+        dbURL: URL? = nil, now: Date
+    ) -> [DiscoveredTerminalTab]? {
+        guard let records = openTabSnapshot(homeDir: homeDir, dbURL: dbURL) else { return nil }
         guard !records.isEmpty else { return [] }
 
         let homePath = homeDir.standardizedFileURL.path
@@ -208,7 +231,7 @@ public enum OrcaSessionDiscovery {
             // Resolve a deterministic workflowId matching HookBridgeProcessor's ID convention:
             // - For Pi: prefer the stable Pi session UUID (from the JSONL filename/header) if cached or emitted,
             //   or the live `pi-pi-<pid>` hook session ID when an older extension instance emitted PID-based IDs.
-            // - Fallback for any provider: `<brand>-<prefix16(stableId)>`.
+            // - Fallback for any provider: `<brand>-<stableId>`.
             let piStableId = record.brand == .pi ? extractPiSessionUUID(from: record.nativeTranscriptPath) : nil
             let (workflowId, hookState) = resolveWorkflowIdAndHookState(
                 record: record,
@@ -245,41 +268,44 @@ public enum OrcaSessionDiscovery {
             var startedAt = record.lastTurnAt ?? record.updatedAt ?? record.createdAt ?? now
             var finishedAt: Date? = record.lastTurnAt ?? record.updatedAt ?? now
 
+            var signal = HostLiveSignal.none
+            var signalAt: Date?
+            let phase = record.lastTurnState?.lowercased() ?? ""
+            let outcome = record.lastTurnOutcome?.lowercased() ?? ""
+            let hostActive = ["running", "streaming", "active"].contains(phase)
+            let failed = ["error", "failed"].contains(outcome) || phase == "failed"
+            let cancelled = ["cancelled", "canceled", "aborted"].contains(outcome) || phase == "cancelled"
+            let hostSettled = failed || cancelled || !outcome.isEmpty || ["settled", "completed"].contains(phase)
+            let hookTime = hookState?.lastEventAt ?? hookState?.lastTurnFinishedAt ?? hookState?.lastTurnStartedAt
+            let newerHostTurn = record.lastTurnAt.map { $0.timeIntervalSince1970 > (hookTime ?? 0) } ?? false
             if let hookState {
                 var obs = AgentTabObservation(workflowId: workflowId)
                 obs.applyHookState(hookState, now: now)
-                // If the relay process has exited, a stale `started: true` cache entry must settle instead of spinning forever.
-                isExecuting = pidIsAlive ? obs.isActivelyExecuting : false
                 title = obs.title
-                summary = obs.summary
-                detail = obs.detail
                 activities = obs.activities
                 subagents = obs.subagents
-                terminalStatus = obs.terminalStatus ?? .succeeded
+                summary = obs.summary
+                detail = obs.detail
                 statusMessage = obs.statusMessage
-                if let s = obs.startedAt {
-                    startedAt = s
-                    finishedAt = isExecuting ? nil : (obs.finishedAt ?? record.lastTurnAt ?? now)
+                startedAt = obs.startedAt ?? startedAt
+                isExecuting = pidIsAlive && obs.isActivelyExecuting
+                if isExecuting {
+                    signal = obs.liveSignal == .none ? .running : obs.liveSignal
+                    signalAt = hookTime.map(Date.init(timeIntervalSince1970:)) ?? obs.startedAt
                 }
-            } else {
-                // Derive live/settled status from Orca's own lastTurn state when no hook state exists yet.
-                let stateLower = (record.lastTurnState ?? "").lowercased()
-                let outcomeLower = (record.lastTurnOutcome ?? "").lowercased()
-                if pidIsAlive && (stateLower == "running" || stateLower == "streaming" || stateLower == "active") {
-                    isExecuting = true
-                    terminalStatus = nil
-                    finishedAt = nil
-                } else {
-                    isExecuting = false
-                    if outcomeLower == "error" || outcomeLower == "failed" {
-                        terminalStatus = .failed
-                    } else if outcomeLower == "cancelled" || outcomeLower == "aborted" {
-                        terminalStatus = .cancelled
-                    } else {
-                        terminalStatus = .succeeded
-                    }
-                    finishedAt = record.lastTurnAt ?? record.updatedAt ?? now
-                }
+                terminalStatus = obs.terminalStatus ?? .succeeded
+                finishedAt = isExecuting ? nil : (obs.finishedAt ?? now)
+            }
+            if hookState == nil || (newerHostTurn && (hostSettled || hostActive)) {
+                isExecuting = pidIsAlive && hostActive
+                if hostActive { startedAt = record.lastTurnAt ?? startedAt }
+                signal = isExecuting ? .running : .none
+                signalAt = record.lastTurnAt
+                terminalStatus = failed ? .failed : (cancelled ? .cancelled : .succeeded)
+                finishedAt = isExecuting ? nil : (record.lastTurnAt ?? record.updatedAt ?? now)
+                summary = nil
+                detail = nil
+                statusMessage = nil
             }
 
             if title == nil {
@@ -340,7 +366,8 @@ public enum OrcaSessionDiscovery {
                 recentActivities: activities,
                 subagents: subagents,
                 isActivelyExecuting: isExecuting,
-                liveSignal: HostLiveSignal.none,
+                liveSignal: signal,
+                signalAt: signalAt,
                 terminalStatus: isExecuting ? nil : terminalStatus,
                 statusMessage: statusMessage,
                 isIdleShell: false,
@@ -468,7 +495,7 @@ public enum OrcaSessionDiscovery {
         // 1. Prefer stable native session ID (matches updated Pi extension `sessionManager.getSessionId()` & Claude/Codex/Grok native IDs).
         if let stableNativeId = piStableId ?? extractNonPathNativeId(record.nativeTranscriptPath),
            !stableNativeId.isEmpty {
-            let stableWorkflowId = "\(record.brand.rawValue)-\(String(stableNativeId.prefix(16)))"
+            let stableWorkflowId = "\(record.brand.rawValue)-\(stableNativeId)"
             if let state = AgentParsingHelpers.loadHookSessionState(
                 brand: record.brand,
                 sessionId: stableNativeId,
@@ -501,7 +528,7 @@ public enum OrcaSessionDiscovery {
         }
 
         // 3. Final fallback: Orca's own session ID.
-        return ("\(record.brand.rawValue)-\(String(record.sessionId.prefix(16)))", nil)
+        return ("\(record.brand.rawValue)-\(record.sessionId)", nil)
     }
 
     private static func extractNonPathNativeId(_ nativeId: String?) -> String? {

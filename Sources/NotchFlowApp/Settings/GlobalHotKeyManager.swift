@@ -13,8 +13,10 @@ final class GlobalHotKeyManager {
         case switchWindowNext = 5
         case switchTabPrev = 6
         case switchTabNext = 7
+        case nextPending = 8
     }
 
+    var onRegistrationResult: ((Action, String?) -> Void)?
     private var hotKeyRefs: [Action: EventHotKeyRef] = [:]
     private var handlers: [Action: () -> Void] = [:]
     private var eventHandlerRef: EventHandlerRef?
@@ -23,22 +25,30 @@ final class GlobalHotKeyManager {
 
     func register(action: Action, binding: ShortcutBinding, onTrigger: @escaping () -> Void) {
         unregister(action: action)
-        handlers[action] = onTrigger
-        ensureEventHandlerInstalled()
+        let ref = registerSystemHotKey(action: action, binding: binding)
+        handleRegistration(action: action, binding: binding, ref: ref, onTrigger: onTrigger)
+    }
 
+    private func registerSystemHotKey(action: Action, binding: ShortcutBinding) -> EventHotKeyRef? {
+        guard ensureEventHandlerInstalled() == noErr else { return nil }
         let hkID = EventHotKeyID(signature: Self.signature, id: action.rawValue)
         var ref: EventHotKeyRef?
         let status = RegisterEventHotKey(
-            binding.keyCode,
-            binding.carbonModifiers,
-            hkID,
-            GetApplicationEventTarget(),
-            0,
-            &ref
+            binding.keyCode, binding.carbonModifiers, hkID, GetApplicationEventTarget(), 0, &ref
         )
-        if status == noErr, let ref {
-            hotKeyRefs[action] = ref
+        return status == noErr ? ref : nil
+    }
+
+    func handleRegistration(
+        action: Action, binding: ShortcutBinding, ref: EventHotKeyRef?, onTrigger: @escaping () -> Void
+    ) {
+        guard let ref else {
+            onRegistrationResult?(action, binding.displayLabel)
+            return
         }
+        hotKeyRefs[action] = ref
+        handlers[action] = onTrigger
+        onRegistrationResult?(action, nil)
     }
 
     func unregister(action: Action) {
@@ -60,8 +70,8 @@ final class GlobalHotKeyManager {
         }
     }
 
-    private func ensureEventHandlerInstalled() {
-        guard eventHandlerRef == nil else { return }
+    private func ensureEventHandlerInstalled() -> OSStatus {
+        guard eventHandlerRef == nil else { return noErr }
 
         var eventType = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
@@ -69,7 +79,7 @@ final class GlobalHotKeyManager {
         )
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        InstallEventHandler(
+        return InstallEventHandler(
             GetApplicationEventTarget(),
             { _, event, userData -> OSStatus in
                 guard let userData, let event else { return OSStatus(eventNotHandledErr) }

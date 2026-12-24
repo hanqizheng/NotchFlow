@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public struct HookBridgeSessionState: Codable, Sendable, Equatable {
@@ -7,6 +8,11 @@ public struct HookBridgeSessionState: Codable, Sendable, Equatable {
     public var stepSeq: Int
     public var initialTitle: String?
     public var lastPromptId: String?
+    public var retiredPromptIds: [String]?
+    public var retiredSubagentIds: [String]?
+    public var attentionKind: AttentionKind?
+    public var lastEventAt: Double?
+    public var nativeSessionId: String?
     public var lastTurnStartedAt: Double?
     public var lastTurnFinishedAt: Double?
     public var lastAction: String?
@@ -17,6 +23,7 @@ public struct HookBridgeSessionState: Codable, Sendable, Equatable {
     public var subagents: [SubagentState]?
     public var workspaceRoot: String?
     public var hostApp: HostAppKind?
+    public var terminalTTY: String?
 
     public init(
         turn: Int = 0,
@@ -34,7 +41,8 @@ public struct HookBridgeSessionState: Codable, Sendable, Equatable {
         recentActivities: [ActivityEntry]? = nil,
         subagents: [SubagentState]? = nil,
         workspaceRoot: String? = nil,
-        hostApp: HostAppKind? = nil
+        hostApp: HostAppKind? = nil,
+        terminalTTY: String? = nil
     ) {
         self.turn = turn
         self.workflowId = workflowId
@@ -52,6 +60,7 @@ public struct HookBridgeSessionState: Codable, Sendable, Equatable {
         self.subagents = subagents
         self.workspaceRoot = workspaceRoot
         self.hostApp = hostApp
+        self.terminalTTY = terminalTTY
     }
 }
 
@@ -60,6 +69,7 @@ public struct HookBridgeContext: Sendable {
     public let homeDir: URL
     public let currentDirectoryPath: String
     public let environment: [String: String]
+    public let terminalTTY: String?
     public let now: Date
 
     public init(
@@ -67,12 +77,14 @@ public struct HookBridgeContext: Sendable {
         homeDir: URL = FileManager.default.homeDirectoryForCurrentUser,
         currentDirectoryPath: String = FileManager.default.currentDirectoryPath,
         environment: [String: String] = ProcessInfo.processInfo.environment,
+        terminalTTY: String? = nil,
         now: Date = Date()
     ) {
         self.stateDir = stateDir
         self.homeDir = homeDir
         self.currentDirectoryPath = currentDirectoryPath
         self.environment = environment
+        self.terminalTTY = terminalTTY
         self.now = now
     }
 }
@@ -96,8 +108,13 @@ public enum HookBridgeProcessor {
     }
 
     public static func stateURL(for key: String, in stateDir: URL = defaultStateDir) -> URL {
-        let safe = key.map { ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") ? $0 : "_" }
-        return stateDir.appendingPathComponent("\(String(safe.prefix(56))).json")
+        let safe = key.map { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") ? $0 : "_" }
+        if safe.count <= 56, String(safe) == key {
+            return stateDir.appendingPathComponent(key + ".json")
+        }
+        // Long or escaped identifiers must not share either state or lock files.
+        let digest = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+        return stateDir.appendingPathComponent("\(String(safe.prefix(16)))-\(digest).json")
     }
 
     public static func loadState(
@@ -106,21 +123,22 @@ public enum HookBridgeProcessor {
         sessionId: String,
         in stateDir: URL = defaultStateDir
     ) -> HookBridgeSessionState {
+        cachedState(for: key, in: stateDir)
+            ?? HookBridgeSessionState(workflowId: "\(brand.rawValue)-\(sessionId.prefix(16))")
+    }
+
+    static func cachedState(for key: String, in stateDir: URL) -> HookBridgeSessionState? {
         let url = stateURL(for: key, in: stateDir)
-        if let data = try? Data(contentsOf: url),
-           let decoded = try? JSONDecoder().decode(HookBridgeSessionState.self, from: data) {
-            return decoded
+        if let data = try? Data(contentsOf: url) {
+            return try? JSONDecoder().decode(HookBridgeSessionState.self, from: data)
         }
-        return HookBridgeSessionState(
-            turn: 0,
-            workflowId: "\(brand.rawValue)-\(String(sessionId.prefix(16)))",
-            started: false,
-            stepSeq: 0,
-            initialTitle: nil,
-            lastPromptId: nil,
-            lastTurnStartedAt: nil,
-            lastTurnFinishedAt: nil
-        )
+        // Legacy filenames were lossy. Migrate only when the full key is verifiable.
+        let oldStem = key.prefix(56).map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? $0 : "_" }
+        let oldURL = stateDir.appendingPathComponent(String(oldStem) + ".json")
+        guard oldURL != url, let data = try? Data(contentsOf: oldURL),
+              let legacy = try? JSONDecoder().decode(HookBridgeSessionState.self, from: data),
+              legacy.workflowId == key else { return nil }
+        return legacy
     }
 
     public static func saveState(
@@ -137,7 +155,8 @@ public enum HookBridgeProcessor {
     public static func process(
         brand: BrandKind,
         stdinData: Data,
-        context: HookBridgeContext = HookBridgeContext()
+        context: HookBridgeContext = HookBridgeContext(),
+        deliver: ([IPCRequest]) throws -> Void = { _ in }
     ) -> HookBridgeOutcome {
         guard let adapter = AgentAdapterRegistry.adapter(for: brand) else {
             return HookBridgeOutcome()
@@ -157,7 +176,44 @@ public enum HookBridgeProcessor {
 
         let sessionId = normalized.sessionId.isEmpty ? "default" : normalized.sessionId
         let stateKey = "\(brand.rawValue)-\(sessionId)"
-        var state = loadState(for: stateKey, brand: brand, sessionId: sessionId, in: context.stateDir)
+        let ignored = HookBridgeOutcome(stdoutText: stdoutText)
+        // Atomic replacement changes the JSON inode. Lock a stable sibling across
+        // read, reduction, replacement and delivery, including separate CLI processes.
+        let dir = context.stateDir
+        guard (try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)) != nil else {
+            return ignored
+        }
+        let file = stateURL(for: stateKey, in: dir)
+        guard let lock = HookSessionLock(file: file, wait: true) else { return ignored }
+        defer { lock.release() }
+        var state = cachedState(for: stateKey, in: dir) ?? HookBridgeSessionState()
+        let promptId = normalized.promptId
+        if let promptId, state.retiredPromptIds?.contains(promptId) == true { return ignored }
+        switch normalized.event {
+        case .turnStarted:
+            if let promptId, promptId == state.lastPromptId { return ignored }
+        case .toolStarted, .attentionRequested:
+            if !state.started {
+                if let promptId, promptId == state.lastPromptId { return ignored }
+            } else if let promptId, let current = state.lastPromptId, current != promptId {
+                return ignored
+            }
+        case .subagentStarted(let id, _, _, _):
+            guard state.started || (state.turn == 0 && state.lastTurnFinishedAt == nil && state.lastStatus?.isTerminal != true),
+                  state.subagents?.contains(where: { $0.id == id && $0.status.isTerminal }) != true
+            else { return ignored }
+            state.retiredSubagentIds?.removeAll { $0 == id }
+        case .subagentActivity(let id, _, _, _, _, _),
+             .subagentFinished(let id, _, _, _):
+            guard state.started, state.retiredSubagentIds?.contains(id) != true,
+                  state.subagents?.contains(where: { $0.id == id && $0.status.isTerminal }) != true
+            else { return ignored }
+        case .sessionStarted, .ignore:
+            break
+        default:
+            if let promptId, let current = state.lastPromptId, current != promptId { return ignored }
+        }
+        state.nativeSessionId = sessionId
 
         let workspaceRoot = normalized.workspaceRoot ?? context.currentDirectoryPath
         let homePath = context.homeDir.standardizedFileURL.path
@@ -166,20 +222,38 @@ public enum HookBridgeProcessor {
             ? nil
             : URL(fileURLWithPath: normalizedRoot).lastPathComponent
         state.workspaceRoot = normalizedRoot
+        if let tty = context.terminalTTY { state.terminalTTY = tty }
         if let detectedHost = HostAppKind.detect(environment: context.environment, workspaceRoot: normalizedRoot) {
             state.hostApp = detectedHost
         }
 
+        // Terminal adapters discover the ID from this cache, so new sessions
+        // can use the full native ID. Keep existing IDs stable across upgrades and turns.
+        if state.workflowId.isEmpty {
+            let terminalBound = state.terminalTTY != nil && state.hostApp == nil
+            state.workflowId = terminalBound || state.hostApp == .orca
+                ? stateKey
+                : "\(brand.rawValue)-\(sessionId.prefix(16))"
+        }
+
+        let prior = state
         var emitted: [IPCRequest] = []
         func push(_ req: IPCRequest) {
             emitted.append(req)
         }
 
-        func recordRecent(id: String, action: String, detail: String?, status: StepStatus) {
+        func recordRecent(id: String, action: String, detail: String?, status: StepStatus, kind: AttentionKind? = nil) {
+            state.lastStatus = status == .waitingForInput ? .waitingForInput : .running
+            state.attentionKind = kind
             let now = context.now
             state.lastAction = action
             state.lastDetail = detail
             var list = state.recentActivities ?? []
+            if status.isTerminal {
+                for idx in list.indices where list[idx].status == .waitingForInput && list[idx].id != id {
+                    list[idx].status = .succeeded
+                }
+            }
             if status == .running || status == .waitingForInput {
                 for idx in list.indices where (list[idx].status == .running || list[idx].status == .waitingForInput) && list[idx].id != id {
                     list[idx].status = .succeeded
@@ -264,6 +338,7 @@ public enum HookBridgeProcessor {
 
         func settleRecent(status: WorkflowStatus, message: String?) {
             state.lastStatus = status
+            state.attentionKind = nil
             state.lastMessage = message
             if let message, !message.isEmpty {
                 state.lastAction = message
@@ -286,17 +361,25 @@ public enum HookBridgeProcessor {
             }
         }
 
-        func isStaleStop(promptId: String?) -> Bool {
-            guard let pid = promptId, let last = state.lastPromptId,
-                  !pid.isEmpty, !last.isEmpty else {
-                return false
+        func setPrompt(_ id: String?) {
+            if let old = state.lastPromptId, old != id {
+                state.retiredPromptIds = Array(((state.retiredPromptIds ?? []) + [old]).suffix(32))
             }
-            return pid != last
+            state.lastPromptId = id
         }
 
         func ensureStarted(prompt: String? = nil) -> String {
             if state.started {
+                if state.lastPromptId == nil { state.lastPromptId = promptId }
                 return state.workflowId
+            }
+            setPrompt(promptId)
+            state.turn += 1
+            state.stepSeq = 0
+            if let previous = state.subagents {
+                let finished = previous.filter { $0.status.isTerminal }.map(\.id)
+                state.retiredSubagentIds = Array(((state.retiredSubagentIds ?? []) + finished).suffix(32))
+                state.subagents = previous.filter { !$0.status.isTerminal }
             }
             let trimmedPrompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -331,6 +414,7 @@ public enum HookBridgeProcessor {
                 autoDismissSeconds: nil,
                 currentAction: currentActionText,
                 currentDetail: nil,
+                isNativeHook: true,
                 hostApp: state.hostApp,
                 steps: []
             )
@@ -346,26 +430,16 @@ public enum HookBridgeProcessor {
 
         switch normalized.event {
         case .sessionStarted(let prompt):
-            if state.workflowId.isEmpty {
-                state.workflowId = "\(brand.rawValue)-\(String(sessionId.prefix(16)))"
-            }
             if state.initialTitle == nil, let prompt, !prompt.isEmpty {
                 state.initialTitle = AgentParsingHelpers.shortText(prompt, limit: 36)
             }
-            saveState(state, for: stateKey, in: context.stateDir)
 
-        case .turnStarted(let prompt, let promptId, let onlyIfNotStarted):
+        case .turnStarted(let prompt, _, let onlyIfNotStarted):
             if onlyIfNotStarted && state.started {
                 break
             }
-            state.turn += 1
-            state.workflowId = "\(brand.rawValue)-\(String(sessionId.prefix(16)))"
             state.started = false
-            state.stepSeq = 0
-            state.lastPromptId = promptId
-            state.subagents = state.subagents?.filter { !$0.status.isTerminal }
             _ = ensureStarted(prompt: prompt)
-            saveState(state, for: stateKey, in: context.stateDir)
 
         case .toolStarted(let id, let action, let detail, let prompt):
             let wid = ensureStarted(prompt: prompt)
@@ -379,7 +453,6 @@ public enum HookBridgeProcessor {
                 status: .running
             ))
             recordRecent(id: entryId, action: action, detail: detail, status: .running)
-            saveState(state, for: stateKey, in: context.stateDir)
 
         case .attentionRequested(let entryId, let action, let detail, let kind, let prompt):
             let wid = ensureStarted(prompt: prompt)
@@ -393,8 +466,7 @@ public enum HookBridgeProcessor {
                 status: .waitingForInput,
                 attentionKind: kind
             ))
-            recordRecent(id: resolvedId, action: action, detail: detail, status: .waitingForInput)
-            saveState(state, for: stateKey, in: context.stateDir)
+            recordRecent(id: resolvedId, action: action, detail: detail, status: .waitingForInput, kind: kind)
 
         case .attentionResolved(let entryId, let action, let detail, let isIdle):
             guard state.started else { break }
@@ -403,7 +475,6 @@ public enum HookBridgeProcessor {
                 state.started = false
                 state.lastTurnFinishedAt = context.now.timeIntervalSince1970
                 settleRecent(status: .succeeded, message: nil)
-                saveState(state, for: stateKey, in: context.stateDir)
             } else {
                 let resolvedId = (entryId?.isEmpty == false) ? entryId! : "attn-\(state.stepSeq)"
                 push(.activity(
@@ -414,7 +485,6 @@ public enum HookBridgeProcessor {
                     status: .succeeded
                 ))
                 recordRecent(id: resolvedId, action: action, detail: detail, status: .succeeded)
-                saveState(state, for: stateKey, in: context.stateDir)
             }
 
         case .toolFinished(let id, let action, let detail, let failed):
@@ -429,7 +499,6 @@ public enum HookBridgeProcessor {
                 status: stepStatus
             ))
             recordRecent(id: entryId, action: action, detail: detail, status: stepStatus)
-            saveState(state, for: stateKey, in: context.stateDir)
 
         case .subagentStarted(let subId, let agentType, let label, let prompt):
             let wid = ensureStarted(prompt: prompt)
@@ -451,12 +520,10 @@ public enum HookBridgeProcessor {
                 detail: nil,
                 status: .running
             )
-            saveState(state, for: stateKey, in: context.stateDir)
 
         case .subagentActivity(let subId, let agentType, let label, let action, let detail, let status):
-            let wid = ensureStarted()
             push(.subagent(
-                workflowId: wid,
+                workflowId: state.workflowId,
                 subagentId: subId,
                 agentType: agentType,
                 label: label,
@@ -472,10 +539,8 @@ public enum HookBridgeProcessor {
                 detail: detail,
                 status: status
             )
-            saveState(state, for: stateKey, in: context.stateDir)
 
         case .subagentFinished(let subId, let agentType, let summary, let status):
-            guard state.started || (state.subagents?.contains(where: { $0.id == subId }) == true) else { break }
             push(.subagent(
                 workflowId: state.workflowId,
                 subagentId: subId,
@@ -493,36 +558,89 @@ public enum HookBridgeProcessor {
                 detail: nil,
                 status: status
             )
-            saveState(state, for: stateKey, in: context.stateDir)
 
-        case .turnFinished(let summary, let promptId):
-            guard state.started, !isStaleStop(promptId: promptId) else { break }
+        case .turnFinished(let summary, _):
+            guard state.started else { break }
             push(.finish(workflowId: state.workflowId, message: summary))
             state.started = false
             state.lastTurnFinishedAt = context.now.timeIntervalSince1970
             settleRecent(status: .succeeded, message: summary)
-            saveState(state, for: stateKey, in: context.stateDir)
 
-        case .turnFailed(let message, let promptId):
-            guard state.started, !isStaleStop(promptId: promptId) else { break }
+        case .turnFailed(let message, _):
+            guard state.started else { break }
             push(.fail(workflowId: state.workflowId, message: message))
             state.started = false
             state.lastTurnFinishedAt = context.now.timeIntervalSince1970
             settleRecent(status: .failed, message: message)
-            saveState(state, for: stateKey, in: context.stateDir)
 
-        case .turnCancelled(let message, let promptId):
-            guard state.started, !isStaleStop(promptId: promptId) else { break }
+        case .turnCancelled(let message, _):
+            guard state.started else { break }
             push(.cancel(workflowId: state.workflowId, message: message))
             state.started = false
             state.lastTurnFinishedAt = context.now.timeIntervalSince1970
             settleRecent(status: .cancelled, message: message)
-            saveState(state, for: stateKey, in: context.stateDir)
 
         case .ignore:
             break
         }
 
+        func persist() {
+            var snapshot = state
+            if context.environment["NOTCHFLOW_PRIVATE"] == "1" {
+                snapshot.initialTitle = nil
+                snapshot.workspaceRoot = nil
+                snapshot.lastAction = nil
+                snapshot.lastDetail = nil
+                snapshot.lastMessage = nil
+                snapshot.recentActivities = nil
+                snapshot.subagents = state.subagents?.map { child in
+                    var redacted = child
+                    redacted.agentType = "subagent"
+                    redacted.label = "subagent"
+                    redacted.currentAction = nil
+                    redacted.currentDetail = nil
+                    return redacted
+                }
+            }
+            saveState(snapshot, for: stateKey, in: dir)
+        }
+
+        if !emitted.isEmpty {
+            state.lastEventAt = max(state.lastEventAt ?? 0, context.now.timeIntervalSince1970)
+            persist()
+            do {
+                try deliver(emitted)
+            } catch UnixSocketError.serverError(let message) where
+                prior.started && emitted.count == 1 && message == IPCResponse.unknownWorkflow(prior.workflowId).error {
+                // Only an explicit rejection proves the event wasn't applied. Never
+                // replay a timed-out request or restart a turn in the local reducer.
+                let title = prior.initialTitle ?? projectDirName ?? brand.displayName
+                let definition = WorkflowDefinition(
+                    id: prior.workflowId, title: title, subtitle: projectDirName == title ? nil : projectDirName,
+                    icon: "terminal.fill", brand: brand, mode: .activity, accentColor: brand.defaultAccentHex,
+                    currentAction: prior.lastAction ?? title, currentDetail: prior.lastDetail, isNativeHook: true, hostApp: prior.hostApp
+                )
+                var recovery: [IPCRequest] = [.start(workflow: definition)]
+                if prior.lastStatus == .waitingForInput {
+                    recovery.append(.activity(
+                        workflowId: prior.workflowId, entryId: prior.recentActivities?.last(where: { $0.status == .waitingForInput })?.id,
+                        action: prior.lastAction ?? title, detail: prior.lastDetail, status: .waitingForInput,
+                        attentionKind: prior.attentionKind
+                    ))
+                }
+                for child in prior.subagents ?? [] where !child.status.isTerminal {
+                    recovery.append(.subagent(
+                        workflowId: prior.workflowId, subagentId: child.id, agentType: child.agentType, label: child.label,
+                        action: child.currentAction, detail: child.currentDetail, status: child.status
+                    ))
+                }
+                try? deliver(recovery + emitted)
+            } catch {
+                // Hooks are best effort. Keep the local snapshot even while the app is offline.
+            }
+        } else if case .sessionStarted = normalized.event {
+            persist()
+        }
         return HookBridgeOutcome(requests: emitted, stdoutText: stdoutText)
     }
 }

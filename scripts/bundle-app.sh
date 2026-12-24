@@ -3,12 +3,15 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
-APP_BUNDLE="$DIST_DIR/NotchFlow.app"
+source "$ROOT_DIR/scripts/release-staging.sh"
+begin_staging "$DIST_DIR"
+trap finish_staging EXIT
+APP_BUNDLE="$STAGE/NotchFlow.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 ASSETS_DIR="$ROOT_DIR/assets"
-VERSION="${NOTCHFLOW_VERSION:-0.1.0}"
+VERSION="${NOTCHFLOW_VERSION:-0.2.0}"
 BUILD_NUMBER="${NOTCHFLOW_BUILD_NUMBER:-1}"
 SIGN_IDENTITY="${NOTCHFLOW_SIGN_IDENTITY:--}"
 
@@ -27,15 +30,12 @@ fi
 
 BIN_DIR="$(swift build -c release --show-bin-path)"
 
-rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$BIN_DIR/NotchFlowApp" "$MACOS_DIR/NotchFlowApp"
-cp "$BIN_DIR/notchflow" "$DIST_DIR/notchflow"
 cp "$BIN_DIR/notchflow" "$MACOS_DIR/notchflow"
 
 if [ -d "$BIN_DIR/NotchFlow_NotchFlowApp.bundle" ]; then
-  rm -rf "$RESOURCES_DIR/NotchFlow_NotchFlowApp.bundle"
   cp -R "$BIN_DIR/NotchFlow_NotchFlowApp.bundle" "$RESOURCES_DIR/"
 fi
 
@@ -53,7 +53,7 @@ fi
 # 2. Fallback to `assets/AppIcon.icns` or `assets/AppIcon.png` via `sips` + `iconutil`.
 ICON_PLIST_ENTRY=""
 if [ -d "$ASSETS_DIR/AppIcon.icon" ] && command -v actool >/dev/null 2>&1; then
-  TMP_ACT="$(mktemp -d)"
+  TMP_ACT="$(mktemp -d "$STAGE/icons.XXXXXXXX")"
   actool "$ASSETS_DIR/AppIcon.icon" \
     --compile "$TMP_ACT" \
     --output-format human-readable-text \
@@ -77,7 +77,7 @@ elif [ -f "$ASSETS_DIR/AppIcon.icns" ]; then
   ICON_PLIST_ENTRY="    <key>CFBundleIconFile</key>
     <string>AppIcon</string>"
 elif [ -f "$ASSETS_DIR/AppIcon.png" ]; then
-  ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"
+  ICONSET_DIR="$(mktemp -d "$STAGE/icons.XXXXXXXX")/AppIcon.iconset"
   mkdir -p "$ICONSET_DIR"
   for sz in 16 32 128 256 512; do
     sips -z "$sz" "$sz" "$ASSETS_DIR/AppIcon.png" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null
@@ -126,7 +126,10 @@ ${ICON_PLIST_ENTRY}
 </plist>
 EOF
 
-codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE" >/dev/null 2>&1 || true
+codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+codesign --verify --deep --strict "$APP_BUNDLE"
+cp "$MACOS_DIR/notchflow" "$STAGE/notchflow"
+publish_pair NotchFlow.app notchflow
 
-echo "Built bundle: $APP_BUNDLE"
+echo "Built bundle: $DIST_DIR/NotchFlow.app"
 echo "Built CLI:    $DIST_DIR/notchflow"

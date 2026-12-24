@@ -24,7 +24,7 @@ public struct GrokAdapter: AgentAdapter {
             ?? (event["session_id"] as? String)
             ?? context.environment["GROK_SESSION_ID"]
             ?? "default"
-        let promptId = (event["promptId"] as? String) ?? (event["prompt_id"] as? String)
+        let promptId = AgentParsingHelpers.promptId(in: event)
         let workspaceRoot = (event["workspaceRoot"] as? String) ?? (event["cwd"] as? String)
         let prompt = AgentParsingHelpers.extractPromptText(from: event, keys: ["prompt", "userPrompt"])
 
@@ -159,7 +159,7 @@ public struct GrokAdapter: AgentAdapter {
             normalized = .ignore
         }
 
-        return HookNormalizationResult(sessionId: sessionId, workspaceRoot: workspaceRoot, event: normalized)
+        return HookNormalizationResult(sessionId: sessionId, workspaceRoot: workspaceRoot, event: normalized, promptId: promptId)
     }
 
     public func resolveNativeSessionTitle(sessionId: String, homeDir: URL) -> String? {
@@ -184,7 +184,7 @@ public struct GrokAdapter: AgentAdapter {
             return obs
         }
 
-        obs.workflowId = "grok-\(String(session.session_id.prefix(16)))"
+        obs.workflowId = "grok-\(session.session_id)"
         let meta = Self.loadTitleAndSummary(sessionId: session.session_id, homeDir: context.homeDir)
         obs.title = meta.title
         obs.summary = meta.summary
@@ -194,6 +194,9 @@ public struct GrokAdapter: AgentAdapter {
             sessionId: session.session_id,
             in: context.stateDir
         ) {
+            if !hookState.workflowId.isEmpty {
+                obs.workflowId = hookState.workflowId
+            }
             obs.applyHookState(hookState, now: context.now)
         }
         if !obs.isActivelyExecuting, let summary = meta.summary, !summary.isEmpty, obs.statusMessage == nil {
@@ -256,16 +259,22 @@ extension GrokAdapter: NativeHookInstallable {
         homeDir.appendingPathComponent(".grok/hooks/notchflow.json").path
     }
 
+    private static let requiredEvents = [
+        "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure",
+        "Notification", "PermissionDenied", "SubagentStart", "SubagentStop",
+        "Stop", "StopFailure", "StopCancelled"
+    ]
+
     public func checkIntegration(context: IntegrationInstallContext) -> IntegrationStatusItem {
         let fm = FileManager.default
         let dir = context.homeDir.appendingPathComponent(".grok").path
         let exe = IntegrationManager.findExecutable(names: ["grok", "grok-build"], homeDir: context.homeDir)
         let detectedPath = exe ?? (fm.fileExists(atPath: dir) ? dir : nil)
         let path = hookConfigPath(in: context.homeDir)
-        let raw = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
-        let installed = fm.fileExists(atPath: path)
-            && raw.contains("\"Notification\"")
-            && raw.contains("\"SubagentStart\"")
+        let hooks = (try? IntegrationFile(path).json()["hooks"] as? [String: Any]) ?? [:]
+        let installed = IntegrationManager.hasCommandHooks(
+            hooks, events: Self.requiredEvents, command: context.hookCommandPath, arguments: ["hook-bridge", "grok"]
+        )
         return IntegrationStatusItem(
             target: .grok,
             detected: detectedPath != nil,
@@ -276,56 +285,22 @@ extension GrokAdapter: NativeHookInstallable {
     }
 
     public func installIntegration(context: IntegrationInstallContext) throws -> String {
-        let fm = FileManager.default
-        let path = hookConfigPath(in: context.homeDir)
-        let hooksDir = URL(fileURLWithPath: path).deletingLastPathComponent()
-        try fm.createDirectory(at: hooksDir, withIntermediateDirectories: true)
-
-        let legacyPy = hooksDir.appendingPathComponent("notchflow-bridge.py").path
-        if fm.fileExists(atPath: legacyPy) {
-            try? fm.removeItem(atPath: legacyPy)
-        }
-
-        let events = [
-            "UserPromptSubmit",
-            "PreToolUse",
-            "PostToolUse",
-            "PostToolUseFailure",
-            "Notification",
-            "PermissionDenied",
-            "SubagentStart",
-            "SubagentStop",
-            "Stop",
-            "StopFailure",
-            "StopCancelled"
-        ]
-        var hooksDict: [String: Any] = [:]
-        for ev in events {
-            hooksDict[ev] = [
-                [
-                    "hooks": [
-                        [
-                            "type": "command",
-                            "command": context.hookCommandPath,
-                            "args": ["hook-bridge", "grok"],
-                            "timeout": 2
-                        ]
-                    ]
-                ]
-            ]
-        }
-        let payload: [String: Any] = ["hooks": hooksDict]
-        let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
-        try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+        try IntegrationManager.mergeCommandHooks(
+            filePath: hookConfigPath(in: context.homeDir),
+            events: Self.requiredEvents,
+            commandString: context.hookCommandPath,
+            matchToken: "hook-bridge grok",
+            arguments: ["hook-bridge", "grok"]
+        )
         return "Grok Build: installed ~/.grok/hooks/notchflow.json"
     }
 
     public func uninstallIntegration(context: IntegrationInstallContext) throws -> String {
-        let fm = FileManager.default
-        let path = hookConfigPath(in: context.homeDir)
-        if fm.fileExists(atPath: path) {
-            try fm.removeItem(atPath: path)
-        }
+        try IntegrationManager.removeCommandHooks(
+            filePath: hookConfigPath(in: context.homeDir),
+            matchToken: "hook-bridge grok",
+            deleteFileWhenEmpty: true
+        )
         return "Grok Build: removed ~/.grok/hooks/notchflow.json"
     }
 }

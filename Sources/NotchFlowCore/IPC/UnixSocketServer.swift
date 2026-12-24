@@ -27,8 +27,23 @@ public final class UnixSocketServer: @unchecked Sendable {
 
     public let socketPath: String
     private let queue = DispatchQueue(label: "com.notchflow.ipc.server", qos: .userInteractive)
+    private let queueKey = DispatchSpecificKey<Bool>()
     private let handler: RequestHandler
 
+    private struct SocketIdentity: Equatable {
+        let device: dev_t
+        let inode: ino_t
+
+        init?(_ path: String) {
+            var info = stat()
+            guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK,
+                  info.st_uid == geteuid() else { return nil }
+            device = info.st_dev
+            inode = info.st_ino
+        }
+    }
+
+    private var boundSocket: SocketIdentity?
     private var serverFD: Int32 = -1
     private var acceptSource: DispatchSourceRead?
     private var connections: [Int32: ClientConnection] = [:]
@@ -39,6 +54,7 @@ public final class UnixSocketServer: @unchecked Sendable {
     ) {
         self.socketPath = socketPath
         self.handler = handler
+        queue.setSpecific(key: queueKey, value: true)
     }
 
     deinit {
@@ -60,42 +76,74 @@ public final class UnixSocketServer: @unchecked Sendable {
     }
 
     public func stop() {
-        queue.sync {
-            for (_, connection) in connections {
-                connection.close()
-            }
-            connections.removeAll()
-
-            acceptSource?.cancel()
-            acceptSource = nil
-
-            if serverFD >= 0 {
-                Darwin.close(serverFD)
-                serverFD = -1
-            }
-
-            unlink(socketPath)
+        // The last reference can be released by the accept or close callback.
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            stopLocked()
+        } else {
+            queue.sync { stopLocked() }
         }
+    }
+
+    private func stopLocked() {
+        for connection in connections.values { connection.close() }
+        connections.removeAll()
+        acceptSource?.cancel()
+        acceptSource = nil
+        serverFD = -1
+        removeBoundSocket()
+    }
+
+    private func removeBoundSocket() {
+        guard let identity = boundSocket else { return }
+        boundSocket = nil
+        if SocketIdentity(socketPath) == identity { unlink(socketPath) }
     }
 
     private func startLocked() throws {
         if serverFD >= 0 { return }
 
-        let parentURL = URL(fileURLWithPath: socketPath).deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
-
-        unlink(socketPath)
-
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let pathBytes = Array(socketPath.utf8CString)
         let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
-        guard pathBytes.count <= maxLen else {
+        guard !socketPath.isEmpty, !socketPath.utf8.contains(0), pathBytes.count <= maxLen else {
             throw UnixSocketServerError.socketPathTooLong(socketPath)
         }
         withUnsafeMutableBytes(of: &addr.sun_path) { raw in
             for (idx, byte) in pathBytes.enumerated() {
                 raw[idx] = UInt8(bitPattern: byte)
+            }
+        }
+
+        let parentURL = URL(fileURLWithPath: socketPath).deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
+
+        // Serialize probe/bind/listen across processes. A socket in the small
+        // interval between bind and listen would otherwise look abandoned.
+        let lock = open(socketPath + ".lock", O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
+        guard lock >= 0 else { throw UnixSocketServerError.bindFailed(path: socketPath, errno: errno) }
+        defer { Darwin.close(lock) }
+        var info = stat()
+        guard fstat(lock, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+              flock(lock, LOCK_EX | LOCK_NB) == 0 else {
+            throw UnixSocketServerError.bindFailed(path: socketPath, errno: EADDRINUSE)
+        }
+
+        let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+        if let old = SocketIdentity(socketPath) {
+            let probe = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            guard probe >= 0 else { throw UnixSocketServerError.socketCreationFailed(errno) }
+            defer { Darwin.close(probe) }
+            guard fcntl(probe, F_SETFL, O_NONBLOCK) == 0 else {
+                throw UnixSocketServerError.bindFailed(path: socketPath, errno: errno)
+            }
+            let stale = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(probe, $0, addrLen) == -1 && errno == ECONNREFUSED
+                }
+            }
+            guard stale, SocketIdentity(socketPath) == old, unlink(socketPath) == 0 else {
+                throw UnixSocketServerError.bindFailed(path: socketPath, errno: EADDRINUSE)
             }
         }
 
@@ -110,7 +158,6 @@ public final class UnixSocketServer: @unchecked Sendable {
         let flags = fcntl(sock, F_GETFL, 0)
         _ = fcntl(sock, F_SETFL, flags | O_NONBLOCK)
 
-        let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
         let bindRes = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
                 Darwin.bind(sock, sockPtr, addrLen)
@@ -122,12 +169,11 @@ public final class UnixSocketServer: @unchecked Sendable {
             throw UnixSocketServerError.bindFailed(path: socketPath, errno: err)
         }
 
-        chmod(socketPath, 0o600)
-
-        guard Darwin.listen(sock, 64) == 0 else {
+        boundSocket = SocketIdentity(socketPath)
+        guard boundSocket != nil, chmod(socketPath, 0o600) == 0, Darwin.listen(sock, 64) == 0 else {
             let err = errno
             Darwin.close(sock)
-            unlink(socketPath)
+            removeBoundSocket()
             throw UnixSocketServerError.listenFailed(err)
         }
 
@@ -137,6 +183,7 @@ public final class UnixSocketServer: @unchecked Sendable {
         source.setEventHandler { [weak self] in
             self?.acceptPendingConnections()
         }
+        source.setCancelHandler { Darwin.close(sock) }
         source.resume()
         self.acceptSource = source
     }
@@ -159,149 +206,164 @@ public final class UnixSocketServer: @unchecked Sendable {
             let flags = fcntl(clientFD, F_GETFL, 0)
             _ = fcntl(clientFD, F_SETFL, flags | O_NONBLOCK)
 
-            let connection = ClientConnection(
-                fd: clientFD,
-                queue: queue,
-                onLine: { [weak self] lineData, reply in
-                    self?.handleLine(lineData, reply: reply)
-                },
-                onClose: { [weak self] closedFD in
-                    self?.connections.removeValue(forKey: closedFD)
-                }
-            )
+            let connection = ClientConnection(fd: clientFD, queue: queue, handler: handler) { [weak self] fd in
+                self?.connections.removeValue(forKey: fd)
+            }
             connections[clientFD] = connection
             connection.start()
         }
     }
-
-    private func handleLine(_ data: Data, reply: @escaping @Sendable (IPCResponse) -> Void) {
-        guard !data.isEmpty else { return }
-        do {
-            let request = try NDJSONCodec.decodeLine(IPCRequest.self, from: data)
-            let handler = self.handler
-            Task {
-                let response = await handler(request)
-                reply(response)
-            }
-        } catch {
-            reply(.failure("Invalid JSON payload: \(error.localizedDescription)"))
-        }
-    }
 }
 
+/// The server queue owns all mutable state. Keep only one request and one
+/// partial response in flight per peer, so a slow peer backpressures only itself.
 private final class ClientConnection: @unchecked Sendable {
     private let fd: Int32
     private let queue: DispatchQueue
-    private let onLine: (Data, @escaping @Sendable (IPCResponse) -> Void) -> Void
+    private let handler: UnixSocketServer.RequestHandler
     private let onClose: (Int32) -> Void
-
+    private let sources = DispatchGroup()
     private var readSource: DispatchSourceRead?
-    private var buffer = Data()
-    private var isClosed = false
+    private var writeSource: DispatchSourceWrite?
+    private var input = Data()
+    private var scanned = 0
+    private var output = Data()
+    private var offset = 0
+    private var busy = false
+    private var endOfInput = false
+    private var peerStoppedReading = false
 
-    init(
-        fd: Int32,
-        queue: DispatchQueue,
-        onLine: @escaping (Data, @escaping @Sendable (IPCResponse) -> Void) -> Void,
-        onClose: @escaping (Int32) -> Void
-    ) {
+    init(fd: Int32, queue: DispatchQueue, handler: @escaping UnixSocketServer.RequestHandler,
+         onClose: @escaping (Int32) -> Void) {
         self.fd = fd
         self.queue = queue
-        self.onLine = onLine
+        self.handler = handler
         self.onClose = onClose
     }
 
     func start() {
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
-        source.setEventHandler { [weak self] in
-            self?.drainSocket()
-        }
-        source.setCancelHandler { [fd] in
-            Darwin.close(fd)
-        }
+        sources.enter()
+        source.setCancelHandler { [sources] in sources.leave() }
+        source.setEventHandler { [weak self] in self?.drainSocket() }
+        readSource = source
         source.resume()
-        self.readSource = source
     }
 
     func close() {
-        guard !isClosed else { return }
-        isClosed = true
-        readSource?.cancel()
+        guard let source = readSource else { return }
         readSource = nil
+        source.cancel()
+        if busy { source.resume() }
+        writeSource?.cancel()
+        writeSource = nil
+        sources.notify(queue: queue) { [fd] in Darwin.close(fd) }
         onClose(fd)
     }
 
     private func drainSocket() {
-        guard !isClosed else { return }
+        guard let source = readSource, !busy else { return }
         var chunk = [UInt8](repeating: 0, count: 4096)
-
         while true {
-            let count = Darwin.read(fd, &chunk, chunk.count)
-            if count > 0 {
-                buffer.append(contentsOf: chunk[0..<count])
-                if buffer.count > NotchFlowIPC.maxLineBytes {
-                    sendResponse(.failure("Payload exceeds \(NotchFlowIPC.maxLineBytes) byte limit"))
-                    close()
-                    return
-                }
-                extractLines()
-            } else if count == 0 {
-                if !buffer.isEmpty {
-                    let trailing = buffer
-                    buffer.removeAll(keepingCapacity: false)
-                    dispatchLine(trailing)
-                }
-                close()
+            let newline = input[(input.startIndex + scanned)...].firstIndex(of: 0x0A)
+            let length = (newline ?? input.endIndex) - input.startIndex
+            if length > NotchFlowIPC.maxLineBytes {
+                endOfInput = true
+                busy = true
+                source.suspend()
+                respond(.failure("Payload exceeds \(NotchFlowIPC.maxLineBytes) byte limit"))
                 return
-            } else {
-                if errno == EAGAIN || errno == EWOULDBLOCK {
-                    return
-                }
-                if errno == EINTR {
+            }
+            if newline != nil || endOfInput {
+                let line = Data(input.prefix(length)).trimmingWhitespaceAndCR()
+                input.removeFirst(length + (newline == nil ? 0 : 1))
+                scanned = 0
+                if line.isEmpty {
+                    if endOfInput { close(); return }
                     continue
                 }
+                busy = true
+                source.suspend()
+                do {
+                    let request = try NDJSONCodec.decodeLine(IPCRequest.self, from: line)
+                    Task { [handler, weak self] in
+                        let response = await handler(request)
+                        self?.queue.async { [weak self] in self?.respond(response) }
+                    }
+                } catch {
+                    respond(.failure("Invalid JSON payload: \(error.localizedDescription)"))
+                }
+                return
+            }
+            scanned = input.count
+            let count = Darwin.read(fd, &chunk, chunk.count)
+            if count > 0 {
+                input.append(contentsOf: chunk[..<count])
+            } else if count == 0 {
+                // A peer may half-close after its final request and still expect a reply.
+                endOfInput = true
+            } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                return
+            } else if errno != EINTR {
                 close()
                 return
             }
         }
     }
 
-    private func extractLines() {
-        while let newlineIndex = buffer.firstIndex(of: 0x0A) {
-            let line = Data(buffer[..<newlineIndex])
-            let nextIndex = buffer.index(after: newlineIndex)
-            buffer.removeSubrange(..<nextIndex)
-            dispatchLine(line)
-        }
-    }
-
-    private func dispatchLine(_ raw: Data) {
-        let trimmed = raw.trimmingWhitespaceAndCR()
-        guard !trimmed.isEmpty else { return }
-        onLine(trimmed) { [weak self] response in
-            guard let connection = self else { return }
-            connection.queue.async {
-                connection.sendResponse(response)
+    private func respond(_ response: IPCResponse) {
+        guard readSource != nil else { return }
+        do {
+            output = try NDJSONCodec.encodeLine(response)
+            if output.count - 1 > NotchFlowIPC.maxLineBytes {
+                output = try NDJSONCodec.encodeLine(IPCResponse.failure("Response exceeds IPC byte limit"))
             }
+        } catch {
+            close()
+            return
         }
+        offset = 0
+        flushResponse()
     }
 
-    private func sendResponse(_ response: IPCResponse) {
-        guard !isClosed else { return }
-        guard let encoded = try? NDJSONCodec.encodeLine(response) else { return }
-        encoded.withUnsafeBytes { rawBuffer in
-            guard let base = rawBuffer.baseAddress else { return }
-            var total = 0
-            while total < encoded.count {
-                let written = Darwin.write(fd, base.advanced(by: total), encoded.count - total)
-                if written < 0 {
-                    if errno == EINTR { continue }
-                    if errno == EAGAIN || errno == EWOULDBLOCK { break }
-                    close()
-                    return
+    private func flushResponse() {
+        guard let source = readSource, busy else { return }
+        while !peerStoppedReading && offset < output.count {
+            let written = output.withUnsafeBytes { bytes in
+                Darwin.write(fd, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
+            }
+            if written > 0 {
+                offset += written
+            } else if written < 0 && errno == EINTR {
+                continue
+            } else if written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if writeSource == nil {
+                    let writable = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
+                    sources.enter()
+                    writable.setCancelHandler { [sources] in sources.leave() }
+                    writable.setEventHandler { [weak self] in self?.flushResponse() }
+                    writeSource = writable
+                    writable.resume()
                 }
-                total += written
+                return
+            } else if written < 0 && (errno == EPIPE || errno == ECONNRESET || errno == ENOTCONN) {
+                // Fire-and-forget clients can close immediately after a batch.
+                // Keep draining their requests even though no reply can be read.
+                peerStoppedReading = true
+            } else {
+                close()
+                return
             }
+        }
+        writeSource?.cancel()
+        writeSource = nil
+        output.removeAll()
+        if endOfInput { close(); return }
+        busy = false
+        source.resume()
+        // Leftover frames can be entirely in user space, with no new read event.
+        if !input.isEmpty {
+            queue.async { [weak self] in self?.drainSocket() }
         }
     }
 }

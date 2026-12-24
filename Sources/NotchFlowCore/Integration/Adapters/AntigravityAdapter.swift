@@ -69,6 +69,7 @@ public struct AntigravityAdapter: AgentAdapter {
             keys: ["lastUserInput", "last_user_input", "prompt", "userPrompt"]
         )
 
+        let promptId = AgentParsingHelpers.promptId(in: event)
         let normalized: NormalizedHookEvent
         switch rawEvent {
         case "sessionstart", "session_start":
@@ -77,7 +78,7 @@ public struct AntigravityAdapter: AgentAdapter {
         case "preinvocation", "pre_invocation":
             // Antigravity fires PreInvocation before every model call within a turn (`invocationNum == 0` starts a new turn).
             let invocationNum = (event["invocationNum"] as? Int) ?? (event["invocation_num"] as? Int) ?? 0
-            normalized = .turnStarted(prompt: prompt, promptId: nil, onlyIfNotStarted: invocationNum != 0)
+            normalized = .turnStarted(prompt: prompt, promptId: promptId, onlyIfNotStarted: invocationNum != 0)
 
         case "pretooluse", "pre_tool_use":
             let (id, name, input) = Self.extractNestedToolCall(from: event)
@@ -107,19 +108,19 @@ public struct AntigravityAdapter: AgentAdapter {
                 || terminationReason == "TERMINAL_CUSTOM_HOOK" {
                 normalized = .turnCancelled(
                     message: AgentParsingHelpers.formatCancellationMessage(from: event),
-                    promptId: nil
+                    promptId: promptId
                 )
             } else if terminationReason == "ERROR"
                 || terminationReason == "MAX_TOKEN_BUDGET_EXCEEDED"
                 || (stopError?.isEmpty == false) {
                 normalized = .turnFailed(
                     message: AgentParsingHelpers.formatFailureMessage(from: event),
-                    promptId: nil
+                    promptId: promptId
                 )
             } else {
                 let summary = AgentParsingHelpers.extractCompletionSummary(from: event)
                     ?? ((terminationReason == "MAX_INVOCATIONS" || terminationReason == "MAX_FORCED_INVOCATIONS") ? "Reached turn limit" : nil)
-                normalized = .turnFinished(summary: summary, promptId: nil)
+                normalized = .turnFinished(summary: summary, promptId: promptId)
             }
 
         default:
@@ -129,7 +130,7 @@ public struct AntigravityAdapter: AgentAdapter {
         return HookNormalizationResult(
             sessionId: sessionId,
             workspaceRoot: workspaceRoot,
-            event: normalized,
+            event: normalized, promptId: promptId,
             stdoutText: defaultStdout
         )
     }
@@ -138,9 +139,7 @@ public struct AntigravityAdapter: AgentAdapter {
         var obs = AgentTabObservation()
         guard let match = AgentParsingHelpers.findMatchingHookSessionState(
             brand: .antigravity,
-            cwd: context.cwd,
-            processStartTime: context.startTime,
-            in: context.stateDir
+            context: context
         ) else {
             return obs
         }
@@ -153,7 +152,9 @@ public struct AntigravityAdapter: AgentAdapter {
         // `~/.gemini/antigravity-cli/conversations/<conversationId>.db`.
         if obs.isActivelyExecuting {
             let convDir = context.homeDir.appendingPathComponent(".gemini/antigravity-cli/conversations")
-            if let waiting = Self.inspectWaitingState(conversationId: match.sessionId, conversationsDir: convDir) {
+            switch Self.observeStep(conversationId: match.sessionId, conversationsDir: convDir) {
+            case .waiting(let waiting):
+                obs.signalAt = nil
                 obs.liveSignal = .waiting(kind: waiting.kind, action: waiting.action, detail: waiting.detail)
                 if let action = waiting.action, !action.isEmpty {
                     obs.summary = action
@@ -161,16 +162,18 @@ public struct AntigravityAdapter: AgentAdapter {
                 if let detail = waiting.detail, !detail.isEmpty {
                     obs.detail = detail
                 }
-            } else {
-                // Authoritative confirmation from SQLite that the active turn is NOT blocked in WAITING.
+            case .running:
+                obs.signalAt = nil
                 obs.liveSignal = .running
+            case .unavailable:
+                break
             }
         }
         return obs
     }
 
     public func matchesProcessComm(_ commLower: String) -> Bool {
-        commLower == "agy" || commLower.contains("antigravity") || commLower == "node"
+        commLower == "agy" || commLower.contains("antigravity")
     }
 
     public func watchFingerprint(homeDir: URL) -> [String] {
@@ -213,27 +216,37 @@ public struct AntigravityAdapter: AgentAdapter {
         let detail: String?
     }
 
-    internal static func inspectWaitingState(
+    static func inspectWaitingState(conversationId: String, conversationsDir: URL? = nil) -> WaitingStep? {
+        guard case .waiting(let step) = observeStep(conversationId: conversationId, conversationsDir: conversationsDir)
+        else { return nil }
+        return step
+    }
+
+    enum StepObservation: Equatable {
+        case unavailable, running, waiting(WaitingStep)
+    }
+
+    static func observeStep(
         conversationId: String,
         conversationsDir: URL? = nil
-    ) -> WaitingStep? {
+    ) -> StepObservation {
         guard !conversationId.isEmpty,
               !conversationId.contains("/"),
               !conversationId.contains("..") else {
-            return nil
+            return .unavailable
         }
         let baseDir = conversationsDir ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".gemini/antigravity-cli/conversations")
         let dbURL = baseDir.appendingPathComponent("\(conversationId).db")
         guard FileManager.default.fileExists(atPath: dbURL.path) else {
-            return nil
+            return .unavailable
         }
 
         var db: OpaquePointer?
-        guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+        guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
               let db else {
             if let db { sqlite3_close(db) }
-            return nil
+            return .unavailable
         }
         defer { sqlite3_close(db) }
 
@@ -244,17 +257,17 @@ public struct AntigravityAdapter: AgentAdapter {
         let sql = "SELECT status, metadata FROM steps ORDER BY idx DESC LIMIT 1;"
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
               let stmt else {
-            return nil
+            return .unavailable
         }
         defer { sqlite3_finalize(stmt) }
 
-        guard sqlite3_step(stmt) == SQLITE_ROW else {
-            return nil
+        guard sqlite3_step(stmt) == SQLITE_ROW, sqlite3_column_type(stmt, 0) == SQLITE_INTEGER else {
+            return .unavailable
         }
         let status = Int(sqlite3_column_int(stmt, 0))
         // `CORTEX_STEP_STATUS_WAITING == 9` in Antigravity's CortexStepStatus protobuf enum.
         guard status == 9 else {
-            return nil
+            return .running
         }
 
         var metadataData: Data?
@@ -264,7 +277,7 @@ public struct AntigravityAdapter: AgentAdapter {
                 metadataData = Data(bytes: blob, count: count)
             }
         }
-        return parseWaitingMetadata(metadataData)
+        return .waiting(parseWaitingMetadata(metadataData))
     }
 
     internal static func parseWaitingMetadata(_ data: Data?) -> WaitingStep {
@@ -382,12 +395,11 @@ extension AntigravityAdapter: NativeHookInstallable {
                 detectedPath: detectedPath
             )
         }
-        let serialized = (try? JSONSerialization.data(withJSONObject: entry))
-            .flatMap { String(data: $0, encoding: .utf8) } ?? ""
-        let installed = serialized.contains("hook-bridge antigravity")
-            && entry["PreInvocation"] != nil
-            && entry["PreToolUse"] != nil
-            && entry["Stop"] != nil
+        let installed = entry["enabled"] as? Bool == true && IntegrationManager.hasCommandHooks(
+            entry, events: ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"],
+            command: "\(context.hookCommandPath) hook-bridge antigravity",
+            flatEvents: ["SessionStart", "PreInvocation", "Stop"]
+        )
         return IntegrationStatusItem(
             target: .antigravity,
             detected: detectedPath != nil,
@@ -397,18 +409,30 @@ extension AntigravityAdapter: NativeHookInstallable {
         )
     }
 
-    public func installIntegration(context: IntegrationInstallContext) throws -> String {
-        let fm = FileManager.default
-        let path = hookConfigPath(in: context.homeDir)
-        let dir = URL(fileURLWithPath: path).deletingLastPathComponent()
-        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-
-        var root: [String: Any] = [:]
-        if let existing = try? Data(contentsOf: URL(fileURLWithPath: path)),
-           let obj = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] {
-            root = obj
+    // The top-level namespace is shared with the user. Only replace a group
+    // made exclusively of our own handlers, including older subsets of events.
+    private func configuration(in home: URL) throws -> (IntegrationFile, [String: Any]) {
+        let file = try IntegrationFile(hookConfigPath(in: home))
+        let root = try file.json()
+        guard let existing = root["notchflow"] else { return (file, root) }
+        guard let group = existing as? [String: Any] else { throw file.invalidFormat() }
+        var foundBridge = false
+        for (event, raw) in group where event != "enabled" {
+            guard let rows = raw as? [[String: Any]] else { throw file.invalidFormat() }
+            for row in rows {
+                let handlers = row["hooks"] as? [[String: Any]] ?? [row]
+                guard handlers.allSatisfy({ IntegrationManager.isBridge($0, matchToken: "hook-bridge antigravity") }) else {
+                    throw file.invalidFormat()
+                }
+                if !handlers.isEmpty { foundBridge = true }
+            }
         }
+        guard foundBridge else { throw file.invalidFormat() }
+        return (file, root)
+    }
 
+    public func installIntegration(context: IntegrationInstallContext) throws -> String {
+        var (file, root) = try configuration(in: context.homeDir)
         let cmdString = "\(context.hookCommandPath) hook-bridge antigravity"
         let flatHandler: [[String: Any]] = [
             [
@@ -432,25 +456,16 @@ extension AntigravityAdapter: NativeHookInstallable {
             "Stop": flatHandler
         ]
 
-        let out = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
-        try out.write(to: URL(fileURLWithPath: path), options: .atomic)
+        try file.writeJSON(root)
         return "Antigravity CLI: merged hooks into ~/.gemini/config/hooks.json"
     }
 
     public func uninstallIntegration(context: IntegrationInstallContext) throws -> String {
-        let fm = FileManager.default
-        let path = hookConfigPath(in: context.homeDir)
-        guard let existing = try? Data(contentsOf: URL(fileURLWithPath: path)),
-              var root = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] else {
+        var (file, root) = try configuration(in: context.homeDir)
+        guard root.removeValue(forKey: "notchflow") != nil else {
             return "Antigravity CLI: hook not found"
         }
-        root.removeValue(forKey: "notchflow")
-        if root.isEmpty {
-            try? fm.removeItem(atPath: path)
-        } else {
-            let out = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
-            try out.write(to: URL(fileURLWithPath: path), options: .atomic)
-        }
+        try file.writeJSON(root, deleteIfEmpty: true)
         return "Antigravity CLI: removed hooks from ~/.gemini/config/hooks.json"
     }
 }

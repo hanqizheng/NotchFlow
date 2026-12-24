@@ -16,6 +16,7 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
     public let subagents: [SubagentState]
     public let isActivelyExecuting: Bool
     /// Unified host-published real-time signal (`.waiting`, `.running`, `.idle`, or `.none`).
+    public let signalAt: Date?
     public let liveSignal: HostLiveSignal
     /// Optional terminal completion status persisted from hook state (`.succeeded`, `.failed`, `.cancelled`).
     public let terminalStatus: WorkflowStatus?
@@ -70,6 +71,7 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
         subagents: [SubagentState] = [],
         isActivelyExecuting: Bool,
         liveSignal: HostLiveSignal? = nil,
+        signalAt: Date? = nil,
         attentionKind: AttentionKind? = nil,
         terminalStatus: WorkflowStatus? = nil,
         statusMessage: String? = nil,
@@ -98,6 +100,7 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
         self.recentActivities = recentActivities
         self.subagents = subagents
         self.isActivelyExecuting = isActivelyExecuting
+        self.signalAt = signalAt
         if let liveSignal {
             self.liveSignal = liveSignal
         } else if let attentionKind {
@@ -138,6 +141,7 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
             subagents: subagents,
             isActivelyExecuting: isActivelyExecuting,
             liveSignal: liveSignal,
+            signalAt: signalAt,
             terminalStatus: terminalStatus,
             statusMessage: statusMessage,
             isIdleShell: isIdleShell,
@@ -152,6 +156,28 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
             startedAt: startedAt,
             finishedAt: finishedAt
         )
+    }
+}
+
+/// Coalesce a burst of shell and foreground process exits into one scan.
+@MainActor
+package final class ProcessExitDebouncer {
+    private var pending: Task<Void, Never>?
+
+    package init() {}
+
+    package func schedule(_ scan: @escaping @MainActor () -> Void) {
+        cancel()
+        pending = Task {
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            guard !Task.isCancelled else { return }
+            scan()
+        }
+    }
+
+    package func cancel() {
+        pending?.cancel()
+        pending = nil
     }
 }
 
@@ -220,7 +246,8 @@ public enum TerminalSessionDiscovery {
     /// Also includes stat-only fingerprints for running ADE hosts (e.g. Orca).
     public static func quickTabFingerprint(
         enabledTerminals: Set<TerminalAppKind> = Set(TerminalAppKind.allCases),
-        enabledHostApps: Set<HostAppKind> = Set(HostAppKind.allCases)
+        enabledHostApps: Set<HostAppKind> = Set(HostAppKind.allCases),
+        resolvedAgents: [pid_t: BrandKind] = [:]
     ) -> [String] {
         let procs = listAllUserProcesses()
         guard !procs.isEmpty else { return [] }
@@ -228,6 +255,7 @@ public enum TerminalSessionDiscovery {
 
         var ttyEntries: [String] = []
         var activeComms: [String] = []
+        var nodePids: [pid_t] = []
 
         if !enabledTerminals.isEmpty {
             let roots = terminalRootPids(from: procs, enabledTerminals: enabledTerminals)
@@ -239,6 +267,7 @@ public enum TerminalSessionDiscovery {
                         entry.1.append(p)
                         byTTY[p.ttyDev] = entry
                         activeComms.append(p.comm)
+                        if p.comm.lowercased() == "node" { nodePids.append(p.pid) }
                     }
                 }
                 ttyEntries = byTTY.keys.sorted().map { dev in
@@ -253,7 +282,16 @@ public enum TerminalSessionDiscovery {
             }
         }
 
-        let activeBrands = AgentAdapterRegistry.activeBrands(forProcessComms: activeComms)
+        var activeBrands = AgentAdapterRegistry.activeBrands(forProcessComms: activeComms)
+        // A generic node process is insufficient evidence to scan every agent.
+        // A newly registered Claude PID is detectable even before the next full scan.
+        for pid in nodePids {
+            if let brand = resolvedAgents[pid] { activeBrands.insert(brand) }
+            if !activeBrands.contains(.claude) {
+                let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/sessions/\(pid).json")
+                if FileManager.default.fileExists(atPath: file.path) { activeBrands.insert(.claude) }
+            }
+        }
         let adapterEntries = AgentAdapterRegistry.watchFingerprints(activeBrands: activeBrands)
         let hostSnapshots = procs.map { HostProcessSnapshot(pid: $0.pid, ppid: $0.ppid, comm: $0.comm) }
         let adeEntries = HostAppAdapterRegistry.watchFingerprints(in: hostSnapshots, enabledHostApps: enabledHostApps)
@@ -265,8 +303,17 @@ public enum TerminalSessionDiscovery {
         enabledHostApps: Set<HostAppKind> = Set(HostAppKind.allCases),
         windowMetadata: [String: TerminalWindowTabMeta] = [:]
     ) -> [DiscoveredTerminalTab] {
+        discoverSnapshot(enabledTerminals: enabledTerminals, enabledHostApps: enabledHostApps,
+                         windowMetadata: windowMetadata)?.tabs ?? []
+    }
+
+    public static func discoverSnapshot(
+        enabledTerminals: Set<TerminalAppKind>,
+        enabledHostApps: Set<HostAppKind>,
+        windowMetadata: [String: TerminalWindowTabMeta]
+    ) -> (tabs: [DiscoveredTerminalTab], unavailableHosts: Set<HostAppKind>)? {
         let procs = listAllUserProcesses()
-        guard !procs.isEmpty else { return [] }
+        guard !procs.isEmpty else { return nil }
 
         let byPid = Dictionary(uniqueKeysWithValues: procs.map { ($0.pid, $0) })
         let homeDir = FileManager.default.homeDirectoryForCurrentUser
@@ -274,6 +321,7 @@ public enum TerminalSessionDiscovery {
         let now = Date()
 
         var discovered: [DiscoveredTerminalTab] = []
+        var claimedWorkflowIds = Set<String>()
 
         if !enabledTerminals.isEmpty {
             let roots = terminalRootPids(from: procs, enabledTerminals: enabledTerminals)
@@ -295,7 +343,10 @@ public enum TerminalSessionDiscovery {
 
                     // Collect known session PIDs across registered adapters once per scan
                     var knownPidToBrand: [pid_t: BrandKind] = [:]
-                    for adapter in AgentAdapterRegistry.allAdapters {
+                    var adapters: [BrandKind: any AgentAdapter] = [:]
+                    for registered in AgentAdapterRegistry.allAdapters {
+                        let adapter = registered.preparedForScan(homeDir: homeDir)
+                        adapters[adapter.brand] = adapter
                         for pid in adapter.knownSessionPids(homeDir: homeDir) {
                             knownPidToBrand[pid] = adapter.brand
                         }
@@ -321,7 +372,7 @@ public enum TerminalSessionDiscovery {
                             ?? BrandKind.detect(fromCommand: foreground.comm)
                             ?? .terminal
 
-                        if let adapter = AgentAdapterRegistry.adapter(for: brand),
+                        if let adapter = adapters[brand],
                            adapter.isBackgroundWorker(pid: foreground.pid, homeDir: homeDir) {
                             continue
                         }
@@ -340,6 +391,7 @@ public enum TerminalSessionDiscovery {
                         var workflowId = "term-tty-\(ttyName)"
                         var isExecuting = false
                         var liveSignal: HostLiveSignal = .none
+                        var signalAt: Date?
                         var taskStartedAt = now
                         var taskFinishedAt: Date? = now
                         var sessionTitle: String? = nil
@@ -350,20 +402,27 @@ public enum TerminalSessionDiscovery {
                         var sessionTerminalStatus: WorkflowStatus? = nil
                         var sessionStatusMessage: String? = nil
 
-                        if let adapter = AgentAdapterRegistry.adapter(for: brand) {
+                        if let adapter = adapters[brand] {
                             let ctx = AgentProcessObservationContext(
                                 pid: foreground.pid,
                                 startTime: foreground.startTime,
                                 cwd: normalizedCwd,
+                                terminalTTY: ttyName,
+                                claimedWorkflowIds: claimedWorkflowIds,
                                 homeDir: homeDir,
                                 now: now
                             )
-                            let obs = adapter.observeTab(context: ctx)
+                            var obs = adapter.observeTab(context: ctx)
+                            // A second TTY must not inherit another tab's title, tools or attention.
+                            if let id = obs.workflowId, claimedWorkflowIds.contains(id) {
+                                obs = AgentTabObservation()
+                            }
                             if let wid = obs.workflowId, !wid.isEmpty {
                                 workflowId = wid
                             }
                             isExecuting = obs.isActivelyExecuting
                             liveSignal = obs.liveSignal
+                            signalAt = obs.signalAt
                             if let s = obs.startedAt {
                                 taskStartedAt = s
                                 taskFinishedAt = obs.finishedAt
@@ -429,6 +488,7 @@ public enum TerminalSessionDiscovery {
                             subagents: sessionSubagents,
                             isActivelyExecuting: isExecuting,
                             liveSignal: liveSignal,
+                            signalAt: signalAt,
                             terminalStatus: sessionTerminalStatus,
                             statusMessage: sessionStatusMessage,
                             isIdleShell: isShell,
@@ -443,6 +503,7 @@ public enum TerminalSessionDiscovery {
                             startedAt: taskStartedAt,
                             finishedAt: taskFinishedAt
                         )
+                        claimedWorkflowIds.insert(tab.workflowId)
                         discovered.append(tab)
                     }
                 }
@@ -451,20 +512,19 @@ public enum TerminalSessionDiscovery {
 
         // Discover headless ADE-hosted sessions through `HostAppAdapterRegistry` (zero host-specific logic here).
         let hostSnapshots = procs.map { HostProcessSnapshot(pid: $0.pid, ppid: $0.ppid, comm: $0.comm) }
-        let existingIds = Set(discovered.map(\.workflowId))
-        let adeDiscovery = HostAppAdapterRegistry.discoverAllTabs(
+        let adeDiscovery = HostAppAdapterRegistry.snapshot(
             in: hostSnapshots,
             enabledHostApps: enabledHostApps,
             homeDir: homeDir,
             now: now
         )
-        for tab in adeDiscovery.tabs where !existingIds.contains(tab.workflowId) {
+        for tab in adeDiscovery.tabs where claimedWorkflowIds.insert(tab.workflowId).inserted {
             discovered.append(tab)
         }
 
         // Order tabs by stable app/host group first (prevents W1/W2 swapping horizontally when focus shifts),
         // then windowId, then tabIndex, then tty.
-        return discovered.sorted { lhs, rhs in
+        let sorted = discovered.sorted { lhs, rhs in
             let lApp = lhs.terminalApp?.rawValue ?? lhs.hostApp?.groupKey ?? "zzz"
             let rApp = rhs.terminalApp?.rawValue ?? rhs.hostApp?.groupKey ?? "zzz"
             if lApp != rApp { return lApp < rApp }
@@ -478,6 +538,7 @@ public enum TerminalSessionDiscovery {
             if lt != rt { return lt < rt }
             return lhs.tty < rhs.tty
         }
+        return (sorted, adeDiscovery.unavailable)
     }
 
     // MARK: - Process Table Inspection (Darwin sysctl + libproc)
@@ -698,6 +759,15 @@ public enum TerminalSessionDiscovery {
         guard !parts.isEmpty else { return nil }
         parts[0] = URL(fileURLWithPath: parts[0]).lastPathComponent
         return parts.joined(separator: " ")
+    }
+
+    /// Hook stdio may be piped. Read the kernel's controlling device instead.
+    public static func controllingTTY() -> String? {
+        var info = proc_bsdinfo()
+        let size = MemoryLayout<proc_bsdinfo>.stride
+        guard proc_pidinfo(getpid(), PROC_PIDTBSDINFO, 0, &info, Int32(size)) == size,
+              info.e_tdev != 0, info.e_tdev != UInt32.max else { return nil }
+        return formatTTYName(dev_t(bitPattern: info.e_tdev))
     }
 
     private static func formatTTYName(_ dev: dev_t) -> String {

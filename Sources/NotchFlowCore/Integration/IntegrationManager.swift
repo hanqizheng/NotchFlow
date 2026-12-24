@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum IntegrationTarget: String, CaseIterable, Sendable {
@@ -117,64 +118,104 @@ public enum IntegrationManager {
     @discardableResult
     public static func autoConnectDetectedNativeHooks(cliBinaryPath: String) throws -> [IntegrationTarget] {
         try ensureCLISymlink(targetBinaryPath: cliBinaryPath)
+        let context = defaultInstallContext
         var newlyConnected: [IntegrationTarget] = []
         for item in statusAll() where item.target.isNativeHook && item.detected && !item.installed {
-            _ = try install(target: item.target, cliBinaryPath: cliBinaryPath)
-            newlyConnected.append(item.target)
+            if try installNative(item.target, context: context, automatic: true) != nil {
+                newlyConnected.append(item.target)
+            }
         }
         return newlyConnected
     }
 
-    /// Installs all targets whose host environment is detected on this Mac.
+    /// Setup and upgrades respect manual disconnects, including when run by another process.
     public static func installDetectedAll(cliBinaryPath: String) throws -> [String] {
         try ensureCLISymlink(targetBinaryPath: cliBinaryPath)
-        var logs: [String] = []
-        for item in statusAll() where item.detected {
-            logs.append(try install(target: item.target, cliBinaryPath: cliBinaryPath))
+        return try statusAll().filter(\.detected).compactMap { item in
+            if item.target == .iterm2Zsh { return try installITerm2Zsh() }
+            return try installNative(item.target, context: defaultInstallContext, automatic: true)
         }
-        return logs
     }
 
     public static func installAll(cliBinaryPath: String) throws -> [String] {
-        try installDetectedAll(cliBinaryPath: cliBinaryPath)
+        try statusAll().filter(\.detected).map { try install(target: $0.target, cliBinaryPath: cliBinaryPath) }
     }
 
     public static func install(target: IntegrationTarget, cliBinaryPath: String) throws -> String {
         try ensureCLISymlink(targetBinaryPath: cliBinaryPath)
-        if target == .iterm2Zsh {
-            return try installITerm2Zsh()
+        if target == .iterm2Zsh { return try installITerm2Zsh() }
+        guard let result = try installNative(target, context: defaultInstallContext, automatic: false) else {
+            throw CocoaError(.featureUnsupported)
         }
+        return result
+    }
+
+    private static func disconnectMarker(_ target: IntegrationTarget, in home: URL) throws -> IntegrationFile {
+        try IntegrationFile(home.appendingPathComponent("Library/Application Support/NotchFlow/disabled-hooks")
+            .appendingPathComponent(target.rawValue).path)
+    }
+
+    static func installNative(
+        _ target: IntegrationTarget, context: IntegrationInstallContext, automatic: Bool
+    ) throws -> String? {
+        let marker = try disconnectMarker(target, in: context.homeDir)
+        if automatic, try marker.text() != nil { return nil }
         guard let installer = AgentAdapterRegistry.hookInstaller(for: target) else {
-            throw NSError(
-                domain: "NotchFlow",
-                code: 2,
-                userInfo: [NSLocalizedDescriptionKey: "No adapter installer registered for \(target.rawValue)"]
-            )
+            throw CocoaError(.featureUnsupported)
         }
-        return try installer.installIntegration(context: defaultInstallContext)
+        let result = try installer.installIntegration(context: context)
+        if !automatic { try marker.delete() }
+        return result
     }
 
     public static func uninstall(target: IntegrationTarget) throws -> String {
-        if target == .iterm2Zsh {
-            return try uninstallITerm2Zsh()
-        }
+        if target == .iterm2Zsh { return try uninstallITerm2Zsh() }
+        return try disconnectNative(target, context: defaultInstallContext)
+    }
+
+    static func disconnectNative(_ target: IntegrationTarget, context: IntegrationInstallContext) throws -> String {
         guard let installer = AgentAdapterRegistry.hookInstaller(for: target) else {
-            return "\(target.rawValue): no adapter installer registered"
+            throw CocoaError(.featureUnsupported)
         }
-        return try installer.uninstallIntegration(context: defaultInstallContext)
+        let marker = try disconnectMarker(target, in: context.homeDir)
+        let result = try installer.uninstallIntegration(context: context)
+        try marker.write(Data("disabled\n".utf8))
+        return result
     }
 
     public static func ensureCLISymlink(targetBinaryPath: String) throws {
-        let fm = FileManager.default
-        let resolvedBinary = URL(fileURLWithPath: targetBinaryPath).resolvingSymlinksInPath().path
-        guard resolvedBinary != cliLinkPath else { return }
+        try ensureCLISymlink(targetBinaryPath: targetBinaryPath, linkPath: cliLinkPath)
+    }
 
-        let binDir = URL(fileURLWithPath: cliLinkPath).deletingLastPathComponent()
-        try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
-        if fm.fileExists(atPath: cliLinkPath) || (try? fm.attributesOfItem(atPath: cliLinkPath)) != nil {
-            try fm.removeItem(atPath: cliLinkPath)
+    static func ensureCLISymlink(targetBinaryPath: String, linkPath: String) throws {
+        let fm = FileManager.default
+        let target = URL(fileURLWithPath: targetBinaryPath).resolvingSymlinksInPath().path
+        let link = URL(fileURLWithPath: linkPath)
+        guard fm.isExecutableFile(atPath: target),
+              try URL(fileURLWithPath: target).resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: target])
         }
-        try fm.createSymbolicLink(atPath: cliLinkPath, withDestinationPath: resolvedBinary)
+        if target == link.path { return }
+        let directory = link.deletingLastPathComponent()
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        var info = stat()
+        guard lstat(linkPath, &info) == 0 else {
+            guard errno == ENOENT else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            try fm.createSymbolicLink(atPath: linkPath, withDestinationPath: target)
+            return
+        }
+        let conflict = CocoaError(.fileWriteFileExists, userInfo: [NSFilePathErrorKey: linkPath])
+        guard info.st_mode & S_IFMT == S_IFLNK else { throw conflict }
+        if link.resolvingSymlinksInPath().path == target { return }
+        let old = try fm.destinationOfSymbolicLink(atPath: linkPath)
+        guard old.hasSuffix("/NotchFlow.app/Contents/MacOS/notchflow") else { throw conflict }
+
+        // Stage the replacement beside the link so failed updates leave the old CLI usable.
+        let staging = directory.appendingPathComponent(".notchflow-\(UUID().uuidString)").path
+        try fm.createSymbolicLink(atPath: staging, withDestinationPath: target)
+        defer { unlink(staging) }
+        guard try fm.destinationOfSymbolicLink(atPath: linkPath) == old else { throw conflict }
+        guard rename(staging, linkPath) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 
     // MARK: - Shared Helpers for NativeHookInstallable Adapters
@@ -210,6 +251,27 @@ public enum IntegrationManager {
         return nil
     }
 
+    /// Only an unrestricted command handler in the correct event counts as installed.
+    static func hasCommandHooks(
+        _ hooks: [String: Any], events: [String], command: String, arguments: [String]? = nil,
+        flatEvents: Set<String> = []
+    ) -> Bool {
+        events.allSatisfy { event in
+            guard let groups = hooks[event] as? [[String: Any]] else { return false }
+            return groups.contains { group in
+                if let matcher = group["matcher"], matcher as? String != "*" { return false }
+                let handlers = flatEvents.contains(event) ? [group] : group["hooks"] as? [[String: Any]] ?? []
+                return handlers.contains { entry in
+                    guard entry["type"] as? String == "command", entry["command"] as? String == command else {
+                        return false
+                    }
+                    if let arguments { return entry["args"] as? [String] == arguments }
+                    return entry["args"] == nil
+                }
+            }
+        }
+    }
+
     /// Non-destructively merges NotchFlow command hook entries into a `{"hooks": { <event>: [ ... ] }}` JSON config,
     /// preserving all unrelated user settings and third-party hooks.
     public static func mergeCommandHooks(
@@ -217,88 +279,82 @@ public enum IntegrationManager {
         events: [String],
         commandString: String,
         matchToken: String,
-        timeout: Int = 2
+        timeout: Int = 2,
+        arguments: [String]? = nil
     ) throws {
-        let fm = FileManager.default
-        let dir = URL(fileURLWithPath: filePath).deletingLastPathComponent()
-        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-
-        var root: [String: Any] = [:]
-        if let existing = try? Data(contentsOf: URL(fileURLWithPath: filePath)),
-           let obj = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] {
-            root = obj
+        let file = try IntegrationFile(filePath)
+        var root = try file.json()
+        guard var hooks = (root["hooks"] ?? [:]) as? [String: Any] else { throw file.invalidFormat() }
+        var entry: [String: Any] = ["type": "command", "command": commandString, "timeout": timeout]
+        if let arguments { entry["args"] = arguments }
+        for event in events {
+            guard let groups = (hooks[event] ?? []) as? [[String: Any]] else { throw file.invalidFormat() }
+            var kept = removingBridge(from: groups, matchToken: matchToken).groups
+            kept.append(["hooks": [entry]])
+            hooks[event] = kept
         }
-
-        var hooks = (root["hooks"] as? [String: Any]) ?? [:]
-        for ev in events {
-            var groups = (hooks[ev] as? [[String: Any]]) ?? []
-            groups.removeAll { group in
-                guard let str = (try? JSONSerialization.data(withJSONObject: group))
-                    .flatMap({ String(data: $0, encoding: .utf8) }) else {
-                    return false
-                }
-                return str.contains(matchToken)
-            }
-            groups.append([
-                "hooks": [
-                    [
-                        "type": "command",
-                        "command": commandString,
-                        "timeout": timeout
-                    ]
-                ]
-            ])
-            hooks[ev] = groups
-        }
-
         root["hooks"] = hooks
-        let out = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
-        try out.write(to: URL(fileURLWithPath: filePath), options: .atomic)
+        try file.writeJSON(root)
     }
 
-    /// Non-destructively removes NotchFlow command hook entries matching `matchToken` from a
-    /// `{"hooks": { <event>: [ ... ] }}` JSON config, returning `false` if no hooks config existed.
+    /// Match the command itself, never a matcher, description or a substring in another shell command.
+    static func isBridge(_ entry: [String: Any], matchToken: String) -> Bool {
+        guard entry["type"] as? String == "command", let command = entry["command"] as? String else { return false }
+        let executable: String
+        if let args = entry["args"] as? [String] {
+            guard args == matchToken.split(separator: " ").map(String.init) else { return false }
+            executable = command
+        } else {
+            let suffix = " " + matchToken
+            guard command.hasSuffix(suffix) else { return false }
+            executable = String(command.dropLast(suffix.count))
+        }
+        return executable == "notchflow" || executable == cliLinkPath ||
+            (executable.hasPrefix("/") && executable.hasSuffix("/notchflow")
+                && !executable.contains { $0.isWhitespace || ";&|$".contains($0) })
+    }
+
+    private static func removingBridge(
+        from groups: [[String: Any]], matchToken: String
+    ) -> (groups: [[String: Any]], changed: Bool) {
+        var changed = false
+        let remaining = groups.compactMap { group -> [String: Any]? in
+            guard let entries = group["hooks"] as? [[String: Any]] else { return group }
+            let kept = entries.filter { !isBridge($0, matchToken: matchToken) }
+            guard kept.count != entries.count else { return group }
+            changed = true
+            guard !kept.isEmpty else { return nil }
+            var updated = group
+            updated["hooks"] = kept
+            return updated
+        }
+        return (remaining, changed)
+    }
+
     @discardableResult
     public static func removeCommandHooks(
         filePath: String,
         matchToken: String,
         deleteFileWhenEmpty: Bool
     ) throws -> Bool {
-        let fm = FileManager.default
-        guard let existing = try? Data(contentsOf: URL(fileURLWithPath: filePath)),
-              var root = try? JSONSerialization.jsonObject(with: existing) as? [String: Any],
-              var hooks = root["hooks"] as? [String: Any] else {
-            return false
-        }
-
-        for (ev, rawVal) in hooks {
-            guard var groups = rawVal as? [[String: Any]] else { continue }
-            groups.removeAll { group in
-                guard let str = (try? JSONSerialization.data(withJSONObject: group))
-                    .flatMap({ String(data: $0, encoding: .utf8) }) else {
-                    return false
-                }
-                return str.contains(matchToken)
-            }
-            if groups.isEmpty {
-                hooks.removeValue(forKey: ev)
+        let file = try IntegrationFile(filePath)
+        var root = try file.json()
+        guard var hooks = root["hooks"] as? [String: Any] else { return false }
+        var changed = false
+        for (event, raw) in hooks {
+            guard let groups = raw as? [[String: Any]] else { continue }
+            let (kept, removed) = removingBridge(from: groups, matchToken: matchToken)
+            guard removed else { continue }
+            changed = true
+            if kept.isEmpty {
+                hooks.removeValue(forKey: event)
             } else {
-                hooks[ev] = groups
+                hooks[event] = kept
             }
         }
-
-        if hooks.isEmpty {
-            root.removeValue(forKey: "hooks")
-        } else {
-            root["hooks"] = hooks
-        }
-
-        if deleteFileWhenEmpty && root.isEmpty {
-            try? fm.removeItem(atPath: filePath)
-        } else {
-            let out = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
-            try out.write(to: URL(fileURLWithPath: filePath), options: .atomic)
-        }
+        guard changed else { return false }
+        root["hooks"] = hooks.isEmpty ? nil : hooks
+        try file.writeJSON(root, deleteIfEmpty: deleteFileWhenEmpty)
         return true
     }
 
@@ -307,8 +363,7 @@ public enum IntegrationManager {
     private static func checkITerm2Zsh() -> IntegrationStatusItem {
         let detectedApps = TerminalAppKind.allCases.filter(\.isInstalledOnSystem)
         let detectedPath = detectedApps.first?.appPaths.first(where: { FileManager.default.fileExists(atPath: $0) })
-        let text = (try? String(contentsOfFile: zshrcPath, encoding: .utf8)) ?? ""
-        let installed = text.contains(zshMarkerStart) || text.contains("notchflow shell-hook")
+        let installed = (try? hasZshHook(at: zshrcPath)) == true
         return IntegrationStatusItem(
             target: .iterm2Zsh,
             detected: !detectedApps.isEmpty,
@@ -318,72 +373,92 @@ public enum IntegrationManager {
         )
     }
 
-    private static func installITerm2Zsh() throws -> String {
-        let fm = FileManager.default
-        var content = (try? String(contentsOfFile: zshrcPath, encoding: .utf8)) ?? ""
+    static func hasZshHook(at path: String) throws -> Bool {
+        let file = try IntegrationFile(path)
+        guard let text = try file.text() else { return false }
+        let stripped = try stripManagedZshBlock(from: text, file: file)
+        return stripped != text || stripLegacyZshSnippet(from: text) != text
+    }
 
-        content = stripManagedZshBlock(from: content)
-        content = stripLegacyZshSnippet(from: content)
+    /// Migrate only the invocation in a verified managed block. Preserve its position and user overrides.
+    public static func refreshZshThresholds(at path: String = zshrcPath) throws {
+        let file = try IntegrationFile(path)
+        guard let text = try file.text() else { return }
+        if !text.contains(zshMarkerStart) {
+            let migrated = text.replacingOccurrences(of: legacyZshSnippet, with: managedZshBlock)
+            if migrated != text { try file.write(Data(migrated.utf8)) }
+            return
+        }
+        guard try stripManagedZshBlock(from: text, file: file) != text else { return }
+        var lines = text.components(separatedBy: "\n")
+        guard let start = lines.firstIndex(of: zshMarkerStart) else { return }
+        lines[start + 2] = #"  eval "$(notchflow shell-hook zsh)""#
+        try file.write(Data(lines.joined(separator: "\n").utf8))
+    }
 
-        let saved = SettingsRepository.load()
-        let block = """
+    private static let managedZshBlock = """
         \(zshMarkerStart)
         if command -v notchflow >/dev/null 2>&1; then
-          eval "$(notchflow shell-hook zsh --threshold \(saved.terminalDurationThresholdSeconds) --agent-threshold \(saved.agentDurationThresholdSeconds))"
+          eval "$(notchflow shell-hook zsh)"
         fi
         \(zshMarkerEnd)
         """
 
+    static func installITerm2Zsh(at path: String = zshrcPath) throws -> String {
+        let file = try IntegrationFile(path)
+        var content = try file.text() ?? ""
+
+        content = try stripManagedZshBlock(from: content, file: file)
+        content = stripLegacyZshSnippet(from: content)
+
         if !content.hasSuffix("\n") && !content.isEmpty {
             content.append("\n")
         }
-        content.append("\n\(block)\n")
-        try content.write(toFile: zshrcPath, atomically: true, encoding: .utf8)
-        if !fm.fileExists(atPath: zshrcPath) {
-            throw NSError(domain: "NotchFlow", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to write ~/.zshrc"])
-        }
+        content.append("\n\(managedZshBlock)\n")
+        try file.write(Data(content.utf8))
         return "Zsh Shell Hook: installed in ~/.zshrc"
     }
 
-    private static func uninstallITerm2Zsh() throws -> String {
-        guard var content = try? String(contentsOfFile: zshrcPath, encoding: .utf8) else {
+    static func uninstallITerm2Zsh(at path: String = zshrcPath) throws -> String {
+        let file = try IntegrationFile(path)
+        guard var content = try file.text() else {
             return "iTerm2/Zsh: ~/.zshrc not found"
         }
-        content = stripManagedZshBlock(from: content)
+        content = try stripManagedZshBlock(from: content, file: file)
         content = stripLegacyZshSnippet(from: content)
-        try content.write(toFile: zshrcPath, atomically: true, encoding: .utf8)
+        try file.write(Data(content.utf8))
         return "iTerm2/Zsh: removed from ~/.zshrc"
     }
 
-    private static func stripManagedZshBlock(from text: String) -> String {
-        guard let startRange = text.range(of: zshMarkerStart),
-              let endRange = text.range(of: zshMarkerEnd, range: startRange.upperBound..<text.endIndex) else {
-            return text
-        }
-        var result = text
-        var removalStart = startRange.lowerBound
-        if removalStart > result.startIndex {
-            let prev = result.index(before: removalStart)
-            if result[prev] == "\n" {
-                removalStart = prev
-            }
-        }
-        var removalEnd = endRange.upperBound
-        if removalEnd < result.endIndex && result[removalEnd] == "\n" {
-            removalEnd = result.index(after: removalEnd)
-        }
-        result.removeSubrange(removalStart..<removalEnd)
-        return result
+    private static func stripManagedZshBlock(from text: String, file: IntegrationFile) throws -> String {
+        var lines = text.components(separatedBy: "\n")
+        let starts = lines.indices.filter { lines[$0] == zshMarkerStart }
+        let ends = lines.indices.filter { lines[$0] == zshMarkerEnd }
+        guard !starts.isEmpty || !ends.isEmpty else { return text }
+        // An unmatched marker or a manually edited block may surround unrelated commands.
+        let guards = [
+            "if command -v notchflow >/dev/null 2>&1; then",
+            #"if [[ "$TERM_PROGRAM" == "iTerm.app" ]] && command -v notchflow >/dev/null 2>&1; then"#
+        ]
+        let invocation = #"^\s*eval "\$\(notchflow shell-hook zsh( --threshold \d+( --agent-threshold \d+)?)?\)"$"#
+        guard starts.count == 1, ends.count == 1, let start = starts.first, let end = ends.first,
+              end == start + 4, guards.contains(lines[start + 1]),
+              lines[start + 2].range(of: invocation, options: .regularExpression) != nil,
+              lines[start + 3] == "fi" else { throw file.invalidFormat() }
+        let first = start > 0 && lines[start - 1].isEmpty ? start - 1 : start
+        lines.removeSubrange(first...end)
+        return lines.joined(separator: "\n")
     }
 
-    private static func stripLegacyZshSnippet(from text: String) -> String {
-        let legacy = """
+    private static let legacyZshSnippet = """
         # NotchFlow iTerm2/Zsh automatic workflow tracking
         if command -v notchflow >/dev/null 2>&1; then
           eval "$(notchflow shell-hook zsh --threshold 3)"
         fi
         """
-        return text.replacingOccurrences(of: "\n" + legacy + "\n", with: "\n")
-            .replacingOccurrences(of: legacy, with: "")
+
+    private static func stripLegacyZshSnippet(from text: String) -> String {
+        return text.replacingOccurrences(of: "\n" + legacyZshSnippet + "\n", with: "\n")
+            .replacingOccurrences(of: legacyZshSnippet, with: "")
     }
 }

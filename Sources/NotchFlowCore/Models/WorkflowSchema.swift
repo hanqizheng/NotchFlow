@@ -162,7 +162,6 @@ public enum BrandKind: String, Codable, Sendable, Equatable, CaseIterable {
         }
         guard idx < tokens.count else { return nil }
         let executable = URL(fileURLWithPath: tokens[idx]).lastPathComponent.lowercased()
-        let lowerFull = trimmed.lowercased()
 
         if executable == "claude" || executable == "claude-code" {
             return .claude
@@ -173,7 +172,7 @@ public enum BrandKind: String, Codable, Sendable, Equatable, CaseIterable {
         if executable == "codex" || executable == "codex-cli" {
             return .codex
         }
-        if executable == "antigravity" || executable == "agy" || lowerFull.contains("antigravity") {
+        if executable == "antigravity" || executable == "agy" || executable == "antigravity-cli" {
             return .antigravity
         }
         if executable == "pi" || executable == "pi-agent" {
@@ -246,11 +245,11 @@ public enum WorkflowStatus: String, Codable, Sendable, Equatable {
     }
 
     /// Priority order for compact-mode overlapping logo stack & lead indicator:
-    /// failed (0) > waitingForInput (1) > running (2) > succeeded (3) > cancelled (4).
+    /// waitingForInput (0) > failed (1) > running (2) > succeeded (3) > cancelled (4).
     public var compactStackPriority: Int {
         switch self {
-        case .failed: return 0
-        case .waitingForInput: return 1
+        case .failed: return 1
+        case .waitingForInput: return 0
         case .running: return 2
         case .succeeded: return 3
         case .cancelled: return 4
@@ -364,6 +363,7 @@ public struct WorkflowDefinition: Codable, Sendable, Equatable {
     public var autoDismissSeconds: Double?
     public var currentAction: String?
     public var currentDetail: String?
+    public var isNativeHook: Bool?
     public var hostApp: HostAppKind?
     public var steps: [WorkflowStepDefinition]
 
@@ -378,6 +378,7 @@ public struct WorkflowDefinition: Codable, Sendable, Equatable {
         autoDismissSeconds: Double? = nil,
         currentAction: String? = nil,
         currentDetail: String? = nil,
+        isNativeHook: Bool? = nil,
         hostApp: HostAppKind? = nil,
         steps: [WorkflowStepDefinition] = []
     ) {
@@ -391,13 +392,14 @@ public struct WorkflowDefinition: Codable, Sendable, Equatable {
         self.autoDismissSeconds = autoDismissSeconds
         self.currentAction = currentAction
         self.currentDetail = currentDetail
+        self.isNativeHook = isNativeHook
         self.hostApp = hostApp
         self.steps = steps
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, title, subtitle, icon, brand, mode, accentColor, autoDismissSeconds
-        case currentAction, currentDetail, hostApp, steps
+        case currentAction, currentDetail, isNativeHook, hostApp, steps
     }
 
     public init(from decoder: Decoder) throws {
@@ -412,6 +414,7 @@ public struct WorkflowDefinition: Codable, Sendable, Equatable {
         self.autoDismissSeconds = try c.decodeIfPresent(Double.self, forKey: .autoDismissSeconds)
         self.currentAction = try c.decodeIfPresent(String.self, forKey: .currentAction)
         self.currentDetail = try c.decodeIfPresent(String.self, forKey: .currentDetail)
+        self.isNativeHook = try c.decodeIfPresent(Bool.self, forKey: .isNativeHook)
         self.hostApp = try c.decodeIfPresent(HostAppKind.self, forKey: .hostApp)
         self.steps = try c.decodeIfPresent([WorkflowStepDefinition].self, forKey: .steps) ?? []
     }
@@ -512,6 +515,7 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
     public var updatedAt: Date
     public var finishedAt: Date?
     /// Terminal / ADE host metadata for multi-window grouping & jump-to-app/tab.
+    public var isNativeHook: Bool?
     public var hostApp: HostAppKind?
     public var terminalApp: TerminalAppKind?
     public var terminalTTY: String?
@@ -565,7 +569,9 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
         self.startedAt = now
         self.updatedAt = now
         self.finishedAt = nil
+        self.isNativeHook = definition.isNativeHook
         self.hostApp = definition.hostApp
+        reconcileStepAttention()
     }
 
     public var activeSubagents: [SubagentState] {
@@ -655,121 +661,6 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
         return max(0, end.timeIntervalSince(startedAt))
     }
 
-    /// Returns workflows ordered with urgent/running tasks first while preserving stable
-    /// relative order within the same priority tier so mapping by `id` / `terminalTTY` stays untouched.
-    public static func prioritizedForDisplay(_ workflows: [WorkflowState]) -> [WorkflowState] {
-        workflows.enumerated().sorted { lhs, rhs in
-            let lp = lhs.element.status.displaySortPriority
-            let rp = rhs.element.status.displaySortPriority
-            if lp != rp {
-                return lp < rp
-            }
-            return lhs.offset < rhs.offset
-        }.map(\.element)
-    }
-
-    /// Orders workflows for compact overlapping logo stack:
-    /// `failed` > `waitingForInput` > `running` > `succeeded` > `cancelled`.
-    /// Within the same priority tier, the currently selected workflow (`preferredId`) rises to the front,
-    /// followed by original order.
-    public static func prioritizedForCompactStack(
-        _ workflows: [WorkflowState],
-        preferredId: String? = nil
-    ) -> [WorkflowState] {
-        workflows.enumerated().sorted { lhs, rhs in
-            let lp = lhs.element.status.compactStackPriority
-            let rp = rhs.element.status.compactStackPriority
-            if lp != rp {
-                return lp < rp
-            }
-            if let preferredId {
-                let lPref = lhs.element.id == preferredId
-                let rPref = rhs.element.id == preferredId
-                if lPref != rPref {
-                    return lPref
-                }
-            }
-            return lhs.offset < rhs.offset
-        }.map(\.element)
-    }
-
-    /// Groups workflows by terminal window key with active/urgent windows prioritized first
-    /// while keeping stable `1`-based window numbers.
-    public static func prioritizedWindowGroups(_ workflows: [WorkflowState]) -> [(key: String, stableNumber: Int, items: [WorkflowState])] {
-        var order: [String] = []
-        var buckets: [String: [WorkflowState]] = [:]
-        for item in workflows {
-            let key = item.windowGroupKey
-            if buckets[key] == nil {
-                order.append(key)
-            }
-            buckets[key, default: []].append(item)
-        }
-        let raw: [(key: String, stableNumber: Int, items: [WorkflowState])] = order.enumerated().compactMap { idx, key in
-            guard let rawItems = buckets[key], !rawItems.isEmpty else { return nil }
-            return (key: key, stableNumber: idx + 1, items: prioritizedForDisplay(rawItems))
-        }
-        return raw.enumerated().sorted { lhs, rhs in
-            let lp = lhs.element.items.map(\.status.displaySortPriority).min() ?? WorkflowStatus.succeeded.displaySortPriority
-            let rp = rhs.element.items.map(\.status.displaySortPriority).min() ?? WorkflowStatus.succeeded.displaySortPriority
-            if lp != rp {
-                return lp < rp
-            }
-            return lhs.offset < rhs.offset
-        }.map(\.element)
-    }
-
-    /// Picks the adjacent workflow ID when cycling tabs (`step: -1` for previous, `+1` for next).
-    /// Scoped to the active window when `groupByWindow` has >=2 windows.
-    public static func adjacentTabWorkflowId(
-        in workflows: [WorkflowState],
-        currentId: String?,
-        multiWindowPolicy: MultiWindowPolicy,
-        step: Int = 1
-    ) -> String? {
-        guard workflows.count > 1 else { return nil }
-        let groups = prioritizedWindowGroups(workflows)
-        let isTwoLevel = multiWindowPolicy == .groupByWindow && groups.count > 1
-
-        let scoped: [WorkflowState]
-        if isTwoLevel {
-            let currentKey = workflows.first(where: { $0.id == currentId })?.windowGroupKey ?? "other"
-            scoped = groups.first(where: { $0.key == currentKey })?.items ?? prioritizedForDisplay(workflows)
-        } else {
-            scoped = prioritizedForDisplay(workflows)
-        }
-
-        guard scoped.count > 1 else { return nil }
-        let delta = step < 0 ? -1 : 1
-        if let currentId, let idx = scoped.firstIndex(where: { $0.id == currentId }) {
-            let targetIndex = (idx + delta + scoped.count) % scoped.count
-            return scoped[targetIndex].id
-        }
-        return delta < 0 ? scoped.last?.id : scoped.first?.id
-    }
-
-    /// Picks the representative workflow ID of the adjacent terminal window group (`step: -1` for previous, `+1` for next).
-    public static func adjacentWindowWorkflowId(
-        in workflows: [WorkflowState],
-        currentId: String?,
-        step: Int = 1
-    ) -> String? {
-        let groups = prioritizedWindowGroups(workflows)
-        guard groups.count > 1 else { return nil }
-        let currentKey = workflows.first(where: { $0.id == currentId })?.windowGroupKey ?? "other"
-        let delta = step < 0 ? -1 : 1
-        let targetIndex: Int
-        if let idx = groups.firstIndex(where: { $0.key == currentKey }) {
-            targetIndex = (idx + delta + groups.count) % groups.count
-        } else {
-            targetIndex = delta < 0 ? groups.count - 1 : 0
-        }
-        let targetGroup = groups[targetIndex]
-        return targetGroup.items.first(where: { $0.status.needsUserAttention })?.id
-            ?? targetGroup.items.first(where: { !$0.status.isTerminal })?.id
-            ?? targetGroup.items.first?.id
-    }
-
     public mutating func applyDefinitionUpdate(_ definition: WorkflowDefinition, now: Date) {
         self.title = definition.title
         self.subtitle = definition.subtitle
@@ -788,6 +679,7 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
         if let dismiss = definition.autoDismissSeconds {
             self.autoDismissSeconds = dismiss > 0 ? dismiss : nil
         }
+        if let isNativeHook = definition.isNativeHook { self.isNativeHook = isNativeHook }
         if let hostApp = definition.hostApp {
             self.hostApp = hostApp
         }
@@ -821,6 +713,7 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
             }
         }
         self.steps = definition.steps.map { WorkflowStepState(from: $0, now: now) }
+        reconcileStepAttention()
     }
 
     public mutating func recordActivity(
@@ -841,6 +734,9 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
         } else {
             // Any subsequent running / succeeded / failed activity means the user responded or work resumed
             if self.status == .waitingForInput {
+                for idx in activityLog.indices where activityLog[idx].status == .waitingForInput && activityLog[idx].id != entryId {
+                    activityLog[idx].status = .succeeded
+                }
                 self.status = .running
                 self.attentionKind = nil
             }
@@ -912,13 +808,6 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
                     steps[index].startedAt = now
                 }
                 steps[index].finishedAt = nil
-                if status == .waitingForInput {
-                    self.status = .waitingForInput
-                    self.attentionKind = self.attentionKind ?? .confirmation
-                } else if self.status == .waitingForInput {
-                    self.status = .running
-                    self.attentionKind = nil
-                }
             case .succeeded, .skipped:
                 if steps[index].startedAt == nil {
                     steps[index].startedAt = now
@@ -936,8 +825,20 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
             steps[index].startedAt = now
         }
 
+        if status != nil { reconcileStepAttention() }
         updatedAt = now
         return true
+    }
+
+    private mutating func reconcileStepAttention() {
+        guard !status.isTerminal else { return }
+        if steps.contains(where: { $0.status == .waitingForInput }) {
+            status = .waitingForInput
+            attentionKind = attentionKind ?? .confirmation
+        } else if status == .waitingForInput {
+            status = .running
+            attentionKind = nil
+        }
     }
 
     public mutating func upsertSteps(_ definitions: [WorkflowStepDefinition], now: Date) {
@@ -969,6 +870,7 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
                 steps.append(WorkflowStepState(from: def, now: now))
             }
         }
+        reconcileStepAttention()
         updatedAt = now
     }
 
@@ -981,6 +883,7 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
         status: StepStatus,
         now: Date
     ) {
+        guard !self.status.isTerminal else { return }
         let resolvedType = (agentType?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? agentType!.trimmingCharacters(in: .whitespacesAndNewlines)
             : "subagent"
@@ -989,6 +892,7 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
             : resolvedType
 
         if let idx = subagents.firstIndex(where: { $0.id == subagentId }) {
+            guard !subagents[idx].status.isTerminal, now >= subagents[idx].updatedAt else { return }
             if let agentType, !agentType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 subagents[idx].agentType = resolvedType
             }
@@ -1076,14 +980,14 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
                 }
             }
         case .failed:
-            if let runningIdx = steps.firstIndex(where: { $0.status == .running || $0.status == .waitingForInput }) {
+            for runningIdx in steps.indices where steps[runningIdx].status == .running || steps[runningIdx].status == .waitingForInput {
                 steps[runningIdx].status = .failed
                 steps[runningIdx].finishedAt = now
                 if let trimmedMessage, !trimmedMessage.isEmpty {
                     steps[runningIdx].detail = trimmedMessage
                 }
             }
-            if let runningAct = activityLog.lastIndex(where: { $0.status == .running || $0.status == .waitingForInput }) {
+            for runningAct in activityLog.indices where activityLog[runningAct].status == .running || activityLog[runningAct].status == .waitingForInput {
                 activityLog[runningAct].status = .failed
                 if let trimmedMessage, !trimmedMessage.isEmpty {
                     activityLog[runningAct].detail = trimmedMessage

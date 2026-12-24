@@ -42,6 +42,17 @@ public protocol HostAppAdapter: Sendable {
         stateDir: URL,
         now: Date
     ) -> [DiscoveredTerminalTab]
+
+    /// nil means no authoritative snapshot was available. An empty array confirms closure.
+    func tabSnapshot(in processes: [HostProcessSnapshot], homeDir: URL, stateDir: URL,
+                     now: Date) -> [DiscoveredTerminalTab]?
+}
+
+public extension HostAppAdapter {
+    func tabSnapshot(in processes: [HostProcessSnapshot], homeDir: URL, stateDir: URL,
+                     now: Date) -> [DiscoveredTerminalTab]? {
+        discoverTabs(in: processes, homeDir: homeDir, stateDir: stateDir, now: now)
+    }
 }
 
 /// Central registry of ADE / IDE host adapters (parallel to `AgentAdapterRegistry`).
@@ -87,19 +98,33 @@ public enum HostAppAdapterRegistry {
         stateDir: URL = HookBridgeProcessor.defaultStateDir,
         now: Date = Date()
     ) -> (tabs: [DiscoveredTerminalTab], watchPids: [pid_t]) {
+        let result = snapshot(in: processes, enabledHostApps: enabledHostApps, homeDir: homeDir,
+                              stateDir: stateDir, now: now)
+        return (result.tabs, result.watchPids)
+    }
+
+    static func snapshot(
+        in processes: [HostProcessSnapshot], enabledHostApps: Set<HostAppKind>, homeDir: URL,
+        stateDir: URL = HookBridgeProcessor.defaultStateDir, now: Date
+    ) -> (tabs: [DiscoveredTerminalTab], watchPids: [pid_t], unavailable: Set<HostAppKind>) {
+        var unavailable = Set<HostAppKind>()
         var allTabs: [DiscoveredTerminalTab] = []
         var allWatchPids: [pid_t] = []
         for adapter in allAdapters {
             guard enabledHostApps.contains(adapter.hostApp),
                   adapter.isHostRunning(in: processes) else { continue }
             allWatchPids.append(contentsOf: adapter.hostWatchPids(in: processes))
-            allTabs.append(contentsOf: adapter.discoverTabs(
+            if let tabs = adapter.tabSnapshot(
                 in: processes,
                 homeDir: homeDir,
                 stateDir: stateDir,
                 now: now
-            ))
+            ) {
+                allTabs.append(contentsOf: tabs)
+            } else {
+                unavailable.insert(adapter.hostApp)
+            }
         }
-        return (allTabs, allWatchPids)
+        return (allTabs, allWatchPids, unavailable)
     }
 }

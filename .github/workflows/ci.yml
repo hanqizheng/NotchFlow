@@ -53,3 +53,5 @@ jobs:
           bash -n scripts/install.sh
           bash -n scripts/bundle-app.sh
           bash -n scripts/create-dmg.sh
+          bash -n scripts/release-staging.sh
+          bash Tests/ReleaseScripts.sh

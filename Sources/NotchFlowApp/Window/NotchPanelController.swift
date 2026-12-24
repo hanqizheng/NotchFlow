@@ -79,6 +79,11 @@ public final class NotchPanelController {
             store: store,
             metricsProvider: { [weak self] in
                 self?.metrics ?? NotchMetrics.detect()
+            },
+            onSizeChanged: { [weak self] in
+                // A withdrawn preview must not leave an invisible mouse target behind.
+                guard let self, self.lastHitState else { return }
+                self.syncPointerStateImmediately()
             }
         )
         let hostingView = NSHostingView(rootView: rootView)
@@ -175,11 +180,11 @@ public final class NotchPanelController {
 
     private func handleOutsideClickIfPinned() {
         guard store.isExpanded && store.isPinnedExpanded,
-              let primary = store.primaryWorkflow else {
+              store.presentationState != .idle else {
             return
         }
         let mouse = NSEvent.mouseLocation
-        let hitRect = activeHitRect(for: primary)
+        let hitRect = activeHitRect()
         if !hitRect.contains(mouse) {
             store.collapse()
             if let panel, !panel.ignoresMouseEvents {
@@ -189,22 +194,13 @@ public final class NotchPanelController {
         }
     }
 
-    private func activeHitRect(for workflow: WorkflowState) -> CGRect {
-        let islandSize = currentIslandSize(for: workflow)
-        let centerX = metrics.notchCenterX
-        let screenTop = metrics.screenFrame.maxY
-        let padding: CGFloat = store.isExpanded ? 10 : 6
-        return CGRect(
-            x: centerX - (islandSize.width / 2.0) - padding,
-            y: screenTop - islandSize.height - padding,
-            width: islandSize.width + padding * 2,
-            height: islandSize.height + padding * 2
-        )
+    private func activeHitRect() -> CGRect {
+        metrics.hitRect(for: store.islandSize(in: metrics), expanded: store.presentationState != .compact)
     }
 
     private func updatePointerHitState(throttled: Bool = false) {
         guard let panel else { return }
-        guard store.presentationState != .idle, let primary = store.primaryWorkflow else {
+        guard store.presentationState != .idle else {
             if !panel.ignoresMouseEvents {
                 panel.ignoresMouseEvents = true
             }
@@ -221,14 +217,11 @@ public final class NotchPanelController {
         }
         lastPointerCheckTime = now
 
-        // Fast reject: cursor is far below the expanded island's maximum vertical extent
         let mouse = NSEvent.mouseLocation
-        let screenTop = metrics.screenFrame.maxY
-        if !lastHitState && mouse.y < (screenTop - (store.isExpanded ? 520 : 60)) {
-            return
-        }
-
-        let hitRect = activeHitRect(for: primary)
+        // Avoid ranking workflows on mouse moves far from the island.
+        let limit = store.presentationState == .compact ? metrics.compactHeight : metrics.maximumExpandedHeight
+        if !lastHitState && mouse.y < metrics.screenFrame.maxY - limit - 10 { return }
+        let hitRect = activeHitRect()
         let inside = hitRect.contains(mouse)
         let pointerActuallyMoved: Bool = {
             defer { lastPointerLocation = mouse }
@@ -249,25 +242,6 @@ public final class NotchPanelController {
                 return
             }
             store.setHovered(inside)
-        }
-    }
-
-    private func currentIslandSize(for workflow: WorkflowState) -> CGSize {
-        switch store.presentationState {
-        case .idle:
-            return CGSize(width: metrics.notchWidth, height: metrics.notchHeight)
-        case .compact:
-            return CGSize(width: metrics.compactWidth(isActivityMode: workflow.isActivityMode), height: metrics.compactHeight)
-        case .expanded:
-            let hasMultiBar = store.activeWorkflows.count > 1
-            let fallbackHeight = metrics.expandedHeight(
-                stepCount: workflow.steps.count,
-                hasMultiWorkflowBar: hasMultiBar
-            )
-            return CGSize(
-                width: metrics.expandedWidth,
-                height: store.measuredExpandedHeight ?? fallbackHeight
-            )
         }
     }
 }

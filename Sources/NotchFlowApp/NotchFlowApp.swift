@@ -11,6 +11,7 @@ final class AppCoordinator {
     private let settingsWindowController: SettingsWindowController
     private let tabSyncMonitor: ITermTabSyncMonitor
     private var socketServer: UnixSocketServer?
+    private var cacheMaintenance: DispatchSourceTimer?
 
     init() {
         self.store = WorkflowStore(settingsStore: settingsStore)
@@ -24,8 +25,21 @@ final class AppCoordinator {
 
     func start() {
         NSApp.setActivationPolicy(.accessory)
+        settingsStore.openAttentionSettings = { [weak self] in
+            self?.store.collapse()
+            self?.settingsStore.selectedSection = .attention
+            self?.openSettings()
+        }
+        store.attention.start()
         panelController.show()
         startIPCServer()
+        let maintenance = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        maintenance.schedule(deadline: .now(), repeating: .seconds(86400), leeway: .seconds(600))
+        maintenance.setEventHandler { @Sendable in
+            _ = try? HookSessionCache.prune()
+        }
+        maintenance.resume()
+        cacheMaintenance = maintenance
         bindGlobalHotKey()
         bindTerminalSyncSettings()
         if settingsStore.autoConnectNativeHooks {
@@ -38,7 +52,10 @@ final class AppCoordinator {
 
     func stop() {
         tabSyncMonitor.stop()
+        store.attention.stop()
         hotKeyManager.unregisterAll()
+        cacheMaintenance?.cancel()
+        cacheMaintenance = nil
         socketServer?.stop()
         socketServer = nil
         panelController.close()
@@ -51,6 +68,7 @@ final class AppCoordinator {
     private func bindTerminalSyncSettings() {
         settingsStore.onTerminalSyncSettingsChanged = { [weak self] in
             guard let self else { return }
+            self.store.updateAttention()
             if self.settingsStore.terminalTrackingEnabled && self.settingsStore.syncExistingTerminalTabsOnLaunch {
                 self.tabSyncMonitor.start()
                 self.tabSyncMonitor.triggerReconcile(forceApply: true)
@@ -61,6 +79,9 @@ final class AppCoordinator {
     }
 
     private func bindGlobalHotKey() {
+        hotKeyManager.onRegistrationResult = { [weak self] action, failure in
+            self?.settingsStore.shortcutFailures[action] = failure
+        }
         let registerToggleIsland: (ShortcutBinding) -> Void = { [weak self] binding in
             guard let self else { return }
             self.hotKeyManager.register(action: .toggleIsland, binding: binding) { [weak self] in
@@ -126,6 +147,13 @@ final class AppCoordinator {
                 self.panelController.syncPointerStateImmediately()
             }
         }
+        let registerNext: (ShortcutBinding) -> Void = { [weak self] binding in
+            self?.hotKeyManager.register(action: .nextPending, binding: binding) { [weak self] in
+                self?.store.nextPending()
+                self?.panelController.syncPointerStateImmediately()
+            }
+        }
+        settingsStore.onNextPendingShortcutChanged = registerNext
         settingsStore.onShortcutChanged = registerToggleIsland
         settingsStore.onExpandShortcutChanged = registerToggleExpand
         settingsStore.onJumpShortcutChanged = registerJumpToTerminal
@@ -140,6 +168,7 @@ final class AppCoordinator {
         registerSwitchWindowNext(settingsStore.switchWindowNextShortcut)
         registerSwitchTabPrev(settingsStore.switchTabPrevShortcut)
         registerSwitchTabNext(settingsStore.switchTabNextShortcut)
+        registerNext(settingsStore.nextPendingShortcut)
     }
 
     private func startIPCServer() {
@@ -292,6 +321,15 @@ private struct MenuBarContentView: View {
 
             Button("\(L10n.menuToggleIsland(visible: settingsStore.islandEnabled, lang: lang))  (\(settingsStore.toggleShortcut.displayLabel))") {
                 settingsStore.toggleIslandEnabled()
+            }
+
+            if !store.pending.isEmpty {
+                Button(lang == .zhHans ? "查看待办（\(store.pending.count)）" : "Pending requests (\(store.pending.count))") {
+                    store.openQueue()
+                }
+                Button((lang == .zhHans ? "下一个待办  " : "Next request  ") + settingsStore.nextPendingShortcut.displayLabel) {
+                    store.nextPending()
+                }
             }
 
             Button(L10n.menuSyncTabs(lang)) {
