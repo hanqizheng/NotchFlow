@@ -113,6 +113,7 @@ enum ZshHookGenerator {
                   echo "antigravity:shell"
                 fi
                 ;;
+              dsh|deepseek-harness)   echo "deepseek:native" ;;
               deepseek|deepseek-cli)   echo "deepseek:shell" ;;
               node|npm|pnpm|yarn|npx|tsx|ts-node|bun|vite|next|nuxt|vitest|jest)
                                        echo "node:shell" ;;

@@ -1118,7 +1118,7 @@ final class WorkflowEngineTests: XCTestCase {
         XCTAssertNotNil(AgentAdapterRegistry.adapter(for: .pi))
         XCTAssertNotNil(AgentAdapterRegistry.adapter(for: .antigravity))
         XCTAssertNotNil(AgentAdapterRegistry.adapter(for: .codex))
-        XCTAssertNil(AgentAdapterRegistry.adapter(for: .deepseek))
+        XCTAssertNotNil(AgentAdapterRegistry.adapter(for: .deepseek))
         XCTAssertNil(AgentAdapterRegistry.adapter(for: .node))
         XCTAssertNil(AgentAdapterRegistry.adapter(for: .terminal))
 
@@ -1161,6 +1161,10 @@ final class WorkflowEngineTests: XCTestCase {
         XCTAssertEqual(AgentAdapterRegistry.activeBrands(forProcessComms: ["-zsh", "git"]), [])
         XCTAssertEqual(AgentAdapterRegistry.activeBrands(forProcessComms: ["2.1.351"]), [.claude])
         XCTAssertEqual(AgentAdapterRegistry.activeBrands(forProcessComms: ["agy"]), [.antigravity])
+        let commands = ["Codex", "CODEX", "grok-build", "pi-agent", "deepseek", "Claude", "agy", "git", "-zsh"]
+        XCTAssertEqual(AgentAdapterRegistry.activeBrands(forProcessComms: commands),
+                       [.codex, .grok, .pi, .deepseek, .claude, .antigravity])
+        XCTAssertEqual(AgentAdapterRegistry.activeBrands(forProcessComms: ["/usr/bin/codex", "pi --help"]), [.codex, .pi])
     }
 
     func testNativeHookInstallableAdaptersInstallCheckUninstallRoundTrip() throws {

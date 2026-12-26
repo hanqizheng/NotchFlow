@@ -11,7 +11,7 @@ CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 ASSETS_DIR="$ROOT_DIR/assets"
-VERSION="${NOTCHFLOW_VERSION:-0.2.0}"
+VERSION="${NOTCHFLOW_VERSION:-0.6.0}"
 BUILD_NUMBER="${NOTCHFLOW_BUILD_NUMBER:-1}"
 SIGN_IDENTITY="${NOTCHFLOW_SIGN_IDENTITY:--}"
 
@@ -34,6 +34,8 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$BIN_DIR/NotchFlowApp" "$MACOS_DIR/NotchFlowApp"
 cp "$BIN_DIR/notchflow" "$MACOS_DIR/notchflow"
+# Drop local debug paths from the distributed copies before signing.
+xcrun strip -S "$MACOS_DIR/NotchFlowApp" "$MACOS_DIR/notchflow"
 
 if [ -d "$BIN_DIR/NotchFlow_NotchFlowApp.bundle" ]; then
   cp -R "$BIN_DIR/NotchFlow_NotchFlowApp.bundle" "$RESOURCES_DIR/"
@@ -110,6 +112,12 @@ cat > "$CONTENTS_DIR/Info.plist" << EOF
 ${ICON_PLIST_ENTRY}
     <key>CFBundlePackageType</key>
     <string>APPL</string>
+    <key>CFBundleSupportedPlatforms</key>
+    <array><string>MacOSX</string></array>
+    <key>DTPlatformName</key>
+    <string>macosx</string>
+    <key>DTSDKName</key>
+    <string>macosx${SDK_VERSION}</string>
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>
@@ -126,7 +134,14 @@ ${ICON_PLIST_ENTRY}
 </plist>
 EOF
 
-codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+# Sign nested code first. Only the GUI needs to automate terminal windows.
+sign_args=(--force --sign "$SIGN_IDENTITY" --options runtime)
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+  sign_args+=(--timestamp)
+fi
+codesign "${sign_args[@]}" --identifier com.notchflow.app.cli "$MACOS_DIR/notchflow"
+codesign "${sign_args[@]}" --entitlements "$ROOT_DIR/scripts/NotchFlow.entitlements" "$APP_BUNDLE"
+codesign --verify --strict "$MACOS_DIR/notchflow"
 codesign --verify --deep --strict "$APP_BUNDLE"
 cp "$MACOS_DIR/notchflow" "$STAGE/notchflow"
 publish_pair NotchFlow.app notchflow

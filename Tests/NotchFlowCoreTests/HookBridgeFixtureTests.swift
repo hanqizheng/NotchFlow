@@ -51,6 +51,14 @@ final class HookBridgeFixtureTests: XCTestCase {
         )
     }
 
+    func testProjectMetadataSurvivesWhenSessionTitleMatchesDirectory() throws {
+        let result = try feed(brand: .claude, ["session_id": "project", "hook_event_name": "UserPromptSubmit",
+                                              "prompt": "demo-project", "prompt_id": "first"])
+        guard case .start(let definition) = result.requests.first else { return XCTFail("Missing start") }
+        XCTAssertEqual(definition.title, "demo-project")
+        XCTAssertEqual(definition.subtitle, "demo-project")
+    }
+
     func testOfflineStartRecoversWaitingParentBeforeRetryingChild() throws {
         let ctx = makeContext(env: ["__CFBundleIdentifier": "com.stablyai.orca"])
         func data(_ name: String) throws -> Data {

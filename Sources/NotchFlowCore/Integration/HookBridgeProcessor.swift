@@ -11,6 +11,7 @@ public struct HookBridgeSessionState: Codable, Sendable, Equatable {
     public var retiredPromptIds: [String]?
     public var retiredSubagentIds: [String]?
     public var attentionKind: AttentionKind?
+    public var pendingEntryID: String?
     public var lastEventAt: Double?
     public var nativeSessionId: String?
     public var lastTurnStartedAt: Double?
@@ -69,6 +70,8 @@ public struct HookBridgeContext: Sendable {
     public let homeDir: URL
     public let currentDirectoryPath: String
     public let environment: [String: String]
+    public let parentHost: HostAppKind?
+    public let grokDesktop: Bool
     public let terminalTTY: String?
     public let now: Date
 
@@ -78,6 +81,8 @@ public struct HookBridgeContext: Sendable {
         currentDirectoryPath: String = FileManager.default.currentDirectoryPath,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         terminalTTY: String? = nil,
+        parentHost: HostAppKind? = nil,
+        grokDesktop: Bool = false,
         now: Date = Date()
     ) {
         self.stateDir = stateDir
@@ -85,6 +90,8 @@ public struct HookBridgeContext: Sendable {
         self.currentDirectoryPath = currentDirectoryPath
         self.environment = environment
         self.terminalTTY = terminalTTY
+        self.parentHost = parentHost
+        self.grokDesktop = grokDesktop
         self.now = now
     }
 }
@@ -92,8 +99,10 @@ public struct HookBridgeContext: Sendable {
 public struct HookBridgeOutcome: Sendable, Equatable {
     public let requests: [IPCRequest]
     public let stdoutText: String?
+    public let host: HostAppKind?
 
-    public init(requests: [IPCRequest] = [], stdoutText: String? = nil) {
+    public init(requests: [IPCRequest] = [], stdoutText: String? = nil, host: HostAppKind? = nil) {
+        self.host = host
         self.requests = requests
         self.stdoutText = stdoutText
     }
@@ -161,14 +170,16 @@ public enum HookBridgeProcessor {
         guard let adapter = AgentAdapterRegistry.adapter(for: brand) else {
             return HookBridgeOutcome()
         }
-        let defaultStdout = adapter.defaultStdout
+        let defaultStdout = context.grokDesktop ? "{}\n" : adapter.defaultStdout
 
         guard !stdinData.isEmpty,
               let rawEvent = (try? JSONSerialization.jsonObject(with: stdinData)) as? [String: Any] else {
             return HookBridgeOutcome(requests: [], stdoutText: defaultStdout)
         }
 
-        let normalized = adapter.normalizeHook(event: rawEvent, context: context)
+        let normalized = context.grokDesktop
+            ? GrokDesktopIntegration.normalize(rawEvent)
+            : adapter.normalizeHook(event: rawEvent, context: context)
         let stdoutText = normalized.stdoutText ?? defaultStdout
         if case .ignore = normalized.event {
             return HookBridgeOutcome(requests: [], stdoutText: stdoutText)
@@ -188,6 +199,11 @@ public enum HookBridgeProcessor {
         defer { lock.release() }
         var state = cachedState(for: stateKey, in: dir) ?? HookBridgeSessionState()
         let promptId = normalized.promptId
+        if brand == .deepseek, rawEvent["type"] as? String == "approval/decided" || rawEvent["type"] as? String == "answered" {
+            guard let pending = state.pendingEntryID, rawEvent["id"] as? String == pending else { return ignored }
+        }
+        if brand == .deepseek, let current = state.lastPromptId.flatMap(Int.init),
+           let number = promptId.flatMap(Int.init), number < current { return ignored }
         if let promptId, state.retiredPromptIds?.contains(promptId) == true { return ignored }
         switch normalized.event {
         case .turnStarted:
@@ -215,23 +231,27 @@ public enum HookBridgeProcessor {
         }
         state.nativeSessionId = sessionId
 
-        let workspaceRoot = normalized.workspaceRoot ?? context.currentDirectoryPath
+        let workspaceRoot = normalized.workspaceRoot ?? state.workspaceRoot ?? context.currentDirectoryPath
         let homePath = context.homeDir.standardizedFileURL.path
         let normalizedRoot = URL(fileURLWithPath: workspaceRoot).standardizedFileURL.path
         let projectDirName: String? = (normalizedRoot == homePath)
             ? nil
             : URL(fileURLWithPath: normalizedRoot).lastPathComponent
         state.workspaceRoot = normalizedRoot
-        if let tty = context.terminalTTY { state.terminalTTY = tty }
-        if let detectedHost = HostAppKind.detect(environment: context.environment, workspaceRoot: normalizedRoot) {
-            state.hostApp = detectedHost
+        let host = HostAppKind.resolve(brand: brand, event: rawEvent, context: context, workspace: normalizedRoot)
+        if let host {
+            state.hostApp = host
+            state.terminalTTY = nil
+        } else if let tty = context.terminalTTY {
+            state.terminalTTY = tty
+            state.hostApp = nil
         }
 
         // Terminal adapters discover the ID from this cache, so new sessions
         // can use the full native ID. Keep existing IDs stable across upgrades and turns.
         if state.workflowId.isEmpty {
             let terminalBound = state.terminalTTY != nil && state.hostApp == nil
-            state.workflowId = terminalBound || state.hostApp == .orca
+            state.workflowId = terminalBound || state.hostApp != nil || context.grokDesktop || brand == .deepseek
                 ? stateKey
                 : "\(brand.rawValue)-\(sessionId.prefix(16))"
         }
@@ -245,6 +265,7 @@ public enum HookBridgeProcessor {
         func recordRecent(id: String, action: String, detail: String?, status: StepStatus, kind: AttentionKind? = nil) {
             state.lastStatus = status == .waitingForInput ? .waitingForInput : .running
             state.attentionKind = kind
+            state.pendingEntryID = status == .waitingForInput ? id : nil
             let now = context.now
             state.lastAction = action
             state.lastDetail = detail
@@ -339,6 +360,7 @@ public enum HookBridgeProcessor {
         func settleRecent(status: WorkflowStatus, message: String?) {
             state.lastStatus = status
             state.attentionKind = nil
+            state.pendingEntryID = nil
             state.lastMessage = message
             if let message, !message.isEmpty {
                 state.lastAction = message
@@ -406,7 +428,7 @@ public enum HookBridgeProcessor {
             let def = WorkflowDefinition(
                 id: state.workflowId,
                 title: title,
-                subtitle: (projectDirName != nil && projectDirName != title) ? projectDirName : nil,
+                subtitle: projectDirName,
                 icon: "terminal.fill",
                 brand: brand,
                 mode: .activity,
@@ -455,6 +477,8 @@ public enum HookBridgeProcessor {
             recordRecent(id: entryId, action: action, detail: detail, status: .running)
 
         case .attentionRequested(let entryId, let action, let detail, let kind, let prompt):
+            if let entryId, state.lastStatus == .waitingForInput, state.pendingEntryID == entryId,
+               state.attentionKind == kind, state.lastAction == action, state.lastDetail == detail { return ignored }
             let wid = ensureStarted(prompt: prompt)
             state.stepSeq += 1
             let resolvedId = (entryId?.isEmpty == false) ? entryId! : "attn-\(state.stepSeq)"
@@ -616,7 +640,7 @@ public enum HookBridgeProcessor {
                 // replay a timed-out request or restart a turn in the local reducer.
                 let title = prior.initialTitle ?? projectDirName ?? brand.displayName
                 let definition = WorkflowDefinition(
-                    id: prior.workflowId, title: title, subtitle: projectDirName == title ? nil : projectDirName,
+                    id: prior.workflowId, title: title, subtitle: projectDirName,
                     icon: "terminal.fill", brand: brand, mode: .activity, accentColor: brand.defaultAccentHex,
                     currentAction: prior.lastAction ?? title, currentDetail: prior.lastDetail, isNativeHook: true, hostApp: prior.hostApp
                 )
@@ -641,6 +665,6 @@ public enum HookBridgeProcessor {
         } else if case .sessionStarted = normalized.event {
             persist()
         }
-        return HookBridgeOutcome(requests: emitted, stdoutText: stdoutText)
+        return HookBridgeOutcome(requests: emitted, stdoutText: stdoutText, host: state.hostApp)
     }
 }

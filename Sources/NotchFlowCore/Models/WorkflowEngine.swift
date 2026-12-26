@@ -119,7 +119,7 @@ public struct WorkflowEngine: Sendable, Equatable {
             if oldValue != selectedWorkflowId { hasManualSelection = false }
         }
     }
-    private var hasManualSelection = false
+    public private(set) var hasManualSelection = false
 
     /// A new IPC turn can precede its host's first persisted tab record.
     public private(set) var nextHostRecheck: Date?

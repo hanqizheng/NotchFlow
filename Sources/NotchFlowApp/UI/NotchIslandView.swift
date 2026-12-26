@@ -1,17 +1,8 @@
 import NotchFlowCore
 import SwiftUI
 
-private struct ExpandedContentHeightKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        let next = nextValue()
-        if next > 0 {
-            value = next
-        }
-    }
-}
-
 struct NotchIslandView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let store: WorkflowStore
     let metricsProvider: () -> NotchMetrics
     var onSizeChanged: (() -> Void)?
@@ -20,13 +11,9 @@ struct NotchIslandView: View {
         let metrics = metricsProvider()
         let state = store.presentationState
         let primary = store.primaryWorkflow
-        let statusColor = primary.map {
-            NeonPalette.color(for: $0.status, customAccentHex: $0.accentColorHex)
-        } ?? NeonPalette.runningCyan
-
         let islandSize = store.islandSize(in: metrics)
-        let topEarRadius: CGFloat = state == .expanded || state == .peek ? metrics.expandedEarRadius : metrics.compactEarRadius
-        let bottomRadius: CGFloat = state == .expanded || state == .peek ? 24 : 16
+        let topEarRadius: CGFloat = state != .compact && state != .idle ? metrics.expandedEarRadius : metrics.compactEarRadius
+        let bottomRadius: CGFloat = state != .compact && state != .idle ? 24 : 16
         let isVisible = state != .idle
         let shape = NotchShape(topCornerRadius: topEarRadius, bottomCornerRadius: bottomRadius)
 
@@ -41,17 +28,24 @@ struct NotchIslandView: View {
                 shape
                     .fill(Color.black)
 
-                if let primary {
+                if state == .recap {
+                    ReturnSummaryView(store: store, metrics: metrics)
+                        .frame(width: islandSize.width)
+                } else if let primary {
                     switch state {
-                    case .idle:
+                    case .reminder:
+                        if let event = store.reminders.first {
+                            WaitingReminder(store: store, event: event, workflow: primary)
+                                .frame(width: islandSize.width)
+                                .padding(.top, metrics.topClearance)
+                        }
+                    case .idle, .recap:
                         EmptyView()
                     case .compact:
                         CompactIslandView(
-                            workflow: primary,
-                            allWorkflows: store.activeWorkflows,
+                            rows: store.compactRows,
                             notchWidth: metrics.notchWidth,
                             wingWidth: (islandSize.width - metrics.notchWidth - (topEarRadius * 2)) / 2,
-                            statusColor: statusColor,
                             language: store.settingsStore.language
                         )
                         .frame(height: metrics.compactHeight)
@@ -59,59 +53,22 @@ struct NotchIslandView: View {
                         .transition(.opacity)
                     case .peek:
                         if let event = store.peek.first {
-                            AttentionPeek(store: store, event: event, workflow: primary, notchHeight: metrics.notchHeight)
-                                .frame(width: islandSize.width, alignment: .top)
-                                .transition(.opacity)
+                            if store.attention.queue.prominentPeek {
+                                ProminentPeek(store: store, event: event, workflow: primary, metrics: metrics)
+                                    .frame(width: islandSize.width, alignment: .top)
+                                    .transition(reduceMotion ? .opacity : .asymmetric(
+                                        insertion: .move(edge: .top).combined(with: .opacity), removal: .opacity))
+                            } else {
+                                AttentionPeek(store: store, event: event, workflow: primary, notchHeight: metrics.notchHeight)
+                                    .frame(width: islandSize.width, alignment: .top)
+                                    .transition(.opacity)
+                            }
                         }
                     case .expanded:
-                        Group {
-                            if store.showingQueue {
-                                PendingQueueView(store: store, metrics: metrics)
-                            } else {
-                                ExpandedIslandView(
-                                    store: store,
-                                    workflow: primary,
-                                    allWorkflows: store.activeWorkflows,
-                                    notchHeight: metrics.notchHeight,
-                                    maximumHeight: metrics.maximumExpandedHeight,
-                                    neonColor: statusColor,
-                                    language: store.settingsStore.language,
-                                    multiWindowPolicy: store.settingsStore.multiWindowPolicy,
-                                    windowAutomationEnabled: store.settingsStore.enableWindowAutomation,
-                                    hideShortcutLabel: store.settingsStore.toggleShortcut.displayLabel,
-                                    jumpShortcutLabel: store.settingsStore.jumpShortcut.displayLabel,
-                                    onSelectWorkflow: { id in
-                                        withAnimation(.spring(response: 0.26, dampingFraction: 0.96)) {
-                                            store.select(workflowId: id)
-                                        }
-                                    },
-                                    onFocusTerminalTab: { wf in
-                                        withAnimation(stateSpring) {
-                                            store.focusTerminalTab(for: wf)
-                                        }
-                                    },
-                                    onHideIsland: {
-                                        withAnimation(stateSpring) {
-                                            store.settingsStore.islandEnabled = false
-                                        }
-                                    },
-                                    onCollapse: {
-                                        withAnimation(stateSpring) {
-                                            store.collapse()
-                                        }
-                                    }
-                                )
-                            }
-                        }
-                        .frame(width: metrics.expandedWidth - (metrics.expandedEarRadius * 2), alignment: .topLeading)
-                        .padding(.horizontal, metrics.expandedEarRadius)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .background(
-                            GeometryReader { geo in
-                                Color.clear.preference(key: ExpandedContentHeightKey.self, value: geo.size.height)
-                            }
-                        )
-                        .transition(.opacity)
+                        WorkOverviewView(store: store, metrics: metrics)
+                            .frame(width: metrics.expandedWidth - (metrics.expandedEarRadius * 2), alignment: .topLeading)
+                            .padding(.horizontal, metrics.expandedEarRadius)
+                            .transition(.opacity)
                     }
                 }
             }
@@ -136,26 +93,15 @@ struct NotchIslandView: View {
                     }
                 }
             }
-            .onPreferenceChange(ExpandedContentHeightKey.self) { height in
-                guard height > 0, !store.showingQueue else { return }
-                let rounded = ceil(height)
-                if store.measuredExpandedHeight != rounded {
-                    store.measuredExpandedHeight = rounded
-                }
-            }
             .onChange(of: islandSize) { _, _ in onSizeChanged?() }
-            .onChange(of: state) { _, newState in
-                if newState != .expanded {
-                    store.measuredExpandedHeight = nil
-                }
-            }
-            .animation(stateSpring, value: state)
-            .animation(sizeSpring, value: islandSize.width)
-            .animation(sizeSpring, value: islandSize.height)
+            .animation(reduceMotion ? nil : stateSpring, value: state)
+            .animation(reduceMotion ? nil : sizeSpring, value: islandSize.width)
+            .animation(reduceMotion ? nil : sizeSpring, value: islandSize.height)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onExitCommand {
             if state == .peek { store.dismissPeek() }
+            if state == .recap { store.attention.closeRecap() }
             if state == .expanded { store.collapse() }
         }
     }

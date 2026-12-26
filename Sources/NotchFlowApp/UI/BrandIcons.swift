@@ -50,6 +50,8 @@ enum HostAppIconLoader {
         if appPath == nil {
             for bundleId in hostApp.bundleIdentifiers {
                 if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+                    if hostApp == .grokBuild || hostApp == .cursor,
+                       HostAppKind.fromApplicationPath(url.path) != hostApp { continue }
                     appPath = url.path
                     break
                 }

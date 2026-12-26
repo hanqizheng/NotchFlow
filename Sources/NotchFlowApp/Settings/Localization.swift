@@ -22,7 +22,7 @@ enum L10n {
         switch (kind ?? .confirmation, lang) {
         case (.permission, .zhHans): return "待授权"
         case (.permission, .en): return "Allow?"
-        case (.question, .zhHans): return "待选择"
+        case (.question, .zhHans): return "待回答"
         case (.question, .en): return "Reply?"
         case (.confirmation, .zhHans): return "待确认"
         case (.confirmation, .en): return "Input?"
@@ -54,7 +54,7 @@ enum L10n {
     }
 
     static func hideIslandTooltip(_ shortcut: String, _ lang: AppLanguage) -> String {
-        lang == .zhHans ? "隐藏灵动岛 (\(shortcut))" : "Hide Island (\(shortcut))"
+        lang == .zhHans ? "隐藏日常状态 (\(shortcut))" : "Hide routine status (\(shortcut))"
     }
 
     static func jumpToTerminalHint(_ shortcut: String, _ lang: AppLanguage) -> String {
@@ -74,10 +74,10 @@ enum L10n {
     // MARK: - Menu Bar
     static func menuToggleIsland(visible: Bool, lang: AppLanguage) -> String {
         switch (visible, lang) {
-        case (true, .zhHans): return "隐藏灵动岛"
-        case (true, .en): return "Hide Island"
-        case (false, .zhHans): return "显示灵动岛"
-        case (false, .en): return "Show Island"
+        case (true, .zhHans): return "隐藏日常状态"
+        case (true, .en): return "Hide routine status"
+        case (false, .zhHans): return "显示日常状态"
+        case (false, .en): return "Show routine status"
         }
     }
 
@@ -183,11 +183,11 @@ enum L10n {
     }
 
     static func islandDisplayTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "显示灵动岛" : "Show Dynamic Island"
+        lang == .zhHans ? "显示日常状态" : "Show routine status"
     }
 
     static func islandDisplayDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "在顶部刘海处展示实时任务状态" : "Show live task overlay at the notch"
+        lang == .zhHans ? "关闭后仍可在「提醒与隐私」中保留主动提醒" : "You can keep alerts enabled in Alerts & Privacy when this is off"
     }
 
     static func globalShortcutTitle(_ lang: AppLanguage) -> String {
@@ -195,7 +195,7 @@ enum L10n {
     }
 
     static func globalShortcutDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "任意界面快速隐藏或呼出灵动岛" : "Show or hide the island from any app"
+        lang == .zhHans ? "显示或隐藏日常任务状态，不改变提醒设置" : "Toggle routine status without changing alert settings"
     }
 
     static func expandShortcutTitle(_ lang: AppLanguage) -> String {
@@ -203,7 +203,7 @@ enum L10n {
     }
 
     static func expandShortcutDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "任意界面快速展开或收起灵动岛详情" : "Expand or collapse the island from any app"
+        lang == .zhHans ? "任意界面快速展开或收起任务总览" : "Expand or collapse the island from any app"
     }
 
     static func jumpShortcutTitle(_ lang: AppLanguage) -> String {
@@ -259,7 +259,7 @@ enum L10n {
     }
 
     static func hoverExpandDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "关闭后仅点击时展开详情" : "Click to expand when turned off"
+        lang == .zhHans ? "关闭后仅点击时展开总览" : "Click to expand when turned off"
     }
 
     static func hoverDelayTitle(_ lang: AppLanguage) -> String {
@@ -358,8 +358,8 @@ enum L10n {
         case (.flattenAll, .en): return "Show tabs from all windows and hosts, frontmost first"
         case (.focusedWindowOnly, .zhHans): return "只看当前聚焦窗口；后台待确认提示仍会弹出"
         case (.focusedWindowOnly, .en): return "Current window only; urgent prompts still surface"
-        case (.groupByWindow, .zhHans): return "顶部按终端窗口与 ADE 分组切换，下方显示组内标签"
-        case (.groupByWindow, .en): return "Switch windows and ADE hosts at top, browse tabs below"
+        case (.groupByWindow, .zhHans): return "使用快捷键切换窗口、宿主及组内任务"
+        case (.groupByWindow, .en): return "Use shortcuts to move between hosts, windows and tasks"
         }
     }
 
@@ -368,6 +368,17 @@ enum L10n {
     }
 
     static func hostAppCapabilityDesc(_ app: HostAppKind, lang: AppLanguage) -> String {
+        switch app {
+        case .chatgpt:
+            return lang == .zhHans ? "Work 本地任务 · 审批、提问与中断" : "Local Work tasks · approvals, questions & interrupts"
+        case .grokBuild:
+            return lang == .zhHans ? "Agents Window · 工具结果、结束与错误" : "Agents Window · tool results, completion & errors"
+        case .antigravityApp, .antigravityIDE:
+            return lang == .zhHans ? "原生回合与工具 · 本地状态可用时识别等待" : "Turns & tools · waiting when local state is available"
+        case .deepseekHarness:
+            return lang == .zhHans ? "需启用 dsh 插件 · 审批、提问与中断" : "Requires dsh plugin · approvals, questions & interrupts"
+        default: break
+        }
         if HostAppAdapterRegistry.adapter(for: app) != nil {
             return lang == .zhHans ? "原生会话发现 · 实时同步开关与点击激活" : "Native session discovery, live eviction & click-to-focus"
         }
@@ -438,12 +449,12 @@ enum L10n {
         case (.grok, .en): return "Grok Build native hooks"
         case (.pi, .zhHans): return "Pi Agent 原生扩展事件"
         case (.pi, .en): return "Pi Agent native extension"
-        case (.codex, .zhHans): return "Codex CLI 原生实时事件"
-        case (.codex, .en): return "Codex CLI native hooks"
+        case (.codex, .zhHans): return "Codex / ChatGPT Work 原生实时事件"
+        case (.codex, .en): return "Codex / ChatGPT Work native hooks"
         case (.antigravity, .zhHans): return "Antigravity 原生实时事件"
         case (.antigravity, .en): return "Antigravity native hooks"
-        case (.deepseek, .zhHans): return "识别 deepseek 命令进程"
-        case (.deepseek, .en): return "Detects deepseek CLI"
+        case (.deepseek, .zhHans): return "DeepSeek Harness 插件与命令进程"
+        case (.deepseek, .en): return "DeepSeek Harness plugin & CLI"
         case (.node, .zhHans): return "node / npm / pnpm / bun / vite 等"
         case (.node, .en): return "node, npm, pnpm, bun, vite, etc."
         case (.go, .zhHans): return "go / golangci-lint / dlv 等"
@@ -520,16 +531,18 @@ enum L10n {
         switch (target, lang) {
         case (.iterm2Zsh, .zhHans): return "Zsh Shell Hook（多终端）"
         case (.iterm2Zsh, .en): return "Zsh Shell Hook (Multi-Terminal)"
+        case (.grokDesktop, _): return "Grok Build / Cursor · Agents Window"
+        case (.deepseek, _): return "DeepSeek Harness · dsh"
         case (.grok, .zhHans): return "Grok Build 原生 Hook"
         case (.grok, .en): return "Grok Build Native Hook"
         case (.claude, .zhHans): return "Claude Code 原生 Hook"
         case (.claude, .en): return "Claude Code Native Hook"
         case (.pi, .zhHans): return "Pi Agent 原生扩展"
         case (.pi, .en): return "Pi Agent Native Extension"
-        case (.antigravity, .zhHans): return "Antigravity 原生 Hook"
-        case (.antigravity, .en): return "Antigravity Native Hook"
-        case (.codex, .zhHans): return "Codex CLI 原生 Hook"
-        case (.codex, .en): return "Codex CLI Native Hook"
+        case (.antigravity, .zhHans): return "Antigravity CLI / App / IDE"
+        case (.antigravity, .en): return "Antigravity CLI / App / IDE"
+        case (.codex, .zhHans): return "Codex / ChatGPT Work 原生 Hook"
+        case (.codex, .en): return "Codex / ChatGPT Work Native Hook"
         }
     }
 
@@ -537,6 +550,9 @@ enum L10n {
         switch (target, lang) {
         case (.iterm2Zsh, .zhHans): return "~/.zshrc · 捕获命令起止与退出码"
         case (.iterm2Zsh, .en): return "~/.zshrc · Captures command start, finish & exit code"
+        case (.grokDesktop, .zhHans): return "回合、工具结果与中断 · 不接管权限审批"
+        case (.deepseek, .zhHans): return "回合、审批与提问 · 需在 dsh 配置中启用插件"
+        case (.grokDesktop, .en), (.deepseek, .en): return target.capabilities
         case (.grok, .zhHans): return "~/.grok/hooks/notchflow.json · 实时工具与审批状态"
         case (.grok, .en): return "~/.grok/hooks/notchflow.json · Live tools & prompts"
         case (.claude, .zhHans): return "~/.claude/settings.json · 实时工具与审批状态"

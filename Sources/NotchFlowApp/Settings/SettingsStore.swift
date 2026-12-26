@@ -11,6 +11,7 @@ public final class SettingsStore {
     var selectedSection: SettingsSection = .attention
     var openAttentionSettings: (() -> Void)?
     public var onAttentionChanged: (() -> Void)?
+    public var onReturnShortcutChanged: ((ShortcutBinding) -> Void)?
     public var onNextPendingShortcutChanged: ((ShortcutBinding) -> Void)?
     public var onJumpShortcutChanged: ((ShortcutBinding) -> Void)?
     public var onSwitchWindowPrevShortcutChanged: ((ShortcutBinding) -> Void)?
@@ -80,6 +81,15 @@ public final class SettingsStore {
             settings.attention = newValue
             persist()
             onAttentionChanged?()
+        }
+    }
+
+    public var returnShortcut: ShortcutBinding {
+        get { settings.returnShortcut }
+        set {
+            settings.returnShortcut = newValue
+            persist()
+            onReturnShortcutChanged?(newValue)
         }
     }
 
@@ -317,6 +327,7 @@ public final class SettingsStore {
     public func resetAllShortcuts() {
         toggleShortcut = .defaultToggleIsland
         expandShortcut = .defaultToggleExpand
+        returnShortcut = .defaultReturnToWork
         nextPendingShortcut = .defaultNextPending
         jumpShortcut = .defaultJumpToTerminal
         switchWindowPrevShortcut = .defaultSwitchWindowPrev

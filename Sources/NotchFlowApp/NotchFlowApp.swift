@@ -10,7 +10,9 @@ final class AppCoordinator {
     private let hotKeyManager = GlobalHotKeyManager()
     private let settingsWindowController: SettingsWindowController
     private let tabSyncMonitor: ITermTabSyncMonitor
+    private let alerts = AlertDelivery()
     private var socketServer: UnixSocketServer?
+    private var hostExitObserver: NSObjectProtocol?
     private var cacheMaintenance: DispatchSourceTimer?
 
     init() {
@@ -30,6 +32,14 @@ final class AppCoordinator {
             self?.settingsStore.selectedSection = .attention
             self?.openSettings()
         }
+        alerts.start { [weak store] token in
+            guard let store, let event = store.attention.queue.allEvents.first(where: { $0.id == token }) else { return }
+            store.visit(event)
+        }
+        store.attention.deliver = { [weak alerts] new, valid, policy, language in
+            alerts?.update(new, valid: valid, preferences: policy, language: language)
+        }
+        store.attention.loadStatistics(.standard)
         store.attention.start()
         panelController.show()
         startIPCServer()
@@ -42,6 +52,19 @@ final class AppCoordinator {
         cacheMaintenance = maintenance
         bindGlobalHotKey()
         bindTerminalSyncSettings()
+        // Hook-only desktop hosts still need exit cleanup with terminal discovery disabled.
+        hostExitObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  let host = HostAppKind.fromApplicationPath(app.bundleURL?.path), host != .orca else { return }
+            Task { @MainActor [weak self] in
+                guard !NSWorkspace.shared.runningApplications.contains(where: {
+                    HostAppKind.fromApplicationPath($0.bundleURL?.path) == host && !$0.isTerminated
+                }) else { return }
+                self?.store.hostExited(host)
+            }
+        }
         if settingsStore.autoConnectNativeHooks {
             _ = try? IntegrationManager.autoConnectDetectedNativeHooks(cliBinaryPath: BundledCLI.path)
         }
@@ -51,8 +74,13 @@ final class AppCoordinator {
     }
 
     func stop() {
+        if let hostExitObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(hostExitObserver)
+            self.hostExitObserver = nil
+        }
         tabSyncMonitor.stop()
         store.attention.stop()
+        alerts.stop()
         hotKeyManager.unregisterAll()
         cacheMaintenance?.cancel()
         cacheMaintenance = nil
@@ -68,6 +96,9 @@ final class AppCoordinator {
     private func bindTerminalSyncSettings() {
         settingsStore.onTerminalSyncSettingsChanged = { [weak self] in
             guard let self else { return }
+            for host in HostAppKind.allCases where !self.settingsStore.isHostAppEnabled(host) {
+                self.store.hostExited(host)
+            }
             self.store.updateAttention()
             if self.settingsStore.terminalTrackingEnabled && self.settingsStore.syncExistingTerminalTabsOnLaunch {
                 self.tabSyncMonitor.start()
@@ -153,6 +184,11 @@ final class AppCoordinator {
                 self?.panelController.syncPointerStateImmediately()
             }
         }
+        settingsStore.onReturnShortcutChanged = { [weak self] binding in
+            self?.hotKeyManager.register(action: .returnToWork, binding: binding) { [weak self] in
+                self?.store.returnToWork()
+            }
+        }
         settingsStore.onNextPendingShortcutChanged = registerNext
         settingsStore.onShortcutChanged = registerToggleIsland
         settingsStore.onExpandShortcutChanged = registerToggleExpand
@@ -169,6 +205,7 @@ final class AppCoordinator {
         registerSwitchTabPrev(settingsStore.switchTabPrevShortcut)
         registerSwitchTabNext(settingsStore.switchTabNextShortcut)
         registerNext(settingsStore.nextPendingShortcut)
+        settingsStore.onReturnShortcutChanged?(settingsStore.returnShortcut)
     }
 
     private func startIPCServer() {
@@ -302,6 +339,54 @@ private enum BundledCLI {
     }
 }
 
+private struct WaitSummary: View {
+    let store: WorkflowStore
+
+    var body: some View {
+        let zh = store.settingsStore.language == .zhHans
+        let stats = store.attention.statistics.including(store.pending, now: Date())
+        Text(zh ? "今日等待 · \(stats.count) 次" : "Today · \(stats.count) requests")
+        Text((zh ? "累计  " : "Total  ") + DurationFormatter.compact(stats.total))
+        Text((zh ? "平均  " : "Average  ") + DurationFormatter.compact(stats.average))
+        Text((zh ? "最长  " : "Longest  ") + DurationFormatter.compact(stats.longest))
+        Divider()
+        Text(zh ? "含未处理请求，并行等待分别计时" : "Includes open requests. Parallel waits count separately.")
+    }
+}
+
+private struct TaskAlertCommands: View {
+    let store: WorkflowStore
+    let item: WorkflowState
+
+    var body: some View {
+        let zh = store.settingsStore.language == .zhHans
+        let controller = store.attention
+        let policy = controller.queue.policy(for: item.id)
+        let pinned = controller.queue.pinned.contains(item.id)
+        Button(pinned ? (zh ? "取消置顶" : "Unpin") : (zh ? "置顶" : "Pin")) { controller.togglePin(item.id) }
+        if let event = controller.queue.allEvents.first(where: { $0.workflowID == item.id && !$0.isResult }) {
+            if event.snoozedUntil != nil {
+                Button(zh ? "取消稍后提醒" : "Cancel snooze") { controller.snooze(event.id, minutes: nil) }
+            }
+            ForEach([5, 15, 30], id: \.self) { minutes in
+                Button(zh ? "\(minutes) 分钟后提醒" : "Remind in \(minutes) min") {
+                    controller.snooze(event.id, minutes: minutes)
+                }
+            }
+            Divider()
+        }
+        if policy != .normal {
+            Button(zh ? "恢复提醒" : "Resume alerts") { controller.setPolicy(.normal, for: item.id) }
+        }
+        if policy != .resultsOnly {
+            Button(zh ? "仅提醒完成和失败" : "Only results") { controller.setPolicy(.resultsOnly, for: item.id) }
+        }
+        if policy != .muted {
+            Button(zh ? "静音此会话" : "Mute session") { controller.setPolicy(.muted, for: item.id) }
+        }
+    }
+}
+
 private struct MenuBarContentView: View {
     let store: WorkflowStore
     let settingsStore: SettingsStore
@@ -323,13 +408,41 @@ private struct MenuBarContentView: View {
                 settingsStore.toggleIslandEnabled()
             }
 
-            if !store.pending.isEmpty {
-                Button(lang == .zhHans ? "查看待办（\(store.pending.count)）" : "Pending requests (\(store.pending.count))") {
+            Button(settingsStore.attention.enabled
+                   ? (lang == .zhHans ? "暂停主动提醒" : "Pause alerts")
+                   : (lang == .zhHans ? "恢复主动提醒" : "Resume alerts")) {
+                settingsStore.attention.enabled.toggle()
+            }
+
+            if !store.activeWorkflows.isEmpty {
+                Button((lang == .zhHans ? "任务总览  " : "Overview  ") + settingsStore.expandShortcut.displayLabel) {
                     store.openQueue()
                 }
+            }
+            if let name = store.workReturn.name {
+                Button((lang == .zhHans ? "返回 \(name)  " : "Back to \(name)  ") + settingsStore.returnShortcut.displayLabel) {
+                    store.returnToWork()
+                }
+            }
+            if store.attention.queue.next(after: nil) != nil {
                 Button((lang == .zhHans ? "下一个待办  " : "Next request  ") + settingsStore.nextPendingShortcut.displayLabel) {
                     store.nextPending()
                 }
+            }
+
+            if !store.activeWorkflows.isEmpty {
+                Menu(lang == .zhHans ? "会话提醒" : "Session alerts") {
+                    ForEach(Array(store.activeWorkflows.enumerated()), id: \.element.id) { index, item in
+                        let title = store.identity(item).isEmpty ? (item.brand?.displayName ?? L10n.status(item.status, lang: lang)) : store.identity(item)
+                        Menu("\(index + 1) · \(title)") {
+                            TaskAlertCommands(store: store, item: item)
+                        }
+                    }
+                }
+            }
+
+            Menu(lang == .zhHans ? "今日等待统计" : "Today's wait times") {
+                WaitSummary(store: store)
             }
 
             Button(L10n.menuSyncTabs(lang)) {

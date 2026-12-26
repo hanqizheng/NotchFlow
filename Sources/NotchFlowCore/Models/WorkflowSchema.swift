@@ -2,6 +2,11 @@ import Foundation
 
 public enum HostAppKind: String, Codable, Sendable, Equatable, CaseIterable {
     case orca
+    case chatgpt
+    case grokBuild
+    case antigravityApp
+    case antigravityIDE
+    case deepseekHarness
     case cursor
     case vscode
     case windsurf
@@ -10,6 +15,11 @@ public enum HostAppKind: String, Codable, Sendable, Equatable, CaseIterable {
     public var displayName: String {
         switch self {
         case .orca: return "Orca"
+        case .chatgpt: return "ChatGPT"
+        case .grokBuild: return "Grok Build"
+        case .antigravityApp: return "Antigravity"
+        case .antigravityIDE: return "Antigravity IDE"
+        case .deepseekHarness: return "DeepSeek Harness"
         case .cursor: return "Cursor"
         case .vscode: return "VS Code"
         case .windsurf: return "Windsurf"
@@ -20,6 +30,10 @@ public enum HostAppKind: String, Codable, Sendable, Equatable, CaseIterable {
     public var bundleIdentifiers: [String] {
         switch self {
         case .orca: return ["com.stablyai.orca"]
+        case .chatgpt: return ["com.openai.codex", "com.openai.chat"]
+        case .grokBuild: return ["com.todesktop.230313mzl4w4u92"]
+        case .antigravityApp, .antigravityIDE, .deepseekHarness:
+            return Self.desktopBundles[self] ?? []
         case .cursor: return ["com.todesktop.230313mzl4w4u92"]
         case .vscode: return ["com.microsoft.VSCode", "com.microsoft.VSCodeInsiders"]
         case .windsurf: return ["com.exafunction.windsurf"]
@@ -30,6 +44,8 @@ public enum HostAppKind: String, Codable, Sendable, Equatable, CaseIterable {
     public var appPaths: [String] {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         switch self {
+        case .chatgpt, .grokBuild, .antigravityApp, .antigravityIDE, .deepseekHarness:
+            return ["/Applications/\(displayName).app", "\(home)/Applications/\(displayName).app"]
         case .orca:
             return ["/Applications/Orca.app", "\(home)/Applications/Orca.app"]
         case .cursor:
@@ -53,11 +69,6 @@ public enum HostAppKind: String, Codable, Sendable, Equatable, CaseIterable {
     }
 
     public static func detect(environment: [String: String], workspaceRoot: String? = nil) -> HostAppKind? {
-        if let bundle = environment["__CFBundleIdentifier"] {
-            for kind in allCases where kind.bundleIdentifiers.contains(bundle) {
-                return kind
-            }
-        }
         if environment["ORCA_PANE_KEY"] != nil
             || environment["ORCA_AGENT_PANE"] != nil
             || environment["ORCA_CLI_COMMAND"] != nil
@@ -66,6 +77,14 @@ public enum HostAppKind: String, Codable, Sendable, Equatable, CaseIterable {
             || (environment["PATH"]?.contains("/Orca.app/") == true)
             || (workspaceRoot?.contains("/.orca/") == true) {
             return .orca
+        }
+        if let bundle = environment["__CFBundleIdentifier"] {
+            if bundle == "com.todesktop.230313mzl4w4u92" {
+                if grokBuild.isInstalledOnSystem && !cursor.isInstalledOnSystem { return .grokBuild }
+                if !grokBuild.isInstalledOnSystem { return .cursor }
+            } else if let host = allCases.first(where: { $0.bundleIdentifiers.contains(bundle) }) {
+                return host
+            }
         }
         let termProgram = (environment["TERM_PROGRAM"] ?? "").lowercased()
         if termProgram == "cursor" || (environment["CURSOR_VERSION"] != nil && environment["CURSOR_PROJECT_DIR"] != nil) {
@@ -161,8 +180,13 @@ public enum BrandKind: String, Codable, Sendable, Equatable, CaseIterable {
             idx += 1
         }
         guard idx < tokens.count else { return nil }
-        let executable = URL(fileURLWithPath: tokens[idx]).lastPathComponent.lowercased()
+        let token = tokens[idx]
+        let executable = token.contains("/") ? URL(fileURLWithPath: token).lastPathComponent : token
+        return detect(executable: executable.lowercased())
+    }
 
+    /// Kernel process names are already bare executable names.
+    static func detect(executable: String) -> BrandKind? {
         if executable == "claude" || executable == "claude-code" {
             return .claude
         }
@@ -178,7 +202,7 @@ public enum BrandKind: String, Codable, Sendable, Equatable, CaseIterable {
         if executable == "pi" || executable == "pi-agent" {
             return .pi
         }
-        if executable == "deepseek" || executable == "deepseek-cli" {
+        if ["deepseek", "deepseek-cli", "dsh", "deepseek-harness"].contains(executable) {
             return .deepseek
         }
         if ["node", "npm", "pnpm", "yarn", "npx", "tsx", "ts-node", "bun", "vite", "next", "nuxt", "vitest", "jest"].contains(executable) {

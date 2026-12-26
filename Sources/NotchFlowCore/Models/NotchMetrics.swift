@@ -5,6 +5,8 @@ public enum IslandPresentationState: Equatable, Sendable {
     case idle
     case compact
     case peek
+    case reminder
+    case recap
     case expanded
 }
 
@@ -111,15 +113,30 @@ public struct NotchMetrics: Equatable, Sendable {
         topClearance + Self.pendingHeaderHeight + pendingViewport(count: count) + Self.pendingBottomInset
     }
 
+    public var prominentSize: CGSize {
+        CGSize(width: min(expandedWidth, 512), height: min(maximumExpandedHeight, topClearance + 148))
+    }
+
+    public func recapSize(count: Int) -> CGSize {
+        CGSize(width: min(476, expandedWidth),
+               height: min(maximumExpandedHeight, topClearance + 52 + CGFloat(min(4, count)) * 48))
+    }
+
     public func islandSize(
         for state: IslandPresentationState,
         workflow: WorkflowState?,
         workflows: [WorkflowState],
         measuredHeight: CGFloat?
     ) -> CGSize {
+        if state == .recap {
+            return recapSize(count: 1)
+        }
+        if state == .reminder {
+            return CGSize(width: min(368, expandedWidth), height: topClearance + 36)
+        }
         guard let workflow, state != .idle else { return CGSize(width: notchWidth, height: notchHeight) }
         if state == .peek {
-            return CGSize(width: min(424, expandedWidth), height: topClearance + 88)
+            return CGSize(width: min(472, expandedWidth), height: topClearance + 88)
         }
         if state == .compact {
             let count = workflows.lazy.filter { $0.id == workflow.id || $0.isCompactCandidate }.prefix(3).count

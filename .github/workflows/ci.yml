@@ -54,4 +54,6 @@ jobs:
           bash -n scripts/bundle-app.sh
           bash -n scripts/create-dmg.sh
           bash -n scripts/release-staging.sh
+          bash -n scripts/release.sh
+          plutil -lint scripts/NotchFlow.entitlements
           bash Tests/ReleaseScripts.sh

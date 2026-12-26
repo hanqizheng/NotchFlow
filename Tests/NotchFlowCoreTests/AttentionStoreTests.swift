@@ -24,8 +24,9 @@ final class AttentionStoreTests: XCTestCase {
         XCTAssertEqual(store.presentationState, .peek)
         let item = try XCTUnwrap(store.primaryWorkflow)
         let event = try XCTUnwrap(store.peek.first)
-        XCTAssertFalse(event.summary(item, showDetails: false, language: .en).contains("sensitive"))
-        XCTAssertEqual(event.summary(item, showDetails: true, language: .en), "sensitive request")
+        let row = WorkOverview.Row(item: item, event: event, group: event.priority, pinned: false)
+        XCTAssertFalse(row.summary(.minimal, language: .en).contains("sensitive"))
+        XCTAssertEqual(row.summary(.detailed, language: .en), "sensitive request")
         store.setHovered(true)
         XCTAssertFalse(store.isExpanded)
         _ = store.handle(.activity(workflowId: "a", entryId: "req", action: "Approved",
@@ -36,15 +37,17 @@ final class AttentionStoreTests: XCTestCase {
     }
 
     @MainActor
-    func testNewRequestsDoNotReplaceDetailAndShortcutsCycleWithoutResolving() async throws {
+    func testNewRequestsDoNotReplaceRowFocusAndShortcutsCycleWithoutResolving() async throws {
         let store = makeStore()
         request(store, id: "first")
-        store.showDetail("first")
+        store.focusRow("first")
         request(store, id: "second")
         XCTAssertEqual(store.primaryWorkflow?.id, "first")
-        XCTAssertFalse(store.showingQueue)
+        XCTAssertEqual(store.focusedRowID, "first")
+        XCTAssertEqual(store.overview.sections.flatMap(\.rows).count, 2)
         store.openQueue()
-        XCTAssertTrue(store.showingQueue)
+        XCTAssertTrue(store.isExpanded)
+        XCTAssertNil(store.focusedRowID)
         XCTAssertEqual(store.primaryWorkflow?.id, "first")
         store.nextPending()
         XCTAssertEqual(store.primaryWorkflow?.id, "first")
@@ -70,9 +73,14 @@ final class AttentionStoreTests: XCTestCase {
         XCTAssertEqual(store.presentationState, .peek)
         store.toggleExpandedViaShortcut()
         XCTAssertEqual(store.primaryWorkflow?.id, "agent")
-        XCTAssertFalse(store.showingQueue)
+        XCTAssertEqual(store.focusedRowID, "agent")
+        XCTAssertEqual(store.overview.sections.flatMap(\.rows).count, 2)
         store.collapse()
+        XCTAssertEqual(store.primaryWorkflow?.id, "agent")
+        store.dismiss(workflowId: "agent")
         XCTAssertEqual(store.primaryWorkflow?.id, "pinned")
+        XCTAssertEqual(store.overview.rows.map(\.id), ["pinned"])
+        XCTAssertEqual(store.recentHistory.first?.id, "agent")
     }
 
     @MainActor
@@ -148,7 +156,7 @@ final class AttentionStoreTests: XCTestCase {
             store.openQueue()
             XCTAssertEqual(store.islandSize(in: metrics).height, min(556, CGFloat(92 + 64 * index)))
         }
-        store.measuredExpandedHeight = 190
+        store.focusRow("1")
         XCTAssertEqual(store.islandSize(in: metrics).height, 556)
         for index in 4...12 { store.dismiss(workflowId: "\(index)") }
         XCTAssertEqual(store.islandSize(in: metrics).height, 284)

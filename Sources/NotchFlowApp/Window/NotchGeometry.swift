@@ -36,7 +36,7 @@ extension NotchMetrics {
 
         return NotchMetrics(
             hasPhysicalNotch: false,
-            notchWidth: 176,
+            notchWidth: 20,
             notchHeight: 32,
             screenFrame: frame
         )

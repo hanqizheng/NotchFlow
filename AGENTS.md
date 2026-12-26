@@ -12,6 +12,7 @@ This document defines architectural invariants, design guardrails, and review ch
 ## Non-Negotiable Review Guardrails
 
 ### 1. Visual & UX Discipline
+- **Never use popover-style UI in the Dynamic Island.** Keep the island WYSIWYG with one scrollable expanded surface. Every visible control must act directly. Never introduce drill-down pages, hidden action trays, back navigation, or content that appears only after opening a control. Show progress and subagents inline. Keep advanced controls outside the island. This applies to every island state and includes SwiftUI popovers, AppKit popovers, popup and context menus, floating tooltips, and custom detached overlays. The separate macOS menu bar and Settings window are outside this rule.
 - **Zero borders** on cards, tabs, pills, or island edges.
 - **Calm, restrained indicators**: Compact mode uses pure black background, brand logo + small corner status dot on the left wing, and compact duration or colored status text on the right wing — never loud solid capsules, radar pulses, or neon blooms in compact mode.
 - **Zero redundant labels**: Do not prefix tab/header titles with brand names (the logo already identifies the brand), never display the macOS username or `ttys00x` noise, and never ship demo buttons/commands in the production app or CLI.

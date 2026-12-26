@@ -6,3 +6,13 @@ dist/
 .DS_Store
 *.dmg
 *.dmg.sha256
+NotchFlow-*.zip
+NotchFlow-*.zip.sha256
+*.xcarchive/
+*.xcdistributionlogs/
+*.p8
+*.p12
+*.keychain*
+*.provisionprofile
+*.mobileprovision
+*.certSigningRequest

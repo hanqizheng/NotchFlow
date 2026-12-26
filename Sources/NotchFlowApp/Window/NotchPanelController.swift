@@ -1,6 +1,38 @@
 import AppKit
 import NotchFlowCore
 import SwiftUI
+import Observation
+
+@MainActor @Observable
+private final class PanelGeometry {
+    var metrics = NotchMetrics.detect()
+}
+
+enum DisplayRouting {
+    static func target(screens: [CGRect], pointer: CGPoint, window: CGRect? = nil) -> Int? {
+        if let window {
+            let overlap = screens.map { screen -> CGFloat in
+                let rect = window.intersection(screen)
+                return rect.isNull ? 0 : rect.width * rect.height
+            }
+            if let index = overlap.indices.max(by: { overlap[$0] < overlap[$1] }), overlap[index] > 0 {
+                return index
+            }
+        }
+        return screens.firstIndex(where: { $0.contains(pointer) })
+    }
+
+    static func isSeparate(screens: [CGRect], pointer: CGPoint, frontWindow: CGRect?) -> Bool {
+        guard let window = frontWindow, let work = screens.firstIndex(where: { $0.contains(pointer) }),
+              let front = target(screens: screens, pointer: pointer, window: window) else { return false }
+        return work != front
+    }
+
+    // Quartz uses the upper-left of the primary display, AppKit the lower-left.
+    static func appKitRect(_ rect: CGRect, primaryTop: CGFloat) -> CGRect {
+        CGRect(x: rect.minX, y: primaryTop - rect.maxY, width: rect.width, height: rect.height)
+    }
+}
 
 public final class NotchOverlayPanel: NSPanel {
     public var activeHitRectProvider: (() -> CGRect)?
@@ -41,7 +73,12 @@ public final class NotchOverlayPanel: NSPanel {
 public final class NotchPanelController {
     private let store: WorkflowStore
     private var panel: NotchOverlayPanel?
-    private var metrics: NotchMetrics
+    private let geometry = PanelGeometry()
+    private var metrics: NotchMetrics { geometry.metrics }
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var routedAwayFromFront = false
+    private var lastPointerScreen: CGRect?
+    private var routingTask: Task<Void, Never>?
     private var screenObserver: NSObjectProtocol?
     private var globalMouseMonitor: Any?
     private var globalClickMonitor: Any?
@@ -52,7 +89,7 @@ public final class NotchPanelController {
 
     public init(store: WorkflowStore) {
         self.store = store
-        self.metrics = NotchMetrics.detect()
+        store.onDisplayPolicyChanged = { [weak self] in self?.repositionPanel() }
     }
 
     public func show() {
@@ -102,14 +139,91 @@ public final class NotchPanelController {
         return CGRect(x: round(x), y: round(y), width: canvasSize.width, height: canvasSize.height)
     }
 
-    private func repositionPanel() {
-        metrics = NotchMetrics.detect()
+    private func repositionPanel(useFrontWindow: Bool = true) {
         guard let panel else { return }
-        let frame = panelFrame(for: metrics, canvasSize: metrics.panelCanvasSize)
-        panel.setFrame(frame, display: true)
+        let screens = NSScreen.screens
+        var target: NSScreen?
+        var separate = false
+        let pointer = NSEvent.mouseLocation
+        lastPointerScreen = screens.first { $0.frame.contains(pointer) }?.frame
+        if store.settingsStore.attention.followDisplay && screens.count > 1 {
+            let window = frontWindow(primaryTop: screens[0].frame.maxY)
+            let frames = screens.map(\.frame)
+            separate = !useFrontWindow && DisplayRouting.isSeparate(screens: frames, pointer: pointer, frontWindow: window)
+            if let index = DisplayRouting.target(screens: frames, pointer: pointer, window: useFrontWindow ? window : nil) {
+                target = screens[index]
+            }
+        }
+        let next = NotchMetrics.detect(for: target)
+        if metrics != next {
+            if lastHitState { store.setHovered(false) }
+            lastHitState = false
+            panel.ignoresMouseEvents = true
+            geometry.metrics = next
+        }
+        panel.setFrame(panelFrame(for: metrics, canvasSize: metrics.panelCanvasSize), display: true)
+        routedAwayFromFront = separate
+        store.attention.workingDisplayChanged(awayFromFrontWindow: separate)
+    }
+
+    // One metadata snapshot per app/Space switch. No window contents or titles are needed.
+    private func frontWindow(primaryTop: CGFloat) -> CGRect? {
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                       kCGNullWindowID) as? [[String: Any]] else { return nil }
+        for window in windows where window[kCGWindowOwnerPID as String] as? Int32 == pid &&
+            window[kCGWindowLayer as String] as? Int == 0 {
+            guard let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds), rect.width > 100, rect.height > 80 else { continue }
+            return DisplayRouting.appKitRect(rect, primaryTop: primaryTop)
+        }
+        return nil
+    }
+
+    private func routePointer(click: Bool) {
+        store.attention.userReturned()
+        guard store.settingsStore.attention.followDisplay, !store.isExpanded else { return }
+        let point = NSEvent.mouseLocation
+        if !click && lastPointerScreen?.contains(point) == true { return }
+        guard NSScreen.screens.count > 1 else { return }
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) else { return }
+        lastPointerScreen = screen.frame
+        if screen.frame == metrics.screenFrame {
+            // Clicking another window of the same app can move its focus to the
+            // pointer display without a workspace activation notification.
+            if click && routedAwayFromFront {
+                routingTask?.cancel()
+                routingTask = Task { [weak self] in
+                    do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+                    guard let self, !self.store.isExpanded else { return }
+                    self.repositionPanel(useFrontWindow: false)
+                }
+            }
+            return
+        }
+        routingTask?.cancel()
+        repositionPanel(useFrontWindow: false)
+    }
+
+    private func applicationChanged() {
+        guard store.settingsStore.attention.followDisplay else { return }
+        routingTask?.cancel()
+        routingTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+            guard let self, !self.store.isExpanded, !self.lastHitState else { return }
+            self.repositionPanel()
+        }
     }
 
     private func installObservers() {
+        if workspaceObservers.isEmpty {
+            for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
+                let observer = NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor in self?.applicationChanged() }
+                }
+                workspaceObservers.append(observer)
+            }
+        }
         if screenObserver == nil {
             screenObserver = NotificationCenter.default.addObserver(
                 forName: NSApplication.didChangeScreenParametersNotification,
@@ -138,6 +252,8 @@ public final class NotchPanelController {
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.handleOutsideClickIfPinned()
+                    self?.store.attention.terminalClicked()
+                    self?.routePointer(click: true)
                 }
             }
         }
@@ -156,6 +272,9 @@ public final class NotchPanelController {
     }
 
     private func removeObservers() {
+        routingTask?.cancel()
+        for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        workspaceObservers.removeAll()
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
             self.screenObserver = nil
@@ -200,6 +319,11 @@ public final class NotchPanelController {
 
     private func updatePointerHitState(throttled: Bool = false) {
         guard let panel else { return }
+        if throttled && ProcessInfo.processInfo.systemUptime - lastPointerCheckTime < 0.045 { return }
+        if throttled {
+            lastPointerCheckTime = ProcessInfo.processInfo.systemUptime
+            routePointer(click: false)
+        }
         guard store.presentationState != .idle else {
             if !panel.ignoresMouseEvents {
                 panel.ignoresMouseEvents = true
@@ -210,12 +334,6 @@ public final class NotchPanelController {
             }
             return
         }
-
-        let now = ProcessInfo.processInfo.systemUptime
-        if throttled && (now - lastPointerCheckTime) < 0.045 {
-            return
-        }
-        lastPointerCheckTime = now
 
         let mouse = NSEvent.mouseLocation
         // Avoid ranking workflows on mouse moves far from the island.

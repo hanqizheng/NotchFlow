@@ -177,9 +177,9 @@ extension CodexAdapter: NativeHookInstallable {
         let dir = context.homeDir.appendingPathComponent(".codex").path
         let exe = IntegrationManager.findExecutable(
             names: ["codex", "codex-cli"],
-            extraPaths: [
-                "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
-            ],
+            extraPaths: HostAppKind.chatgpt.appPaths.map {
+                $0 + "/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+            },
             homeDir: context.homeDir
         )
         let detectedPath = exe ?? (fm.fileExists(atPath: dir) ? dir : nil)

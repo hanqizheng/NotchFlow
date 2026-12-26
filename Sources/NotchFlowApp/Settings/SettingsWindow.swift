@@ -152,6 +152,7 @@ struct SettingsRootView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             launchAtLoginStatus = LaunchAtLoginManager.currentStatus()
+            refreshIntegrations()
         }
     }
 
@@ -663,7 +664,7 @@ struct SettingsRootView: View {
                         .foregroundStyle(.white)
                     StatusChip(
                         text: item.installed
-                            ? L10n.installedBadge(lang)
+                            ? (item.target == .deepseek ? (lang == .zhHans ? "插件已生成" : "Bundle ready") : L10n.installedBadge(lang))
                             : (item.detected ? L10n.detectedBadge(lang) : L10n.notFoundBadge(lang)),
                         color: item.installed
                             ? Color(red: 0.28, green: 0.84, blue: 0.62)
@@ -675,6 +676,17 @@ struct SettingsRootView: View {
                     .foregroundStyle(.white.opacity(0.5))
                     .lineLimit(1)
                     .truncationMode(.tail)
+                if item.installed {
+                    Text(item.receiptSummary(chinese: lang == .zhHans))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if item.target == .deepseek {
+                        Text("dsh plugin --profile <name> add ~/.local/share/notchflow/dsh")
+                            .font(.system(size: 10, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                }
             }
 
             Spacer(minLength: 8)
@@ -736,6 +748,7 @@ struct SettingsRootView: View {
                     .foregroundStyle(.white.opacity(0.5))
                     .lineLimit(1)
                     .truncationMode(.tail)
+
             }
 
             Spacer(minLength: 8)
@@ -973,11 +986,25 @@ struct SettingsRootView: View {
                 SettingsRow(
                     icon: "tray.full",
                     title: lang == .zhHans ? "前往下一个待办" : "Next pending request",
-                    subtitle: lang == .zhHans ? "从等待最久的会话开始循环" : "Cycle through requests, oldest first"
+                    subtitle: lang == .zhHans ? "优先置顶，跳过稍后提醒和静音的请求" : "Pinned first, skipping snoozed and muted requests"
                 ) {
                     HStack(spacing: 8) {
                         ShortcutRecorderButton(binding: $settingsStore.nextPendingShortcut, language: lang)
                         Button(L10n.resetDefault(lang)) { settingsStore.nextPendingShortcut = .defaultNextPending }
+                            .buttonStyle(RaycastPillButtonStyle())
+                    }
+                }
+
+                SettingsRowDivider()
+
+                SettingsRow(
+                    icon: "arrow.uturn.backward",
+                    title: lang == .zhHans ? "返回工作窗口" : "Return to work",
+                    subtitle: lang == .zhHans ? "连续跳转后返回最初的应用。已有辅助功能权限时尝试定位原窗口。" : "Return to the original app or its window if Accessibility is already enabled."
+                ) {
+                    HStack(spacing: 8) {
+                        ShortcutRecorderButton(binding: $settingsStore.returnShortcut, language: lang)
+                        Button(L10n.resetDefault(lang)) { settingsStore.returnShortcut = .defaultReturnToWork }
                             .buttonStyle(RaycastPillButtonStyle())
                     }
                 }
@@ -1222,7 +1249,8 @@ struct SettingsRootView: View {
     private func brandKind(for target: IntegrationTarget) -> BrandKind? {
         switch target {
         case .iterm2Zsh: return nil
-        case .grok: return .grok
+        case .grok, .grokDesktop: return .grok
+        case .deepseek: return .deepseek
         case .claude: return .claude
         case .pi: return .pi
         case .antigravity: return .antigravity
@@ -1242,7 +1270,9 @@ struct SettingsRootView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.85))
             }
-        case .grok:
+        case .deepseek:
+            PureBrandLogoView(brand: .deepseek, size: 24)
+        case .grok, .grokDesktop:
             PureBrandLogoView(brand: .grok, size: 24)
         case .claude:
             PureBrandLogoView(brand: .claude, size: 24)

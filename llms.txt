@@ -3,20 +3,47 @@
 > NotchFlow is a native macOS Dynamic Island anchored to the MacBook Pro notch for live AI Coding CLI, ADE host & multi-terminal tracking (Grok Build, Claude Code, Pi Agent, Antigravity, Codex, Orca, Cursor, VS Code, Windsurf, Zed, iTerm2, Terminal, Ghostty, WezTerm, Kitty, Warp) and structured multi-step workflow progress via local Unix Domain Socket IPC.
 
 ## Requirements
-- macOS 14.0+ (Apple Silicon `arm64` for prebuilt DMG; source build requires Xcode 16+ / Swift 6)
+- macOS 14.0+ (Apple Silicon `arm64` for the release ZIP). Source builds require Xcode 16+ and Swift 6.
 
 ## Agent attention queue
 
-Use ⌥⇧K to visit pending requests in order, ⌥⇧J to open the current request, and ⌥⇧E to expand the island. Opening a request does not approve or resolve it. On resume, cancellation or completion, the request is removed. Settings → Alerts & Privacy controls previews, the one-minute reminder and optional task text. Window Automation is opt-in for precise iTerm2 and Terminal navigation and foreground suppression. When the target is unknown, use the host app or task details.
+Use ⌥⇧K to visit pending requests in order, ⌥⇧J to open the current request, and ⌥⇧E to expand the island. Opening a request does not approve or resolve it. On resume, cancellation or completion, the request is removed. Settings → Alerts & Privacy controls previews, the one-minute reminder and optional task text. Window Automation is opt-in for precise iTerm2 and Terminal navigation and foreground suppression. When the target is unknown, use the host app or locate the row in the overview.
+
+In 0.4.1, Settings → Alerts & Privacy → Prominent background alerts defaults on. Input requests, failures and repeated failures expand for 12 seconds when the host loses focus or the working display moves away. Orca uses app focus. Authorized iTerm2 and Terminal can also check tab focus. Unknown focus, success and inactivity keep ordinary previews. No permission or sound is enabled by this setting.
+
+In v0.6.0 the compact island prioritizes waiting requests, failures, fresh completions, progress warnings and running work. Wait age starts with the current request. Results leave compact status after 15 seconds. Settings → Alerts & Privacy → Island content controls all island surfaces. Private hides projects and task text. Standard adds project and action categories for new installs. Detailed permits excerpts. Upgrades preserve prior privacy choices.
+
+The expanded island has one scrollable overview. Each row summarizes current progress or subagents. Archived results contribute only to return summary totals. Keep popovers, hidden controls and detail pages out of the island. Use the menu bar for today's local wait totals. Only aggregated closed intervals persist. ⌥⇧K prioritizes pinned requests and skips muted, results-only and snoozed tasks. Snooze for five minutes directly on a row. Session alerts in the menu bar offers pin, mute, results only and 5, 15 or 30 minute snoozes. ⌥⇧B returns to the original app after consecutive jumps, restoring the window when Accessibility permission is available. Automatic return is opt-in for a verified foreground terminal tab after the last pending request resumes. Agent progress alerts are advisory after five minutes of silence (15 for builds and tests) or three matching consecutive failures within two minutes.
+
+Alerts follow the working display. ⌥⇧N hides routine status while active requests can still appear as a persistent row. Pause alerts from the menu bar. Settings → Alerts & Privacy controls display following, previews, completion alerts, optional sound and system notifications, and a return summary after lock, sleep or two minutes of inactivity. System notifications omit task text and cover progress warnings, escalations and results. If reminders are disabled, requests notify immediately.
+
+### Desktop agents and harnesses in v0.5.0
+
+Run `notchflow doctor` or open Settings to check both configuration and the last event received. Each receipt stores only the integration, host and timestamp under `~/Library/Caches/NotchFlow/receipts`. An installed hook can still be waiting for host approval. Focus and jump use the host application, with no automatic approvals.
+
+| Source | What appears on the island |
+| --- | --- |
+| ChatGPT Work and Codex | Local Codex turns, questions, approvals and interrupts. Review pending hooks in `/hooks`. Ordinary chats and cloud tasks without local events are outside coverage. |
+| Grok Build / Cursor Agents Window | Submissions, tool results, failures, cancellations and completion via `~/.cursor/hooks.json`. No tool permission hooks. Grok CLI keeps its separate integration. |
+| Antigravity App, IDE and CLI | Shared hooks in `~/.gemini/config/hooks.json`. The transcript path identifies the host without opening the transcript. Active desktop turns can surface approvals when a compatible local step database is available. |
+| DeepSeek Harness | The local dsh plugin reports turns, questions and approvals for the profile that loads it. Automatic approvals resolved within 600 ms stay silent. |
+
+Use `notchflow integrate install grok-desktop` for Agents Window. For DeepSeek, run `notchflow integrate install deepseek` to prepare the plugin, then run `dsh plugin --profile <name> add ~/.local/share/notchflow/dsh` with your profile name and restart that profile. To disconnect, run `dsh plugin --profile <name> remove dsh-notchflow` and `notchflow integrate uninstall deepseek`. NotchFlow leaves profile selection to you.
 
 ## 1. One-Line Install & Auto-Connect (Recommended for Humans & AI Agents)
-Run this single command to download the latest checksum-verified DMG, install `/Applications/NotchFlow.app`, clear Gatekeeper quarantine, symlink `~/.local/bin/notchflow`, connect eligible detected hooks, and launch the app:
+Run this command to download the latest release ZIP, install `/Applications/NotchFlow.app`, link `~/.local/bin/notchflow`, connect eligible detected hooks, and launch the app.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hanqizheng/NotchFlow/main/scripts/install.sh | bash
 ```
 
-The installer requires a matching SHA-256 file and checks the staged app signature before replacement. If replacement or setup fails during an upgrade, the previous app bundle is restored. Resolve any configuration conflict before retrying the installer.
+To pin a signed release (v0.6.0 or later), replace `| bash` above with `| NOTCHFLOW_VERSION=0.6.0 bash`, substituting the requested version.
+
+The installer checks the ZIP against its matching `.zip.sha256` file, verifies the Developer ID signatures of the app and CLI, and requires macOS Gatekeeper to accept the app before replacement. If replacement or setup fails during an upgrade, the installer restores the previous app. Resolve any configuration conflict before retrying.
+
+For manual installation, download `NotchFlow-0.6.0-arm64.zip` or the corresponding ZIP for a later version under Assets on [GitHub Releases](https://github.com/hanqizheng/NotchFlow/releases). Double-click it in Finder to extract NotchFlow.app, drag the app into Applications, then open it from there. The app carries a Developer ID signature and a stapled Apple notarization ticket. DMGs from v0.2.0 and earlier lack Developer ID signing and Apple notarization.
+
+Leave the [first-launch confirmation](https://support.apple.com/en-us/102445) to the user. If verification fails or macOS cannot verify the developer or check for malware, stop and report the version and error. Do not clear quarantine or bypass Gatekeeper.
 
 Startup, rescans and `notchflow setup` respect native hooks you disconnected. Reconnect in Settings or run `notchflow integrate install <target>`. `notchflow doctor` checks each required event and its handler.
 
@@ -31,7 +58,7 @@ If setup stops on a conflicting file or symlink at `~/.local/bin/notchflow` or a
 Expected output shows:
 - `[OK] App IPC socket reachable` (`~/Library/Caches/NotchFlow/ipc.sock`)
 - `[OK] CLI symlink ready` (`~/.local/bin/notchflow`)
-- `[ON]` for each connected host (`grok`, `claude`, `pi`, `antigravity`, `codex`, `iterm2-zsh`)
+- `[ON]` for each configured hook (`grok`, `grok-desktop`, `claude`, `pi`, `antigravity`, `codex`, `iterm2-zsh`)
 
 If `~/.local/bin` is not in `PATH`, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc`.
 
@@ -39,7 +66,7 @@ If `~/.local/bin` is not in `PATH`, add `export PATH="$HOME/.local/bin:$PATH"` t
 ```bash
 notchflow setup                              # Symlink CLI + connect eligible detected hosts
 notchflow integrate status                   # Inspect detected vs connected hooks
-notchflow integrate install <target>         # target: all | grok | claude | pi | antigravity | codex | iterm2-zsh
+notchflow integrate install <target>         # target: all | grok | grok-desktop | deepseek | claude | pi | antigravity | codex | iterm2-zsh
 notchflow integrate uninstall <target>       # Cleanly remove hook without touching other config
 ```
 
@@ -47,8 +74,8 @@ notchflow integrate uninstall <target>       # Cleanly remove hook without touch
 - **Grok Build CLI**: `~/.grok/hooks/notchflow.json` (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Notification`, `PermissionDenied`, `SubagentStart`, `SubagentStop`, `Stop`, `StopFailure`, `StopCancelled`)
 - **Claude Code**: merges hook entries into `~/.claude/settings.json` (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionRequest`, `Notification`, `SubagentStart`, `SubagentStop`, `Stop`, `StopFailure`)
 - **Pi Agent**: writes `~/.pi/agent/extensions/notchflow.ts` (`session_start`, `input`, `tool_execution_start`, `tool_execution_end`, `message_end`, `ui_prompt_start`, `ui_prompt_end`, `agent_settled`, `session_shutdown`, using stable `sessionManager.getSessionId()`)
-- **Antigravity CLI**: merges the `notchflow` entry into `~/.gemini/config/hooks.json` (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`)
-- **Codex CLI**: merges hook entries into `~/.codex/hooks.json` (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `Stop`, `Interrupt`, `SessionEnd`)
+- **Antigravity CLI, App and IDE**: merges the `notchflow` entry into `~/.gemini/config/hooks.json` (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`)
+- **Codex CLI and ChatGPT Work**: merges hook entries into `~/.codex/hooks.json` (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `Stop`, `Interrupt`, `SessionEnd`)
 - **Multi-Terminal Zsh**: appends a guarded `eval "$(notchflow shell-hook zsh)"` block to `~/.zshrc` scoped to enabled terminals and user-configured command filters
 - **ADE & Editor Hosts**: automatically discovers native sessions from **Orca** (`~/Library/Application Support/orca/agent-session-domain.db`) and groups hook events from **Cursor**, **VS Code**, **Windsurf**, and **Zed** (all individually toggleable in Settings → Sources & Sync)
 
@@ -90,6 +117,8 @@ notchflow finish --id job-1
 ```
 
 ## 5. Build from Source (Fallback / Intel / Custom)
+By default, `./scripts/bundle-app.sh` creates an ad hoc signed `dist/NotchFlow.app` for local use.
+
 ```bash
 git clone https://github.com/hanqizheng/NotchFlow.git
 cd NotchFlow

@@ -217,8 +217,9 @@ struct NotchFlowCLI {
 
         case "hook-bridge":
             let rawBrand = parsed.positionals.first ?? "grok"
-            let brand = BrandKind(rawValue: rawBrand) ?? .terminal
-            HookBridge.handle(brand: brand, socketPath: socketPath)
+            let desktop = rawBrand == IntegrationTarget.grokDesktop.rawValue
+            let brand = desktop ? BrandKind.grok : (BrandKind(rawValue: rawBrand) ?? .terminal)
+            HookBridge.handle(brand: brand, socketPath: socketPath, grokDesktop: desktop)
 
         case "integrate":
             try handleIntegrate(args: parsed.positionals)
@@ -274,8 +275,12 @@ struct NotchFlowCLI {
             print("  [WARN] CLI symlink missing at \(IntegrationManager.cliLinkPath) — run `notchflow setup`")
         }
         for item in IntegrationManager.statusAll() {
-            let state = item.installed ? "ON" : (item.detected ? "OFF (detected)" : "not found")
+            let state = item.installed ? (item.target == .deepseek ? "BUNDLE READY" : "ON") : (item.detected ? "OFF (detected)" : "not found")
             print("  [\(state.padding(toLength: 14, withPad: " ", startingAt: 0))] \(item.target.rawValue): \(item.detail)")
+            if item.target.isNativeHook && (item.detected || item.installed) {
+                print("      \(item.target.capabilities)")
+                if item.installed { print("      \(item.receiptSummary(chinese: false))") }
+            }
         }
     }
 
@@ -317,7 +322,7 @@ struct NotchFlowCLI {
             }
 
         default:
-            throw CLIError.invalidArgument("Usage: notchflow integrate <status|install|uninstall> [all|iterm2-zsh|grok|claude|pi|antigravity|codex]")
+            throw CLIError.invalidArgument("Usage: notchflow integrate <status|install|uninstall> [all|iterm2-zsh|grok|grok-desktop|deepseek|claude|pi|antigravity|codex]")
         }
     }
 
@@ -394,7 +399,7 @@ struct NotchFlowCLI {
           notchflow doctor
           notchflow cache <prune|clear>
           notchflow ping
-          notchflow integrate <status|install|uninstall> [all|iterm2-zsh|grok|claude|pi|antigravity|codex]
+          notchflow integrate <status|install|uninstall> [all|iterm2-zsh|grok|grok-desktop|deepseek|claude|pi|antigravity|codex]
           notchflow run --file <workflow.json>
           notchflow run --title <title> --step "Build:swift build" --step "Test:swift test"
           notchflow run [--title <title>] -- <executable> [args...]

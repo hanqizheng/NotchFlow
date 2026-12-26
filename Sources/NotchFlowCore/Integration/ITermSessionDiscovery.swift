@@ -263,9 +263,7 @@ public enum TerminalSessionDiscovery {
                 var byTTY: [dev_t: (TerminalAppKind, [ProcRecord])] = [:]
                 for p in procs where p.ttyDev != 0 && p.ttyDev != -1 {
                     if let app = ancestorTerminal(pid: p.pid, ttyDev: p.ttyDev, roots: roots, byPid: byPid) {
-                        var entry = byTTY[p.ttyDev] ?? (app, [])
-                        entry.1.append(p)
-                        byTTY[p.ttyDev] = entry
+                        byTTY[p.ttyDev, default: (app, [])].1.append(p)
                         activeComms.append(p.comm)
                         if p.comm.lowercased() == "node" { nodePids.append(p.pid) }
                     }
@@ -329,9 +327,7 @@ public enum TerminalSessionDiscovery {
                 var byTTY: [dev_t: (TerminalAppKind, [ProcRecord])] = [:]
                 for p in procs where p.ttyDev != 0 && p.ttyDev != -1 {
                     if let app = ancestorTerminal(pid: p.pid, ttyDev: p.ttyDev, roots: roots, byPid: byPid) {
-                        var entry = byTTY[p.ttyDev] ?? (app, [])
-                        entry.1.append(p)
-                        byTTY[p.ttyDev] = entry
+                        byTTY[p.ttyDev, default: (app, [])].1.append(p)
                     }
                 }
 
@@ -481,7 +477,7 @@ public enum TerminalSessionDiscovery {
                             pid: foreground.pid,
                             brand: brand,
                             title: displayTitle,
-                            subtitle: (dirName != nil && dirName != displayTitle) ? dirName : nil,
+                            subtitle: dirName,
                             currentAction: actionText,
                             currentDetail: detailText,
                             recentActivities: sessionActivities,
@@ -549,32 +545,28 @@ public enum TerminalSessionDiscovery {
     ) -> [pid_t: TerminalAppKind] {
         var roots: [pid_t: TerminalAppKind] = [:]
         for p in procs {
-            let low = p.comm.lowercased()
-            for app in enabledTerminals {
-                if matchesRootProcess(commLower: low, app: app) {
-                    roots[p.pid] = app
-                    break
-                }
+            let name = p.comm.lowercased()
+            let app: TerminalAppKind
+            switch name {
+            case "terminal": app = .appleTerminal
+            case "kitty": app = .kitty
+            case "ghostty": app = .ghostty
+            case "stable", "warp": app = .warp
+            default:
+                // p_comm is a short executable name. Avoid a localized substring
+                // search for each enabled terminal on every process-table scan.
+                if name.hasPrefix("ghostty-") { app = .ghostty }
+                else if name.hasPrefix("warp-") { app = .warp }
+                else if let match = name.withCString({ comm -> TerminalAppKind? in
+                    if strstr(comm, "iterm") != nil { return .iterm2 }
+                    if strstr(comm, "wezterm") != nil { return .wezterm }
+                    return nil
+                }) { app = match }
+                else { continue }
             }
+            if enabledTerminals.contains(app) { roots[p.pid] = app }
         }
         return roots
-    }
-
-    private static func matchesRootProcess(commLower: String, app: TerminalAppKind) -> Bool {
-        switch app {
-        case .iterm2:
-            return commLower.contains("iterm")
-        case .appleTerminal:
-            return commLower == "terminal"
-        case .ghostty:
-            return commLower == "ghostty" || commLower.hasPrefix("ghostty-")
-        case .wezterm:
-            return commLower.contains("wezterm")
-        case .kitty:
-            return commLower == "kitty"
-        case .warp:
-            return commLower == "stable" || commLower == "warp" || commLower.hasPrefix("warp-")
-        }
     }
 
     private static func ancestorTerminal(

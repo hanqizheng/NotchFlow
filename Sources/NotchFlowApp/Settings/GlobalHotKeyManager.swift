@@ -14,6 +14,7 @@ final class GlobalHotKeyManager {
         case switchTabPrev = 6
         case switchTabNext = 7
         case nextPending = 8
+        case returnToWork = 9
     }
 
     var onRegistrationResult: ((Action, String?) -> Void)?

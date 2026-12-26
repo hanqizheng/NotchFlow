@@ -252,7 +252,10 @@ public extension AgentAdapter {
     func isBackgroundWorker(pid: pid_t, homeDir: URL) -> Bool { false }
     func watchFingerprint(homeDir: URL) -> [String] { [] }
     func matchesProcessComm(_ commLower: String) -> Bool {
-        BrandKind.detect(fromCommand: commLower) == brand
+        if commLower.utf8.contains(where: { "/ \t=".utf8.contains($0) }) {
+            return BrandKind.detect(fromCommand: commLower) == brand
+        }
+        return BrandKind.detect(executable: commLower) == brand
     }
 }
 
@@ -282,7 +285,7 @@ public protocol NativeHookInstallable: Sendable {
     func uninstallIntegration(context: IntegrationInstallContext) throws -> String
 }
 
-/// Central registry of per-brand adapters. Brands without a dedicated adapter (e.g. `deepseek`, `node`, `go`, `rust`, `terminal`)
+/// Central registry of per-brand adapters. Brands without a dedicated adapter (e.g. `node`, `go`, `rust`, `terminal`)
 /// cleanly return `nil` and fall back to generic terminal discovery.
 public enum AgentAdapterRegistry {
     public static let allAdapters: [any AgentAdapter] = [
@@ -290,6 +293,7 @@ public enum AgentAdapterRegistry {
         AntigravityAdapter(),
         CodexAdapter(),
         GrokAdapter(),
+        DeepSeekAdapter(),
         ClaudeAdapter()
     ]
 
@@ -298,6 +302,7 @@ public enum AgentAdapterRegistry {
     }
 
     public static func hookInstaller(for target: IntegrationTarget) -> (any NativeHookInstallable)? {
+        if target == .grokDesktop { return GrokDesktopIntegration() }
         for adapter in allAdapters {
             if let installer = adapter as? any NativeHookInstallable,
                installer.integrationTarget == target {
@@ -311,8 +316,10 @@ public enum AgentAdapterRegistry {
     /// terminal processes, enabling zero-I/O short-circuiting for idle brands.
     public static func activeBrands(forProcessComms comms: some Sequence<String>) -> Set<BrandKind> {
         var result: Set<BrandKind> = []
+        var checked = Set<String>()
         for rawComm in comms {
             let low = rawComm.lowercased()
+            guard checked.insert(low).inserted else { continue }
             for adapter in allAdapters where !result.contains(adapter.brand) {
                 if adapter.matchesProcessComm(low) {
                     result.insert(adapter.brand)

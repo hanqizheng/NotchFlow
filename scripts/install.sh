@@ -5,7 +5,7 @@ set -euo pipefail
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/hanqizheng/NotchFlow/main/scripts/install.sh | bash
 # Optional env vars:
-#   NOTCHFLOW_VERSION=0.1.0   Pin a specific release tag (default: latest release)
+#   NOTCHFLOW_VERSION=0.6.0   Pin a signed release tag (default: latest release)
 #   NOTCHFLOW_NO_SETUP=1      Skip automatic CLI/hook setup (`notchflow setup`)
 #   NOTCHFLOW_NO_LAUNCH=1     Skip launching NotchFlow.app after install
 
@@ -19,17 +19,13 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 if [[ "$ARCH" != "arm64" ]]; then
-  echo "Warning: Prebuilt DMGs target Apple Silicon (arm64). Detected '$ARCH'; build from source instead:" >&2
+  echo "Warning: Prebuilt ZIPs target Apple Silicon (arm64). Detected '$ARCH'; build from source instead:" >&2
   echo "  git clone https://github.com/$REPO.git && cd NotchFlow && ./scripts/bundle-app.sh" >&2
   exit 1
 fi
 
 TMP_DIR="$(mktemp -d)"
-MOUNT_POINT="$TMP_DIR/mnt"
-mkdir -p "$MOUNT_POINT"
-
 STAGE=""
-MOUNTED=0
 COMMITTED=0
 cleanup() {
   if [[ -n "$STAGE" ]]; then
@@ -42,9 +38,6 @@ cleanup() {
     fi
     rm -rf "$STAGE"
   fi
-  if [[ "$MOUNTED" == 1 ]]; then
-    hdiutil detach "$MOUNT_POINT" -force >/dev/null 2>&1 || return 1
-  fi
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -52,43 +45,42 @@ trap 'exit 1' HUP INT TERM
 
 if [[ -n "${NOTCHFLOW_VERSION:-}" ]]; then
   TAG="v${NOTCHFLOW_VERSION#v}"
-  DMG_URL="https://github.com/$REPO/releases/download/$TAG/NotchFlow-${TAG#v}-arm64.dmg"
-  SHA_URL="${DMG_URL}.sha256"
 else
   echo "Resolving latest NotchFlow release..."
   RELEASE_JSON="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest")"
-  DMG_URL="$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(a["browser_download_url"] for a in d.get("assets",[]) if a["name"].endswith("-arm64.dmg")))' <<< "$RELEASE_JSON")"
-  SHA_URL="$(python3 -c 'import json,sys; assets=json.load(sys.stdin)["assets"]; print(next((a["browser_download_url"] for a in assets if a["name"] == sys.argv[1]+".sha256"), ""))' "${DMG_URL##*/}" <<< "$RELEASE_JSON")"
+  TAG="$(plutil -extract tag_name raw -o - - <<< "$RELEASE_JSON")"
 fi
 
-if [[ -z "$SHA_URL" ]]; then
-  echo "Error: missing SHA-256 file for ${DMG_URL##*/}" >&2
+if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "Error: invalid release tag." >&2
   exit 1
 fi
+ZIP_URL="https://github.com/$REPO/releases/download/$TAG/NotchFlow-${TAG#v}-arm64.zip"
+SHA_URL="${ZIP_URL}.sha256"
 EXPECTED_SHA="$(curl -fsSL "$SHA_URL" | awk '{print tolower($1)}')"
 if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]; then
   echo "Error: invalid SHA-256 file." >&2
   exit 1
 fi
 
-DMG_FILE="$TMP_DIR/NotchFlow.dmg"
-echo "Downloading $DMG_URL ..."
-curl -fL --progress-bar "$DMG_URL" -o "$DMG_FILE"
-ACTUAL_SHA="$(shasum -a 256 "$DMG_FILE" | awk '{print $1}')"
+ZIP_FILE="$TMP_DIR/NotchFlow.zip"
+echo "Downloading $ZIP_URL ..."
+curl -fL --progress-bar "$ZIP_URL" -o "$ZIP_FILE"
+ACTUAL_SHA="$(shasum -a 256 "$ZIP_FILE" | awk '{print $1}')"
 if [[ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]]; then
   echo "Error: SHA-256 mismatch! Expected $EXPECTED_SHA, got $ACTUAL_SHA" >&2
   exit 1
 fi
 echo "✓ Verified SHA-256 ($ACTUAL_SHA)"
 
-echo "Mounting installer image..."
-hdiutil attach "$DMG_FILE" -mountpoint "$MOUNT_POINT" -nobrowse -quiet -readonly
-MOUNTED=1
+echo "Extracting NotchFlow.app..."
+ditto -x -k "$ZIP_FILE" "$TMP_DIR/unpacked"
+[[ -d "$TMP_DIR/unpacked/NotchFlow.app" && ! -L "$TMP_DIR/unpacked/NotchFlow.app" ]] || exit 1
 
 # Stage on the destination volume so replacement and recovery use renames.
 STAGE="$(mktemp -d "$(dirname "$APP_DST")/.notchflow.XXXXXXXX")"
 CANDIDATE="$STAGE/NotchFlow.app"
-ditto "$MOUNT_POINT/NotchFlow.app" "$CANDIDATE"
+ditto "$TMP_DIR/unpacked/NotchFlow.app" "$CANDIDATE"
 for binary in NotchFlowApp notchflow; do
   executable="$CANDIDATE/Contents/MacOS/$binary"
   if [[ ! -f "$executable" || ! -x "$executable" || -L "$executable" ]]; then
@@ -96,8 +88,16 @@ for binary in NotchFlowApp notchflow; do
     exit 1
   fi
 done
-codesign --verify --deep --strict "$CANDIDATE"
-xattr -cr "$CANDIDATE" 2>/dev/null || true
+# Check the public signing team as well as the release checksum before
+# replacing the app or running the embedded setup tool.
+DEVELOPER_ID='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "4LCUBLV68G"'
+codesign --verify --deep --strict -R="$DEVELOPER_ID and identifier \"com.notchflow.app\"" "$CANDIDATE"
+codesign --verify --strict -R="$DEVELOPER_ID and identifier \"com.notchflow.app.cli\"" "$CANDIDATE/Contents/MacOS/notchflow"
+if [[ "$(plutil -extract CFBundleShortVersionString raw "$CANDIDATE/Contents/Info.plist")" != "${TAG#v}" ]]; then
+  echo "Error: app version does not match $TAG." >&2
+  exit 1
+fi
+spctl --assess --type execute --verbose=2 "$CANDIDATE"
 
 if pgrep -x NotchFlowApp >/dev/null 2>&1; then
   pkill -x NotchFlowApp || true

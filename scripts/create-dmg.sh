@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Local Finder layout preview only. Use release.sh for notarized GitHub builds.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -116,11 +117,12 @@ hdiutil detach "$MOUNT_DIR" >/dev/null
 echo "Compressing final UDZO DMG..."
 hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -o "$STAGE/$DMG_NAME" >/dev/null
 
-# Generate SHA256 checksum for GitHub Release verification (using basename so `shasum -a 256 -c` works anywhere)
+# Use the basename so `shasum -a 256 -c` works anywhere.
 (cd "$STAGE" && shasum -a 256 "$DMG_NAME" > "$DMG_NAME.sha256")
 publish_pair "$DMG_NAME" "$DMG_NAME.sha256"
 
 echo ""
 echo "Created DMG: $FINAL_DMG"
+echo "Local preview only. Use scripts/release.sh for public distribution."
 echo "Checksum:    $FINAL_DMG.sha256"
 cat "$FINAL_DMG.sha256"

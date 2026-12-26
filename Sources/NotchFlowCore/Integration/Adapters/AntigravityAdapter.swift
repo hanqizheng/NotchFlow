@@ -378,10 +378,10 @@ extension AntigravityAdapter: NativeHookInstallable {
         let fm = FileManager.default
         let cliDir = context.homeDir.appendingPathComponent(".gemini/antigravity-cli").path
         let appDir = context.homeDir.appendingPathComponent(".gemini/antigravity").path
+        let ideDir = context.homeDir.appendingPathComponent(".gemini/antigravity-ide").path
         let exe = IntegrationManager.findExecutable(names: ["agy", "antigravity"], homeDir: context.homeDir)
-        let detectedPath = exe
-            ?? (fm.fileExists(atPath: cliDir) ? cliDir : nil)
-            ?? (fm.fileExists(atPath: appDir) ? appDir : nil)
+        let paths = [cliDir, appDir, ideDir] + HostAppKind.antigravityApp.appPaths + HostAppKind.antigravityIDE.appPaths
+        let detectedPath = exe ?? paths.first { fm.fileExists(atPath: $0) }
         let path = hookConfigPath(in: context.homeDir)
 
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),

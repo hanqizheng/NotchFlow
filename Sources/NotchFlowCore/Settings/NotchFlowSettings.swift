@@ -155,6 +155,10 @@ public struct ShortcutBinding: Codable, Equatable, Sendable {
         displayLabel: "⌥⇧J"
     )
 
+    public static let defaultReturnToWork = ShortcutBinding(
+        keyCode: 11, carbonModifiers: 2048 | 512, displayLabel: "⌥⇧B"
+    )
+
     public static let defaultNextPending = ShortcutBinding(
         keyCode: 40, carbonModifiers: 2048 | 512, displayLabel: "⌥⇧K"
     )
@@ -190,6 +194,7 @@ public struct NotchFlowSettings: Codable, Equatable, Sendable {
     public var toggleShortcut: ShortcutBinding
     public var expandShortcut: ShortcutBinding
     public var attention = AttentionPreferences()
+    public var returnShortcut: ShortcutBinding = .defaultReturnToWork
     public var nextPendingShortcut: ShortcutBinding = .defaultNextPending
     public var jumpShortcut: ShortcutBinding
     public var switchWindowPrevShortcut: ShortcutBinding
@@ -310,7 +315,7 @@ public struct NotchFlowSettings: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case attention, nextPendingShortcut
+        case attention, nextPendingShortcut, returnShortcut
         case language, islandEnabled, toggleShortcut, expandShortcut, jumpShortcut
         case switchWindowPrevShortcut, switchWindowNextShortcut, switchTabPrevShortcut, switchTabNextShortcut
         case retainCompletedWorkflows, defaultAutoDismissSeconds, autoFocusRunningWorkflow
@@ -326,7 +331,13 @@ public struct NotchFlowSettings: Codable, Equatable, Sendable {
         self.islandEnabled = try c.decodeIfPresent(Bool.self, forKey: .islandEnabled) ?? true
         self.toggleShortcut = try c.decodeIfPresent(ShortcutBinding.self, forKey: .toggleShortcut) ?? .defaultToggleIsland
         self.expandShortcut = try c.decodeIfPresent(ShortcutBinding.self, forKey: .expandShortcut) ?? .defaultToggleExpand
-        self.attention = try c.decodeIfPresent(AttentionPreferences.self, forKey: .attention) ?? AttentionPreferences()
+        if let saved = try c.decodeIfPresent(AttentionPreferences.self, forKey: .attention) {
+            self.attention = saved
+        } else {
+            // A settings file predating previews never opted in to project names.
+            self.attention.privacy = .minimal
+        }
+        self.returnShortcut = try c.decodeIfPresent(ShortcutBinding.self, forKey: .returnShortcut) ?? .defaultReturnToWork
         self.nextPendingShortcut = try c.decodeIfPresent(ShortcutBinding.self, forKey: .nextPendingShortcut) ?? .defaultNextPending
         self.jumpShortcut = try c.decodeIfPresent(ShortcutBinding.self, forKey: .jumpShortcut) ?? .defaultJumpToTerminal
         self.switchWindowPrevShortcut = try c.decodeIfPresent(ShortcutBinding.self, forKey: .switchWindowPrevShortcut) ?? .defaultSwitchWindowPrev

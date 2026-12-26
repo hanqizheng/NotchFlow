@@ -4,6 +4,8 @@ import Foundation
 public enum IntegrationTarget: String, CaseIterable, Sendable {
     case iterm2Zsh = "iterm2-zsh"
     case grok = "grok"
+    case grokDesktop = "grok-desktop"
+    case deepseek
     case claude = "claude"
     case pi = "pi"
     case antigravity = "antigravity"
@@ -16,11 +18,13 @@ public enum IntegrationTarget: String, CaseIterable, Sendable {
     public var displayName: String {
         switch self {
         case .iterm2Zsh: return "Zsh Shell Hook (iTerm2 / Terminal / Ghostty / WezTerm / Kitty / Warp)"
+        case .grokDesktop: return "Grok Build / Cursor (Agents Window)"
+        case .deepseek: return "DeepSeek Harness (Plugin)"
         case .grok: return "Grok Build CLI (Native Hook)"
         case .claude: return "Claude Code (Native Hook)"
         case .pi: return "Pi Agent (Native Extension)"
-        case .antigravity: return "Antigravity CLI (Native Hook)"
-        case .codex: return "Codex CLI (Native Hook)"
+        case .antigravity: return "Antigravity CLI / App / IDE (Native Hook)"
+        case .codex: return "Codex / ChatGPT Work (Native Hook)"
         }
     }
 }
@@ -33,6 +37,15 @@ public struct IntegrationStatusItem: Sendable, Equatable {
     public let installed: Bool
     public let detail: String
     public let detectedPath: String?
+    private var receipts: [HookReceipt] = []
+
+    public func receiptSummary(chinese: Bool) -> String { HookReceipt.summary(receipts, chinese: chinese) }
+
+    fileprivate func withReceipts(_ rows: [HookReceipt]) -> Self {
+        var item = self
+        item.receipts = rows.filter { $0.target == target }
+        return item
+    }
 
     public init(
         target: IntegrationTarget,
@@ -46,6 +59,7 @@ public struct IntegrationStatusItem: Sendable, Equatable {
         self.installed = installed
         self.detail = detail
         self.detectedPath = detectedPath
+
     }
 }
 
@@ -97,12 +111,13 @@ public enum IntegrationManager {
 
     public static func statusAll() -> [IntegrationStatusItem] {
         let ctx = defaultInstallContext
+        let receipts = HookReceipt.read()
         return IntegrationTarget.allCases.map { target in
             if target == .iterm2Zsh {
                 return checkITerm2Zsh()
             }
             if let installer = AgentAdapterRegistry.hookInstaller(for: target) {
-                return installer.checkIntegration(context: ctx)
+                return installer.checkIntegration(context: ctx).withReceipts(receipts)
             }
             return IntegrationStatusItem(
                 target: target,
@@ -120,11 +135,18 @@ public enum IntegrationManager {
         try ensureCLISymlink(targetBinaryPath: cliBinaryPath)
         let context = defaultInstallContext
         var newlyConnected: [IntegrationTarget] = []
+        var firstError: Error?
         for item in statusAll() where item.target.isNativeHook && item.detected && !item.installed {
-            if try installNative(item.target, context: context, automatic: true) != nil {
-                newlyConnected.append(item.target)
+            do {
+                if try installNative(item.target, context: context, automatic: true) != nil {
+                    newlyConnected.append(item.target)
+                }
+            } catch {
+                // A malformed config in one host must not prevent other hosts from connecting.
+                firstError = firstError ?? error
             }
         }
+        if let firstError { throw firstError }
         return newlyConnected
     }
 

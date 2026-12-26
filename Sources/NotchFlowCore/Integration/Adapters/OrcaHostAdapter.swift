@@ -360,7 +360,7 @@ public enum OrcaSessionDiscovery {
                 pid: livePid,
                 brand: record.brand,
                 title: displayTitle,
-                subtitle: (dirName != nil && dirName != displayTitle) ? dirName : nil,
+                subtitle: dirName,
                 currentAction: actionText,
                 currentDetail: detailText,
                 recentActivities: activities,

@@ -46,10 +46,16 @@ final class WorkflowStoreTests: XCTestCase {
         XCTAssertEqual(store.presentationState, .expanded)
         XCTAssertEqual(store.selectedWorkflowId, "a")
         store.select(workflowId: "b")
-        store.collapse()
         XCTAssertEqual(store.primaryWorkflow?.id, "b")
         XCTAssertNil(store.jumpTarget, "An unfocusable selection must never jump to another host")
+        store.collapse()
+        XCTAssertEqual(store.primaryWorkflow?.id, "a")
+        XCTAssertEqual(store.jumpTarget?.id, store.compactRows.first?.id)
         store.toggleExpanded()
-        XCTAssertEqual(store.selectedWorkflowId, "b")
+        XCTAssertEqual(store.selectedWorkflowId, "a")
+        store.collapse()
+        _ = store.handle(.activity(workflowId: "a", entryId: nil, action: "Approved", detail: nil, status: .succeeded))
+        XCTAssertEqual(store.primaryWorkflow?.id, "b")
+        XCTAssertNil(store.jumpTarget)
     }
 }
