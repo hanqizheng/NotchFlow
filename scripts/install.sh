@@ -47,8 +47,9 @@ if [[ -n "${NOTCHFLOW_VERSION:-}" ]]; then
   TAG="v${NOTCHFLOW_VERSION#v}"
 else
   echo "Resolving latest NotchFlow release..."
-  RELEASE_JSON="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest")"
-  TAG="$(plutil -extract tag_name raw -o - - <<< "$RELEASE_JSON")"
+  # Use GitHub's public redirect, which doesn't consume the shared API quota.
+  LATEST_URL="$(curl -fsSIL -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")"
+  TAG="${LATEST_URL##*/}"
 fi
 
 if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then

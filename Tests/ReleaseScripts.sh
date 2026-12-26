@@ -35,9 +35,14 @@ case "$(basename "$0")" in
     name="NotchFlow-$version-arm64.zip"
     url="https://github.com/hanqizheng/NotchFlow/releases/download/v$version/$name"
     case "$*" in
-      *latest*)
+      *"https://github.com/hanqizheng/NotchFlow/releases/latest")
+        [[ "$*" == *'%{url_effective}'* ]]
         record latest
-        echo '{"tag_name":"v0.6.0"}'
+        if [[ "$FAIL" == redirect ]]; then
+          echo 'https://github.com/hanqizheng/NotchFlow/releases'
+        else
+          echo 'https://github.com/hanqizheng/NotchFlow/releases/tag/v0.6.0'
+        fi
         ;;
       *"$url.sha256")
         record checksum
@@ -163,7 +168,7 @@ for tool in uname pgrep pkill open curl hdiutil ditto mv codesign spctl swift xc
   xcodebuild syspolicy_check shasum osascript sync sleep SetFile; do
   ln -s mock "$tmp/bin/$tool"
 done
-for failure in missing malformed mismatch extract symlink copy incomplete version signature cli-signature gatekeeper swap setup; do
+for failure in redirect missing malformed mismatch extract symlink copy incomplete version signature cli-signature gatekeeper swap setup; do
   : > "$tmp/actions"
   if FAIL="$failure" bash "$tmp/install.sh" > "$tmp/log" 2>&1; then
     echo "Installer ignored $failure" >&2
@@ -171,6 +176,7 @@ for failure in missing malformed mismatch extract symlink copy incomplete versio
   fi
   [[ -f "$tmp/NotchFlow.app/old" ]]
   case "$failure" in
+    redirect) [[ "$(xargs < "$tmp/actions")" == 'latest' ]] ;;
     missing|malformed) [[ "$(xargs < "$tmp/actions")" == 'latest checksum' ]] ;;
     mismatch) [[ "$(xargs < "$tmp/actions")" == 'latest checksum download' ]] ;;
     extract|symlink) [[ "$(xargs < "$tmp/actions")" == 'latest checksum download extract' ]] ;;
