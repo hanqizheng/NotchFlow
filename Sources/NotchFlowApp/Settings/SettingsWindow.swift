@@ -266,6 +266,7 @@ struct SettingsRootView: View {
 
     private func sidebarRow(_ section: SettingsSection) -> some View {
         let isSelected = settingsStore.selectedSection == section
+        let outline = RoundedRectangle(cornerRadius: 8, style: .continuous)
         return Button {
             searchTarget = nil
             settingsStore.selectedSection = section
@@ -302,11 +303,8 @@ struct SettingsRootView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isSelected ? Color.white.opacity(0.12) : Color.clear)
-            )
-            .contentShape(Rectangle())
+            .background(isSelected ? Color.white.opacity(0.12) : Color.clear, in: outline)
+            .contentShape(outline)
         }
         .buttonStyle(.plain)
     }

@@ -45,10 +45,7 @@ struct IntegrationSettingsView: View {
                 }
             }
             .padding(15)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.white.opacity(0.055))
-            )
+            .settingsCardSurface(opacity: 0.055)
 
             if integrations.isBusy {
                 Text(lang == .zhHans ? "正在检查本机接入…" : "Checking local integrations…")

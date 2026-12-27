@@ -59,6 +59,17 @@ struct SettingsSectionLabel: View {
     }
 }
 
+extension View {
+    func settingsCardSurface(opacity: Double = 0.045) -> some View {
+        let outline = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        // Clip the entire stack once so full-width row highlights meet at straight seams.
+        return self
+            .background { Color.white.opacity(opacity) }
+            .clipShape(outline)
+            .contentShape(.interaction, outline)
+    }
+}
+
 struct SettingsCardGroup<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
@@ -66,10 +77,7 @@ struct SettingsCardGroup<Content: View>: View {
         VStack(spacing: 0) {
             content()
         }
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.white.opacity(0.045))
-        )
+        .settingsCardSurface()
     }
 }
 
@@ -102,6 +110,7 @@ struct SelectableOptionRow: View {
                             .frame(width: 9, height: 9)
                     }
                 }
+                .frame(width: 24)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
@@ -117,7 +126,9 @@ struct SelectableOptionRow: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .background(selected ? Color.white.opacity(0.04) : Color.clear)
+            .background {
+                if selected { Color.white.opacity(0.04) }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

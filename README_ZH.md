@@ -12,6 +12,7 @@
 <img src="assets/readme/requests-zh.gif" width="800" alt="Codex 请求执行命令，Claude Code 等待回答。收起预览后两条待办都保留，随着两个任务恢复运行，待办数量从两条减到零。" />
 
 *在 macOS 上录制，使用示例任务和模拟菜单栏。*<br>
+[v0.7.1](https://github.com/hanqizheng/NotchFlow/releases/tag/v0.7.1) 修复了设置中选中行的底色溢出卡片圆角的问题，并将选项标题与分隔线左对齐。<br>
 [查看 v0.7.0 更新内容](https://github.com/hanqizheng/NotchFlow/releases/tag/v0.7.0)
 
 </div>
@@ -31,9 +32,9 @@ curl -fsSL https://raw.githubusercontent.com/hanqizheng/NotchFlow/main/scripts/i
 <details>
 <summary>手动下载、仅安装不接入和常见问题</summary>
 
-- **手动安装** — 在 [Releases](https://github.com/hanqizheng/NotchFlow/releases) 下载 `NotchFlow-0.7.0-arm64.zip` 或更新版本的 ZIP。解压后，把应用拖入「应用程序」再打开。应用已使用 Developer ID 签名并通过 Apple 公证。若 macOS 无法验证应用，请先停止安装并核对下载来源。
+- **手动安装** — 下载 [NotchFlow-0.7.1-arm64.zip](https://github.com/hanqizheng/NotchFlow/releases/download/v0.7.1/NotchFlow-0.7.1-arm64.zip)，或在 [Releases](https://github.com/hanqizheng/NotchFlow/releases) 获取更新版本的 ZIP。解压后，把应用拖入「应用程序」再打开。应用已使用 Developer ID 签名并通过 Apple 公证。若 macOS 无法验证应用，请先停止安装并核对下载来源。
 - **仅安装，暂不接入** — 把上面的 `| bash` 换成 `| NOTCHFLOW_NO_SETUP=1 NOTCHFLOW_NO_LAUNCH=1 bash`。启动前可以用 `/Applications/NotchFlow.app/Contents/MacOS/notchflow doctor` 查看配置。此时提示应用未运行或 CLI 链接尚未创建属于正常情况。全新安装后首次启动，默认会自动接入检测到的原生 Hook。
-- **指定版本** — 用 `| NOTCHFLOW_VERSION=0.7.0 bash` 安装指定的签名版本。替换前，安装脚本会校验 ZIP 的 SHA-256、应用和 CLI 签名、版本及 Gatekeeper 检查结果。升级时若替换或接入失败，脚本会恢复原应用。
+- **指定版本** — 用 `| NOTCHFLOW_VERSION=0.7.1 bash` 安装指定的签名版本。替换前，安装脚本会校验 ZIP 的 SHA-256、应用和 CLI 签名、版本及 Gatekeeper 检查结果。升级时若替换或接入失败，脚本会恢复原应用。
 - **遇到配置冲突** — 保留 `~/.local/bin/notchflow` 原有的文件或链接，按提示检查冲突项。解决后重新运行安装脚本。首次安装也可以执行 `/Applications/NotchFlow.app/Contents/MacOS/notchflow setup` 继续接入。
 - **让 AI 助手安装** — 请助手按 [llms.txt](llms.txt) 操作，并用 `notchflow doctor` 验证。
 

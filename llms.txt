@@ -2,6 +2,8 @@
 
 > NotchFlow tracks local AI coding agents on the MacBook notch. It surfaces pending approvals, questions and confirmations and can return you to the relevant app or terminal tab. Native hooks work without any Workflow configuration.
 
+[v0.7.1](https://github.com/hanqizheng/NotchFlow/releases/tag/v0.7.1) is a Settings patch. Selection highlights stay inside rounded cards, and option labels align with dividers in **Sources & Sync**.
+
 ## Requirements
 - macOS 14.0+ (Apple Silicon `arm64` for the release ZIP). Source builds require Xcode 16+ and Swift 6.
 
@@ -42,11 +44,11 @@ Run this command to download the latest release ZIP, install `/Applications/Notc
 curl -fsSL https://raw.githubusercontent.com/hanqizheng/NotchFlow/main/scripts/install.sh | bash
 ```
 
-To pin a signed release, replace `| bash` above with `| NOTCHFLOW_VERSION=0.7.0 bash`, substituting the requested version.
+To pin a signed release, replace `| bash` above with `| NOTCHFLOW_VERSION=0.7.1 bash`, substituting the requested version.
 
 The installer checks the ZIP against its matching `.zip.sha256` file, verifies the Developer ID signatures of the app and CLI, and requires macOS Gatekeeper to accept the app before replacement. If replacement or setup fails during an upgrade, the installer restores the previous app. Resolve any configuration conflict before retrying.
 
-For manual installation, download `NotchFlow-0.7.0-arm64.zip` or the corresponding ZIP for a later version under Assets on [GitHub Releases](https://github.com/hanqizheng/NotchFlow/releases). Double-click it in Finder to extract NotchFlow.app, drag the app into Applications, then open it from there. The app carries a Developer ID signature and a stapled Apple notarization ticket. DMGs from v0.2.0 and earlier lack Developer ID signing and Apple notarization.
+For manual installation, download [NotchFlow-0.7.1-arm64.zip](https://github.com/hanqizheng/NotchFlow/releases/download/v0.7.1/NotchFlow-0.7.1-arm64.zip) or the corresponding ZIP for a later version under Assets on [GitHub Releases](https://github.com/hanqizheng/NotchFlow/releases). Double-click it in Finder to extract NotchFlow.app, drag the app into Applications, then open it from there. The app carries a Developer ID signature and a stapled Apple notarization ticket. DMGs from v0.2.0 and earlier lack Developer ID signing and Apple notarization.
 
 Leave the [first-launch confirmation](https://support.apple.com/en-us/102445) to the user. If verification fails or macOS cannot verify the developer or check for malware, stop and report the version and error. Do not clear quarantine or bypass Gatekeeper.
 
@@ -69,7 +71,7 @@ Check the following entries in the output.
 - `[ON]` for each configured hook (`grok`, `grok-desktop`, `claude`, `pi`, `antigravity`, `codex`, `iterm2-zsh`)
 - `BUNDLE READY` for the prepared DeepSeek plugin. Confirm the selected profile has loaded the plugin by checking the last event after a local turn.
 
-In v0.7.0, opening **Settings → Agents & Hooks** or choosing **Rescan** checks status only. **Scan & Connect** updates supported agent and terminal configurations. Some hosts require approval before events arrive. Start a local turn and check the last event with `notchflow doctor`.
+Since v0.7.0, opening **Settings → Agents & Hooks** or choosing **Rescan** checks status only. **Scan & Connect** updates supported agent and terminal configurations. Some hosts require approval before events arrive. Start a local turn and check the last event with `notchflow doctor`.
 
 If the app cannot start its local connection or read or save settings, it pauses changes to integrations. In Settings, use **Retry connection**, **Reload** or **Retry save** as appropriate. **Back up and repair** preserves a damaged settings file before recovering readable values.
 

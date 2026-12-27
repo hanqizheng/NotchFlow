@@ -30,7 +30,7 @@ case "$(basename "$0")" in
   pgrep) exit 1 ;;
   pkill|open) exit 88 ;;
   curl)
-    version="${NOTCHFLOW_VERSION:-0.7.0}"
+    version="${NOTCHFLOW_VERSION:-0.7.1}"
     version="${version#v}"
     name="NotchFlow-$version-arm64.zip"
     url="https://github.com/hanqizheng/NotchFlow/releases/download/v$version/$name"
@@ -41,7 +41,7 @@ case "$(basename "$0")" in
         if [[ "$FAIL" == redirect ]]; then
           echo 'https://github.com/hanqizheng/NotchFlow/releases'
         else
-          echo 'https://github.com/hanqizheng/NotchFlow/releases/tag/v0.7.0'
+          echo 'https://github.com/hanqizheng/NotchFlow/releases/tag/v0.7.1'
         fi
         ;;
       *"$url.sha256")
@@ -90,7 +90,7 @@ case "$(basename "$0")" in
         exit 0
       fi
       mkdir -p "$app/Contents/MacOS"
-      version="${NOTCHFLOW_VERSION:-0.7.0}"
+      version="${NOTCHFLOW_VERSION:-0.7.1}"
       if [[ "$FAIL" == version ]]; then version=0.2.0; fi
       plutil -create xml1 "$app/Contents/Info.plist"
       plutil -insert CFBundleShortVersionString -string "${version#v}" "$app/Contents/Info.plist"
@@ -189,9 +189,9 @@ FAIL=none bash "$tmp/install.sh" > "$tmp/log"
 [[ -x "$tmp/NotchFlow.app/Contents/MacOS/notchflow" && ! -e "$tmp/NotchFlow.app/old" ]]
 [[ "$(xargs < "$tmp/actions")" == 'latest checksum download extract copy verify-app verify-cli gatekeeper setup' ]]
 : > "$tmp/actions"
-FAIL=none NOTCHFLOW_VERSION=v0.7.1 bash "$tmp/install.sh" > "$tmp/log"
+FAIL=none NOTCHFLOW_VERSION=v0.7.0 bash "$tmp/install.sh" > "$tmp/log"
 [[ "$(xargs < "$tmp/actions")" == 'checksum download extract copy verify-app verify-cli gatekeeper setup' ]]
-[[ "$(plutil -extract CFBundleShortVersionString raw "$tmp/NotchFlow.app/Contents/Info.plist")" == 0.7.1 ]]
+[[ "$(plutil -extract CFBundleShortVersionString raw "$tmp/NotchFlow.app/Contents/Info.plist")" == 0.7.0 ]]
 for failure in signature cli-signature swap second; do
   if FAIL="$failure" bash "$tmp/scripts/bundle-app.sh" > "$tmp/log" 2>&1; then
     echo "Packaging ignored $failure" >&2
@@ -204,12 +204,12 @@ FAIL=none bash "$tmp/scripts/bundle-app.sh" > "$tmp/log"
 [[ "$(xargs < "$tmp/actions")" == 'strip sign-cli sign-app verify-cli verify-app' ]]
 [[ "$(cat "$tmp/dist/notchflow")" == new && ! -e "$tmp/dist/NotchFlow.app/old" ]]
 plist="$tmp/dist/NotchFlow.app/Contents/Info.plist"
-[[ "$(plutil -extract CFBundleShortVersionString raw "$plist")" == 0.7.0 ]]
+[[ "$(plutil -extract CFBundleShortVersionString raw "$plist")" == 0.7.1 ]]
 
 # Export must assess the copy inside the actual ZIP before replacing either file.
 archive="$tmp/NotchFlow.xcarchive"
 mkdir -p "$archive/Submissions"
-zip=NotchFlow-0.7.0-arm64.zip
+zip=NotchFlow-0.7.1-arm64.zip
 echo previous > "$tmp/dist/$zip"
 echo previous-sha > "$tmp/dist/$zip.sha256"
 for failure in signature cli-signature ticket gatekeeper policy; do

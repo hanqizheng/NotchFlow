@@ -12,6 +12,7 @@ Jump to the request, answer in the original app, then get back to work.
 <img src="assets/readme/requests-en.gif" width="800" alt="Codex asks to run a command and Claude Code asks a question. Both requests stay pending after the preview closes, then clear individually as each agent resumes." />
 
 *Recorded on macOS with sample tasks and a simulated menu bar.*<br>
+[v0.7.1](https://github.com/hanqizheng/NotchFlow/releases/tag/v0.7.1) keeps selection highlights inside rounded Settings cards and aligns option labels with dividers.<br>
 [What's new in v0.7.0](https://github.com/hanqizheng/NotchFlow/releases/tag/v0.7.0)
 
 </div>
@@ -31,9 +32,9 @@ The installer puts `NotchFlow.app` in `/Applications`, links `~/.local/bin/notch
 <details>
 <summary>Manual download, installation without setup, and troubleshooting</summary>
 
-- **Finder** — Download `NotchFlow-0.7.0-arm64.zip` from [Releases](https://github.com/hanqizheng/NotchFlow/releases) or the ZIP for a newer version. Extract it, drag the app into Applications and open it. The app is Developer ID signed and notarized. If Gatekeeper cannot verify it, stop and check the download.
+- **Finder** — Download [NotchFlow-0.7.1-arm64.zip](https://github.com/hanqizheng/NotchFlow/releases/download/v0.7.1/NotchFlow-0.7.1-arm64.zip) or get a newer ZIP from [Releases](https://github.com/hanqizheng/NotchFlow/releases). Extract it, drag the app into Applications and open it. The app is Developer ID signed and notarized. If Gatekeeper cannot verify it, stop and check the download.
 - **Install without connecting** — Replace `| bash` above with `| NOTCHFLOW_NO_SETUP=1 NOTCHFLOW_NO_LAUNCH=1 bash`. Before launch, inspect the configuration with `/Applications/NotchFlow.app/Contents/MacOS/notchflow doctor`. Expect warnings about the closed app and any missing CLI link. On a fresh install, the first launch automatically connects detected native hooks.
-- **Pin a version** — Use `| NOTCHFLOW_VERSION=0.7.0 bash` for a specific signed release. The installer checks the ZIP's SHA-256, app and CLI signatures, version and Gatekeeper assessment before replacement. If replacement or setup fails during an upgrade, it restores the previous app.
+- **Pin a version** — Use `| NOTCHFLOW_VERSION=0.7.1 bash` for a specific signed release. The installer checks the ZIP's SHA-256, app and CLI signatures, version and Gatekeeper assessment before replacement. If replacement or setup fails during an upgrade, it restores the previous app.
 - **Resolve a conflict** — Keep any unrelated file or link at `~/.local/bin/notchflow` and inspect the reported configuration conflict. Once resolved, rerun the installer or, on a fresh install, `/Applications/NotchFlow.app/Contents/MacOS/notchflow setup`.
 - **Install with an agent** — Ask it to follow [llms.txt](llms.txt) and run `notchflow doctor` to verify the connection.
 
