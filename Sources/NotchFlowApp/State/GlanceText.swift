@@ -1,6 +1,18 @@
 import Foundation
 import NotchFlowCore
 
+private enum GlanceFilter {
+    static let command = try! NSRegularExpression(pattern: #"(?i)^(?:sudo|bash|sh|zsh|echo|curl|npm|pnpm|git|swift|python3?|rm)\s"#)
+    static let project = try! NSRegularExpression(pattern: #"^[\p{L}\p{N}_.-][\p{L}\p{N}_. -]*$"#)
+    static let sensitive = try! NSRegularExpression(pattern: #"(?i)(?:ttys\d+|bearer\s|(?:password|token|secret|api[_-]?key)\s*[:= ]|sk-|gh[pousr]_|github_pat_|[a-z0-9_-]{32,})"#)
+}
+
+private extension NSRegularExpression {
+    func matches(_ text: String) -> Bool {
+        firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
+}
+
 extension WorkflowState {
     var sourceName: String? { terminalApp?.displayName ?? hostApp?.displayName }
 
@@ -10,15 +22,13 @@ extension WorkflowState {
         let name = raw.hasPrefix("/") || raw.hasPrefix("~/") ? (raw as NSString).lastPathComponent : raw
         guard !name.isEmpty, name.count <= 64, ![".", "..", "~", NSUserName(), brand?.displayName].contains(name),
               !name.lowercased().hasPrefix("ttys"), !name.contains(" -"),
-              name.range(of: #"(?i)^(?:sudo|bash|sh|zsh|echo|curl|npm|pnpm|git|swift|python3?|rm)\s"#, options: .regularExpression) == nil,
-              name.range(of: #"^[\p{L}\p{N}_.-][\p{L}\p{N}_. -]*$"#, options: .regularExpression) != nil,
+              !GlanceFilter.command.matches(name), GlanceFilter.project.matches(name),
               !Self.sensitive(name) else { return nil }
         return name
     }
 
     private static func sensitive(_ text: String) -> Bool {
-        text.range(of: #"(?i)(?:ttys\d+|bearer\s|(?:password|token|secret|api[_-]?key)\s*[:= ]|sk-|gh[pousr]_|github_pat_|[a-z0-9_-]{32,})"#,
-                   options: .regularExpression) != nil
+        GlanceFilter.sensitive.matches(text)
     }
 
     func excerpt(_ raw: String?) -> String? {
@@ -31,15 +41,16 @@ extension WorkflowState {
 
     var attentionTitle: String { projectName ?? excerpt(tabDisplayTitle) ?? "" }
 
-    func glanceIdentity(_ privacy: IslandPrivacy) -> String {
-        if privacy == .detailed, !attentionTitle.isEmpty {
-            if let projectName, let session = excerpt(tabDisplayTitle), session != projectName {
-                return "\(projectName) · \(session.prefix(24))"
+    func glanceIdentity(_ privacy: IslandPrivacy, language: AppLanguage = .en) -> String {
+        if privacy == .detailed {
+            let project = projectName, session = excerpt(tabDisplayTitle)
+            if let project, let session, session != project {
+                return "\(project) · \(session.prefix(24))"
             }
-            return attentionTitle
+            if let name = project ?? session { return name }
         }
         if privacy == .standard, let projectName { return projectName }
-        return sourceName ?? (brand == nil ? "Task" : "")
+        return sourceName ?? (brand == nil ? (language == .zhHans ? "任务" : "Task") : "")
     }
 
     /// Match known tools and command prefixes only. Never copy untrusted text into a category.
@@ -71,20 +82,20 @@ extension WorkOverview.Row {
         if let until = event?.snoozedUntil {
             return (zh ? "稍后提醒 " : "Snoozed until ") + until.formatted(date: .omitted, time: .shortened)
         }
-        guard privacy != .minimal else { return "" }
+        guard privacy != .minimal else { return progress == nil ? stepPosition ?? "" : "" }
         let host = item.sourceName
         var parts = [String]()
         let failed = item.subagents.filter { $0.status == .failed }.count
         let running = item.activeSubagents.count
         if item.status == .running && (failed > 0 || running > 0) {
-            if failed > 0 { parts.append(zh ? "\(failed) 个子任务失败" : "\(failed) subtasks failed") }
-            if running > 0 { parts.append(zh ? "\(running) 个子任务运行中" : "\(running) subtasks running") }
-        } else if progress != nil {
-            let step = item.steps.first { $0.status == .waitingForInput } ?? item.currentStep
-            if let index = item.steps.firstIndex(where: { $0.id == step?.id }) {
-                parts.append("\(index + 1)/\(item.steps.count)")
+            if failed > 0 { parts.append(zh ? "\(failed) 个子任务失败" : (failed == 1 ? "1 subtask failed" : "\(failed) subtasks failed")) }
+            if running > 0 { parts.append(zh ? "\(running) 个子任务运行中" : (running == 1 ? "1 subtask running" : "\(running) subtasks running")) }
+        } else if let index = stepIndex {
+            let step = item.steps[index]
+            parts.append("\(index + 1)/\(item.steps.count)")
+            if privacy == .detailed, let title = item.excerpt(step.status == .waitingForInput ? step.detail ?? step.title : step.title) {
+                parts.append(title)
             }
-            if privacy == .detailed, let title = item.excerpt(step?.status == .waitingForInput ? step?.detail ?? step?.title : step?.title) { parts.append(title) }
         } else {
             let category = item.status.isTerminal ? nil : item.actionCategory(language)
             let detail = item.status.isTerminal ? item.statusMessage : item.currentDetail ?? item.currentAction

@@ -11,8 +11,8 @@
 
 <img src="assets/readme/requests-zh.gif" width="800" alt="Codex 请求执行命令，Claude Code 等待回答。收起预览后两条待办都保留，随着两个任务恢复运行，待办数量从两条减到零。" />
 
-*开发版预览，在 macOS 上录制，使用示例任务和模拟菜单栏。*<br>
-*下方安装说明适用于正式版 [v0.6.0](https://github.com/hanqizheng/NotchFlow/releases/tag/v0.6.0)。*
+*在 macOS 上录制，使用示例任务和模拟菜单栏。*<br>
+[查看 v0.7.0 更新内容](https://github.com/hanqizheng/NotchFlow/releases/tag/v0.7.0)
 
 </div>
 
@@ -31,9 +31,9 @@ curl -fsSL https://raw.githubusercontent.com/hanqizheng/NotchFlow/main/scripts/i
 <details>
 <summary>手动下载、仅安装不接入和常见问题</summary>
 
-- **手动安装** — 在 [Releases](https://github.com/hanqizheng/NotchFlow/releases) 下载 `NotchFlow-0.6.0-arm64.zip` 或更新版本的 ZIP。解压后，把应用拖入「应用程序」再打开。v0.6.0 已使用 Developer ID 签名并通过 Apple 公证。若 macOS 无法验证应用，请先停止安装并核对下载来源。
-- **仅安装，暂不接入** — 把上面的 `| bash` 换成 `| NOTCHFLOW_NO_SETUP=1 NOTCHFLOW_NO_LAUNCH=1 bash`。启动前可以用 `/Applications/NotchFlow.app/Contents/MacOS/notchflow doctor` 查看配置，应用未运行时会提示连接不可用。首次启动默认自动接入。在 v0.6.0 中，启用自动接入后，打开设置或点击「重新扫描」也可能写入 Hook。
-- **指定版本** — 用 `| NOTCHFLOW_VERSION=0.6.0 bash` 安装指定的签名版本。替换前，安装脚本会校验 ZIP 的 SHA-256、应用和 CLI 签名、版本及 Gatekeeper 检查结果。升级时若替换或接入失败，脚本会恢复原应用。
+- **手动安装** — 在 [Releases](https://github.com/hanqizheng/NotchFlow/releases) 下载 `NotchFlow-0.7.0-arm64.zip` 或更新版本的 ZIP。解压后，把应用拖入「应用程序」再打开。应用已使用 Developer ID 签名并通过 Apple 公证。若 macOS 无法验证应用，请先停止安装并核对下载来源。
+- **仅安装，暂不接入** — 把上面的 `| bash` 换成 `| NOTCHFLOW_NO_SETUP=1 NOTCHFLOW_NO_LAUNCH=1 bash`。启动前可以用 `/Applications/NotchFlow.app/Contents/MacOS/notchflow doctor` 查看配置。此时提示应用未运行或 CLI 链接尚未创建属于正常情况。全新安装后首次启动，默认会自动接入检测到的原生 Hook。
+- **指定版本** — 用 `| NOTCHFLOW_VERSION=0.7.0 bash` 安装指定的签名版本。替换前，安装脚本会校验 ZIP 的 SHA-256、应用和 CLI 签名、版本及 Gatekeeper 检查结果。升级时若替换或接入失败，脚本会恢复原应用。
 - **遇到配置冲突** — 保留 `~/.local/bin/notchflow` 原有的文件或链接，按提示检查冲突项。解决后重新运行安装脚本。首次安装也可以执行 `/Applications/NotchFlow.app/Contents/MacOS/notchflow setup` 继续接入。
 - **让 AI 助手安装** — 请助手按 [llms.txt](llms.txt) 操作，并用 `notchflow doctor` 验证。
 
@@ -41,15 +41,15 @@ curl -fsSL https://raw.githubusercontent.com/hanqizheng/NotchFlow/main/scripts/i
 
 ## 两个助手同时在等你，先处理哪个？
 
-假设 Codex 想在 **Atlas** 里执行一条命令，Claude Code 同时在 **Orbit** 里问了你一个问题。刘海会先显示待处理数量。请求持续一秒后，预览自动展开，键盘焦点留在当前应用。三秒内到达的请求会合并显示。
+假设 Codex 想在 **Atlas** 里执行一条命令，Claude Code 同时在 **Orbit** 里问了你一个问题。刘海会先显示待处理数量。请求持续一秒后，预览自动展开，键盘焦点留在当前应用。三秒内到达的请求会合并显示。收起预览后，两条请求仍保留未读状态。
 
 按 **⌥⇧E** 查看两条任务。点击带箭头的任务行，或按 **⌥⇧J** 跳到选中的任务。**授权和回答都在原应用里完成。** Atlas 恢复运行后，Orbit 仍排在最上方。处理完按 **⌥⇧B**，回到最初的应用。
 
 <p align="center">
-  <img src="assets/readme/overview-zh.png" width="600" alt="开发版任务总览中，Atlas 待授权，Orbit 待回答，Aurora 执行失败，Harbor 已完成，Release 正在执行三步中的第二步。" />
+  <img src="assets/readme/overview-zh.png" width="600" alt="任务总览中，Atlas 待授权，Orbit 待回答，Aurora 执行失败，Harbor 已完成，Release 正在执行三步中的第二步。" />
 </p>
 
-**开发版预览** · 图中两条待办排在最前面，下方依次是失败、已完成和正在运行的任务。「清除已结束」会移除已完成、失败和取消的任务，保留待办与运行中的任务。`2/3` 表示正在执行三步中的第二步。这些改动和新版图标尚未包含在 v0.6.0 中。
+点击「清除已结束」会移除已完成、失败和取消的任务。以上图为例，Atlas、Orbit 和正在构建的 Release 会留在列表中。Release 尚未上报进度百分比，因此显示 `2/3`，表示正在执行三步中的第二步。
 
 | 快捷键 | 用途 |
 | --- | --- |
@@ -71,11 +71,9 @@ curl -fsSL https://raw.githubusercontent.com/hanqizheng/NotchFlow/main/scripts/i
 </details>
 
 <details>
-<summary>开发版还有哪些变化？</summary>
+<summary>自定义全局快捷键</summary>
 
-- 收起合并预览后，请求仍然未读。新的请求仍可触发提醒。
-- 打开设置和点击「重新扫描」只检查状态。需要更新接入配置时，点击「检测并接入」。设置文件损坏时，「备份并修复」会先保留原文件，再恢复能读取的内容。
-- **⌥⇧←/→** 切换任务，**⇧⌘←/→** 切换窗口或应用。开发版全新安装默认关闭这四个快捷键，升级保留已有绑定。可在「设置 → 快捷键」中逐个启用。
+在「设置 → 快捷键」中，可以逐个停用快捷键并保留组合键。**⌥⇧←/→** 切换任务，**⇧⌘←/→** 切换窗口或应用。全新安装时这四个快捷键默认关闭，升级时保留已有绑定。
 
 </details>
 
@@ -95,6 +93,10 @@ curl -fsSL https://raw.githubusercontent.com/hanqizheng/NotchFlow/main/scripts/i
 
 <details>
 <summary>单独接入某个工具，或排查为什么收不到事件</summary>
+
+打开「设置 → AI Agent 与接入」或点击「重新扫描」只检查状态。点击「检测并接入」可更新受支持的助手和终端配置。「启动时自动接入原生 Hook」在开启时和每次启动时生效。
+
+如果本地连接建立失败，或设置无法读取、保存，应用会暂停修改接入配置。按设置中的提示选择「重试连接」「重新读取」或「重试保存」。设置文件损坏时，「备份并修复」会先保留原文件，再恢复能读取的内容。
 
 ```bash
 notchflow doctor                       # 查看连接、Hook 配置和最近收到的事件

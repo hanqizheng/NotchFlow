@@ -1,8 +1,8 @@
 {
   "fill" : {
     "linear-gradient" : [
-      "srgb:0.98431,0.99216,1.00000,1.00000",
-      "srgb:0.86275,0.90980,0.95294,1.00000"
+      "srgb:0.084000,0.196000,0.420000,1",
+      "srgb:0.032000,0.032000,0.160000,1"
     ]
   },
   "groups" : [
@@ -11,52 +11,37 @@
         {
           "glass" : true,
           "image-name" : "3-wave3.svg",
-          "name" : "wave3",
-          "position" : {
-            "scale" : 1,
-            "translation-in-points" : [
-              0,
-              -105
-            ]
-          }
+          "name" : "wave3"
         }
       ],
       "name" : "wave3",
       "shadow" : {
         "kind" : "neutral",
-        "opacity" : 0.4
+        "opacity" : 0.25
       },
       "specular" : true,
       "translucency" : {
         "enabled" : true,
-        "value" : 0.22
+        "value" : 0.0625
       }
     },
     {
       "layers" : [
         {
-          "fill" : "automatic",
           "glass" : true,
           "image-name" : "2-wave2.svg",
-          "name" : "wave2",
-          "position" : {
-            "scale" : 1,
-            "translation-in-points" : [
-              0,
-              -48
-            ]
-          }
+          "name" : "wave2"
         }
       ],
       "name" : "wave2",
       "shadow" : {
         "kind" : "neutral",
-        "opacity" : 0.35
+        "opacity" : 0.25
       },
       "specular" : true,
       "translucency" : {
         "enabled" : true,
-        "value" : 0.28
+        "value" : 0.0625
       }
     },
     {
@@ -64,25 +49,18 @@
         {
           "glass" : true,
           "image-name" : "1-wave1.svg",
-          "name" : "wave1",
-          "position" : {
-            "scale" : 1,
-            "translation-in-points" : [
-              -14.307417475728471,
-              2
-            ]
-          }
+          "name" : "wave1"
         }
       ],
       "name" : "wave1",
       "shadow" : {
         "kind" : "neutral",
-        "opacity" : 0.3
+        "opacity" : 0.25
       },
       "specular" : true,
       "translucency" : {
         "enabled" : true,
-        "value" : 0.32
+        "value" : 0.0625
       }
     }
   ],

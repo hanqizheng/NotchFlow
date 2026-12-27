@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public enum HostAppKind: String, Codable, Sendable, Equatable, CaseIterable {
@@ -348,6 +349,57 @@ public struct ActivityEntry: Identifiable, Codable, Sendable, Equatable {
     }
 }
 
+/// Keep correlation independent of the short, optionally redacted activity log.
+/// A different ID alone isn't sufficient: some v2 sources use different IDs for
+/// requests and answers. Only a known, earlier tool can be ruled out as the answer.
+enum TurnTools {
+    // Do not retain a history of raw tool IDs in private session snapshots.
+    private static func key(_ id: String) -> Data {
+        Data(SHA256.hash(data: Data(id.utf8)))
+    }
+
+    static func remember(_ id: String?, in ids: inout [Data]?) {
+        guard let id, !id.isEmpty else { return }
+        let value = key(id)
+        if ids == nil { ids = [] }
+        ids?.removeAll { $0 == value }
+        ids?.append(value)
+        if let count = ids?.count, count > 64 { ids?.removeFirst(count - 64) }
+    }
+
+    static func isEarlierResult(_ id: String?, pending: String?, known: [Data]?) -> Bool {
+        guard let id, let pending, id != pending, let known else { return false }
+        // v2 bridges synthesize a row number for anonymous notifications.
+        if pending.hasPrefix("attn-"), Int(pending.dropFirst(5)) != nil { return false }
+        return known.contains(key(id)) && known.contains(key(pending))
+    }
+}
+
+extension Array where Element == ActivityEntry {
+    /// Cache and in-memory history must settle the same entries. A late result
+    /// only amends its existing row, never evicting the current prompt.
+    mutating func record(_ entry: ActivityEntry, historyOnly: Bool = false) {
+        if !historyOnly {
+            for i in indices where self[i].id != entry.id {
+                if self[i].status == .waitingForInput ||
+                    (self[i].status == .running && !entry.status.isTerminal) {
+                    self[i].status = .succeeded
+                }
+            }
+        }
+        if let i = firstIndex(where: { $0.id == entry.id }) {
+            var updated = entry
+            updated.detail = entry.detail ?? self[i].detail
+            self[i] = updated
+        } else if !historyOnly {
+            append(entry)
+            if count > WorkflowState.maxActivityLogEntries {
+                removeFirst(count - WorkflowState.maxActivityLogEntries)
+            }
+        }
+    }
+}
+
 public struct WorkflowStepDefinition: Codable, Sendable, Equatable {
     public var id: String
     public var title: String
@@ -496,7 +548,7 @@ public struct WorkflowStepState: Identifiable, Codable, Sendable, Equatable {
         case .pending:
             return 0.0
         case .running, .waitingForInput:
-            return progress ?? 0.2
+            return progress ?? 0
         case .succeeded, .skipped:
             return 1.0
         case .failed:
@@ -533,6 +585,7 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
     public var currentAction: String?
     public var currentDetail: String?
     public var activityLog: [ActivityEntry]
+    private var turnToolIDs: [Data]?
     public var subagents: [SubagentState]
     public var steps: [WorkflowStepState]
     public var startedAt: Date
@@ -560,6 +613,14 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
         return "other"
     }
 
+    // Workflow files and IPC can supply arbitrary numbers. Bound them before
+    // converting an interval to the nanosecond deadline used by Task.sleep.
+    static let maximumDismissInterval = Double(UInt64.max / 1_000_000_000)
+
+    private static func dismissalInterval(_ seconds: Double) -> Double? {
+        seconds > 0 && seconds <= maximumDismissInterval ? seconds : nil
+    }
+
     public init(from definition: WorkflowDefinition, now: Date = Date()) {
         let inferredMode: TaskMode = definition.mode ?? (definition.steps.isEmpty ? .activity : .structured)
         self.id = definition.id
@@ -569,7 +630,7 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
         self.brand = definition.brand
         self.mode = inferredMode
         self.accentColorHex = definition.accentColor ?? definition.brand?.defaultAccentHex
-        self.autoDismissSeconds = definition.autoDismissSeconds.flatMap { $0 > 0 ? $0 : nil }
+        self.autoDismissSeconds = definition.autoDismissSeconds.flatMap(Self.dismissalInterval)
         self.status = .running
         self.attentionKind = nil
         self.statusMessage = nil
@@ -628,6 +689,9 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
     }
 
     public var currentStep: WorkflowStepState? {
+        if let waiting = steps.first(where: { $0.status == .waitingForInput }) {
+            return waiting
+        }
         if let running = steps.first(where: { $0.status == .running }) {
             return running
         }
@@ -645,7 +709,8 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
         if status == .succeeded {
             return "\(steps.count)/\(steps.count)"
         }
-        if let idx = steps.firstIndex(where: { $0.status == .running }) {
+        if let idx = steps.firstIndex(where: { $0.status == .waitingForInput })
+            ?? steps.firstIndex(where: { $0.status == .running }) {
             return "\(idx + 1)/\(steps.count)"
         }
         return "\(completedStepCount)/\(steps.count)"
@@ -664,6 +729,9 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
     }
 
     public var liveActionTitle: String {
+        if status == .waitingForInput, let step = steps.first(where: { $0.status == .waitingForInput }) {
+            return step.title
+        }
         if let currentAction, !currentAction.isEmpty {
             return currentAction
         }
@@ -674,6 +742,9 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
     }
 
     public var liveActionDetail: String? {
+        if status == .waitingForInput, let step = steps.first(where: { $0.status == .waitingForInput }) {
+            return step.detail
+        }
         if let currentDetail, !currentDetail.isEmpty {
             return currentDetail
         }
@@ -701,7 +772,7 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
             self.accentColorHex = accent
         }
         if let dismiss = definition.autoDismissSeconds {
-            self.autoDismissSeconds = dismiss > 0 ? dismiss : nil
+            self.autoDismissSeconds = Self.dismissalInterval(dismiss)
         }
         if let isNativeHook = definition.isNativeHook { self.isNativeHook = isNativeHook }
         if let hostApp = definition.hostApp {
@@ -709,6 +780,7 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
         }
         // Reset turn timer for the new execution round on the same workflow/session tab
         self.startedAt = now
+        self.turnToolIDs = nil
         self.status = .running
         self.attentionKind = nil
         self.statusMessage = nil
@@ -716,13 +788,12 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
         self.updatedAt = now
         // Drop finished subagents from earlier turns while keeping any still-running background subagents
         self.subagents.removeAll { $0.status.isTerminal }
-        if let action = definition.currentAction {
-            self.currentAction = action
-            self.currentDetail = definition.currentDetail
-            // Mark any leftover running/waiting entries from the prior round as succeeded and append the new round's entry
-            for idx in activityLog.indices where activityLog[idx].status == .running || activityLog[idx].status == .waitingForInput {
-                activityLog[idx].status = .succeeded
-            }
+        for idx in activityLog.indices where activityLog[idx].status == .running || activityLog[idx].status == .waitingForInput {
+            activityLog[idx].status = .succeeded
+        }
+        self.currentAction = definition.currentAction
+        self.currentDetail = definition.currentDetail
+        if let action = definition.currentAction, !action.isEmpty {
             activityLog.append(
                 ActivityEntry(
                     id: "round-\(Int(now.timeIntervalSince1970 * 1000))-\(activityLog.count)",
@@ -740,6 +811,13 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
         reconcileStepAttention()
     }
 
+    mutating func restoreActivities(_ activities: [ActivityEntry], since turnStart: Date) {
+        activityLog = Array(activities.suffix(Self.maxActivityLogEntries))
+        for entry in activityLog where entry.timestamp >= turnStart {
+            TurnTools.remember(entry.id, in: &turnToolIDs)
+        }
+    }
+
     public mutating func recordActivity(
         entryId: String?,
         action: String,
@@ -748,6 +826,21 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
         attentionKind: AttentionKind? = nil,
         now: Date
     ) {
+        guard !self.status.isTerminal else { return }
+        let entry = ActivityEntry(
+            id: entryId ?? "act-\(Int(now.timeIntervalSince1970 * 1000))-\(activityLog.count)",
+            label: action, detail: detail, status: status, timestamp: now
+        )
+        if status.isTerminal, self.status == .waitingForInput,
+           TurnTools.isEarlierResult(entryId, pending: activityLog.last(where: { $0.status == .waitingForInput })?.id,
+                                     known: turnToolIDs) {
+            activityLog.record(entry, historyOnly: true)
+            return
+        }
+        if status == .running || status == .waitingForInput {
+            TurnTools.remember(entryId, in: &turnToolIDs)
+        }
+        activityLog.record(entry)
         self.currentAction = action
         self.currentDetail = detail
 
@@ -755,44 +848,11 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
             self.status = .waitingForInput
             self.attentionKind = attentionKind ?? .confirmation
             self.finishedAt = nil
-        } else {
-            // Any subsequent running / succeeded / failed activity means the user responded or work resumed
-            if self.status == .waitingForInput {
-                for idx in activityLog.indices where activityLog[idx].status == .waitingForInput && activityLog[idx].id != entryId {
-                    activityLog[idx].status = .succeeded
-                }
-                self.status = .running
-                self.attentionKind = nil
-            }
+        } else if self.status == .waitingForInput {
+            self.status = .running
+            self.attentionKind = nil
         }
-
-        // Complete any previously running/waiting anonymous entry when a new active action arrives.
-        if status == .running || status == .waitingForInput {
-            for idx in activityLog.indices where (activityLog[idx].status == .running || activityLog[idx].status == .waitingForInput) && activityLog[idx].id != entryId {
-                activityLog[idx].status = .succeeded
-            }
-        }
-
-        if let entryId, let existingIdx = activityLog.firstIndex(where: { $0.id == entryId }) {
-            activityLog[existingIdx].label = action
-            if let detail {
-                activityLog[existingIdx].detail = detail
-            }
-            activityLog[existingIdx].status = status
-            activityLog[existingIdx].timestamp = now
-        } else {
-            let entry = ActivityEntry(
-                id: entryId ?? "act-\(Int(now.timeIntervalSince1970 * 1000))-\(activityLog.count)",
-                label: action,
-                detail: detail,
-                status: status,
-                timestamp: now
-            )
-            activityLog.append(entry)
-            if activityLog.count > Self.maxActivityLogEntries {
-                activityLog.removeFirst(activityLog.count - Self.maxActivityLogEntries)
-            }
-        }
+        if !steps.isEmpty { reconcileStepAttention() }
         updatedAt = now
     }
 
@@ -819,6 +879,7 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
             steps[index].progress = WorkflowStepState.clampProgress(progress)
         }
         if let status {
+            let restarting = steps[index].status.isTerminal && (status == .running || status == .waitingForInput)
             steps[index].status = status
             switch status {
             case .pending:
@@ -828,7 +889,8 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
                     steps[index].progress = nil
                 }
             case .running, .waitingForInput:
-                if steps[index].startedAt == nil {
+                if restarting, progress == nil { steps[index].progress = nil }
+                if restarting || steps[index].startedAt == nil {
                     steps[index].startedAt = now
                 }
                 steps[index].finishedAt = nil
@@ -856,7 +918,8 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
 
     private mutating func reconcileStepAttention() {
         guard !status.isTerminal else { return }
-        if steps.contains(where: { $0.status == .waitingForInput }) {
+        if steps.contains(where: { $0.status == .waitingForInput }) ||
+            activityLog.contains(where: { $0.status == .waitingForInput }) {
             status = .waitingForInput
             attentionKind = attentionKind ?? .confirmation
         } else if status == .waitingForInput {
@@ -964,6 +1027,7 @@ public struct WorkflowState: Identifiable, Codable, Sendable, Equatable {
 
     public mutating func complete(status terminalStatus: WorkflowStatus, message: String?, now: Date) {
         self.status = terminalStatus
+        self.turnToolIDs = nil
         self.attentionKind = nil
         let trimmedMessage = message?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let trimmedMessage, !trimmedMessage.isEmpty {

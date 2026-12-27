@@ -1,5 +1,157 @@
+import Darwin
 import Foundation
 import NotchFlowCore
+import os
+
+/// A run has one producer for lifecycle events and two pipe readers for output.
+/// Only the producer can experience backpressure, between commands. The latest
+/// output for each step takes one slot regardless of how noisy the child is.
+final class RunReporter: Sendable {
+    private struct Pending: Sendable {
+        var events: [(request: IPCRequest, output: Bool)] = []
+        var draining = false
+        var sent = 0
+    }
+
+    private let pending = OSAllocatedUnfairLock(initialState: Pending())
+    private let worker = DispatchQueue(label: "com.notchflow.cli.report", qos: .utility)
+    private let slots = DispatchSemaphore(value: 8)
+    private let deliver: @Sendable (IPCRequest, Bool) -> Void
+
+    init(deliver: @escaping @Sendable (IPCRequest, Bool) -> Void) {
+        self.deliver = deliver
+    }
+
+    convenience init?(socketPath: String, warn: Bool) {
+        let client = UnixSocketClient(socketPath: socketPath)
+        do {
+            try client.connect(timeoutSeconds: 0.25)
+        } catch {
+            if warn {
+                fputs("notchflow: warning: \(error.localizedDescription). Running commands locally.\n", stderr)
+            }
+            return nil
+        }
+        self.init { request, drainReplies in
+            // Keep a single ordered stream. Drain replies periodically so a long
+            // run cannot fill the server's output buffer. The server consumes the
+            // remaining frames even when the CLI exits before it sends a reply.
+            do {
+                try client.connect(timeoutSeconds: 0.25)
+                try client.send(request, awaitReply: false)
+                // A timeout while draining previous replies must not suppress
+                // the actual event, especially a terminal one.
+                if drainReplies { try client.send(.ping) }
+            } catch {
+                // Never replay an ambiguous write or fail the user's command.
+            }
+        }
+    }
+
+    func push(_ request: IPCRequest, output: Bool = false) {
+        if !output { slots.wait() }
+        let start = pending.withLock { state in
+            if output, let last = state.events.last, last.output {
+                let index = state.events.count - 1
+                state.events[index].request = Self.merge(last.request, request)
+            } else {
+                state.events.append((request, output))
+            }
+            guard !state.draining else { return false }
+            state.draining = true
+            return true
+        }
+        if start { worker.async { self.drain() } }
+    }
+
+    private static func merge(_ previous: IPCRequest, _ latest: IPCRequest) -> IPCRequest {
+        // Progress and diagnostic text can arrive on separate lines.
+        if case let .step(id, step, status, nil, detail, title) = latest,
+           case let .step(oldID, oldStep, _, progress?, _, _) = previous, oldID == id, oldStep == step {
+            return .step(workflowId: id, stepId: step, status: status, progress: progress, detail: detail, title: title)
+        }
+        return latest
+    }
+
+    private func drain() {
+        while true {
+            let next = pending.withLock { state -> (IPCRequest, Bool, Bool)? in
+                guard !state.events.isEmpty else {
+                    state.draining = false
+                    return nil
+                }
+                let event = state.events.removeFirst()
+                state.sent += 1
+                return (event.request, event.output, state.sent.isMultiple(of: 32))
+            }
+            guard let (request, output, drainReplies) = next else { return }
+            deliver(request, drainReplies)
+            if !output { slots.signal() }
+        }
+    }
+
+    /// Called after both pipe readers have finished and the final event is queued.
+    func flush() { worker.sync {} }
+}
+
+/// Installed only in the CLI while it owns a child command. A caught signal
+/// resets to its default disposition on exec; ignoring SIGINT would be inherited.
+private final class RunInterruption {
+    private struct State: Sendable {
+        var child: Process?
+        var received: Int32?
+    }
+
+    static let signals = [SIGINT, SIGTERM, SIGHUP, SIGQUIT]
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    private var cleanup: [() -> Void] = []
+
+    init() {
+        let queue = DispatchQueue(label: "com.notchflow.cli.interrupt", qos: .userInitiated)
+        for number in Self.signals {
+            let previous = Darwin.signal(number, { _ in })
+            let source = DispatchSource.makeSignalSource(signal: number, queue: queue)
+            source.setEventHandler { [state] in
+                state.withLock { current in
+                    current.received = current.received ?? number
+                    guard let child = current.child, child.isRunning else { return }
+                    let pid = child.processIdentifier
+                    guard pid > 0 else { return }
+                    // Forward to descendants only when the child leads its own
+                    // process group. Never signal the invoking terminal's group.
+                    let ownsGroup = getpgid(pid) == pid && pid != getpgrp()
+                    _ = Darwin.kill(ownsGroup ? -pid : pid, number)
+                }
+            }
+            source.resume()
+            cleanup.append {
+                source.cancel()
+                Darwin.signal(number, previous)
+            }
+        }
+    }
+
+    func launch(_ process: Process) throws -> Int32? {
+        try state.withLock { current in
+            if let received = current.received { return received }
+            try process.run()
+            current.child = process
+            return nil
+        }
+    }
+
+    func completed(_ process: Process) -> Int32? {
+        state.withLock { current in
+            current.child = nil
+            if let received = current.received { return received }
+            guard process.terminationReason == .uncaughtSignal,
+                  Self.signals.contains(process.terminationStatus) else { return nil }
+            return process.terminationStatus
+        }
+    }
+
+    deinit { for restore in cleanup { restore() } }
+}
 
 struct WorkflowRunStepSpec: Decodable {
     let id: String?
@@ -23,6 +175,8 @@ struct WorkflowRunSpec: Decodable {
 }
 
 enum WorkflowRunner {
+    private static let zh = SettingsRepository.load().language == .zhHans
+
     static func runFromFile(path: String, socketPath: String) throws -> Int32 {
         let data = try Data(contentsOf: URL(fileURLWithPath: path))
         let spec = try JSONDecoder().decode(WorkflowRunSpec.self, from: data)
@@ -30,7 +184,7 @@ enum WorkflowRunner {
     }
 
     static func runInline(
-        title: String,
+        title: String?,
         subtitle: String?,
         icon: String?,
         accentColor: String?,
@@ -66,7 +220,7 @@ enum WorkflowRunner {
 
         let spec = WorkflowRunSpec(
             id: nil,
-            title: title,
+            title: title ?? (zh ? "终端工作流" : "Terminal workflow"),
             subtitle: subtitle ?? FileManager.default.currentDirectoryPath,
             icon: icon ?? "terminal.fill",
             accentColor: accentColor,
@@ -126,25 +280,11 @@ enum WorkflowRunner {
         socketPath: String
     ) throws -> Int32 {
         let workflowId = "act-\(brand.rawValue)-\(ProcessInfo.processInfo.processIdentifier)-\(Int(Date().timeIntervalSince1970))"
-        let client = UnixSocketClient(socketPath: socketPath)
-        let connected: Bool
-        do {
-            try client.connect()
-            connected = true
-        } catch {
-            connected = false
-        }
-        defer { client.disconnect() }
+        let interruption = RunInterruption()
+        let reporter = RunReporter(socketPath: socketPath, warn: false)
+        defer { withExtendedLifetime(interruption) { reporter?.flush() } }
 
-        let pushQueue = DispatchQueue(label: "com.notchflow.cli.activity.push")
-        @Sendable func push(_ req: IPCRequest) {
-            guard connected else { return }
-            pushQueue.sync {
-                _ = try? client.send(req)
-            }
-        }
-
-        push(.start(workflow: WorkflowDefinition(
+        reporter?.push(.start(workflow: WorkflowDefinition(
             id: workflowId,
             title: title,
             subtitle: subtitle,
@@ -160,26 +300,28 @@ enum WorkflowRunner {
 
         let result = runProcess(
             executable: executable, arguments: Array(arguments.dropFirst()),
-            cwd: nil,
+            cwd: nil, interruption: interruption, reporting: reporter != nil,
             onOutputLine: { line in
                 let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { return }
                 let clipped = trimmed.count > 64 ? String(trimmed.prefix(64)) + "…" : trimmed
-                push(.activity(
+                reporter?.push(.activity(
                     workflowId: workflowId,
                     entryId: "live-output",
                     action: summarizeCommand(clipped),
                     detail: clipped,
                     status: .running
-                ))
+                ), output: true)
             }
         )
 
-        if result.exitCode == 0 {
-            push(.finish(workflowId: workflowId, message: result.lastLine))
+        if result.cancelled {
+            reporter?.push(.cancel(workflowId: workflowId, message: nil))
+        } else if result.exitCode == 0 {
+            reporter?.push(.finish(workflowId: workflowId, message: result.lastLine))
         } else {
             let err = result.lastErrorLine ?? result.lastLine ?? "exit \(result.exitCode)"
-            push(.fail(workflowId: workflowId, message: err))
+            reporter?.push(.fail(workflowId: workflowId, message: err))
         }
         return result.exitCode
     }
@@ -190,25 +332,9 @@ enum WorkflowRunner {
             step.id ?? "step-\(idx + 1)"
         }
 
-        let client = UnixSocketClient(socketPath: socketPath)
-        let connected: Bool
-        do {
-            try client.connect()
-            connected = true
-        } catch {
-            // Run the commands even if NotchFlow.app isn't open so terminal workflows never break.
-            fputs("notchflow: warning: NotchFlow.app is not running (\(error.localizedDescription)); executing commands locally.\n", stderr)
-            connected = false
-        }
-        defer { client.disconnect() }
-
-        let pushQueue = DispatchQueue(label: "com.notchflow.cli.push")
-        @Sendable func push(_ req: IPCRequest) {
-            guard connected else { return }
-            pushQueue.sync {
-                _ = try? client.send(req)
-            }
-        }
+        let interruption = RunInterruption()
+        let reporter = RunReporter(socketPath: socketPath, warn: true)
+        defer { withExtendedLifetime(interruption) { reporter?.flush() } }
 
         let definitions = zip(stepIds, spec.steps).map { sid, step in
             WorkflowStepDefinition(
@@ -219,7 +345,7 @@ enum WorkflowRunner {
             )
         }
 
-        push(.start(workflow: WorkflowDefinition(
+        reporter?.push(.start(workflow: WorkflowDefinition(
             id: workflowId,
             title: spec.title,
             subtitle: spec.subtitle,
@@ -232,7 +358,7 @@ enum WorkflowRunner {
         var finalExitCode: Int32 = 0
         for (idx, step) in spec.steps.enumerated() {
             let sid = stepIds[idx]
-            push(.step(
+            reporter?.push(.step(
                 workflowId: workflowId,
                 stepId: sid,
                 status: .running,
@@ -243,34 +369,38 @@ enum WorkflowRunner {
 
             let result = runProcess(
                 executable: "/bin/zsh", arguments: ["-lc", step.command],
-                cwd: step.cwd ?? spec.cwd,
+                cwd: step.cwd ?? spec.cwd, interruption: interruption, reporting: reporter != nil,
                 onOutputLine: { line in
                     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { return }
                     let clipped = trimmed.count > 64 ? String(trimmed.prefix(64)) + "…" : trimmed
-                    push(.step(
+                    reporter?.push(.step(
                         workflowId: workflowId,
                         stepId: sid,
                         status: .running,
                         progress: parsePercent(from: trimmed),
                         detail: clipped,
                         title: nil
-                    ))
+                    ), output: true)
                 }
             )
 
+            if result.cancelled {
+                reporter?.push(.cancel(workflowId: workflowId, message: nil))
+                return result.exitCode
+            }
             if result.exitCode == 0 {
-                push(.step(
+                reporter?.push(.step(
                     workflowId: workflowId,
                     stepId: sid,
                     status: .succeeded,
                     progress: 1.0,
-                    detail: result.lastLine ?? "完成",
+                    detail: result.lastLine ?? (zh ? "完成" : "Done"),
                     title: nil
                 ))
             } else {
-                let errSummary = result.lastErrorLine ?? result.lastLine ?? "退出码 \(result.exitCode)"
-                push(.step(
+                let errSummary = result.lastErrorLine ?? result.lastLine ?? (zh ? "退出码 \(result.exitCode)" : "Exit \(result.exitCode)")
+                reporter?.push(.step(
                     workflowId: workflowId,
                     stepId: sid,
                     status: .failed,
@@ -280,16 +410,19 @@ enum WorkflowRunner {
                 ))
                 finalExitCode = result.exitCode
                 if step.continueOnError != true {
-                    push(.fail(workflowId: workflowId, message: "\(step.title) 失败（exit \(result.exitCode)）"))
+                    let message = zh ? "\(step.title) 失败（退出码 \(result.exitCode)）" : "\(step.title) failed (exit \(result.exitCode))"
+                    reporter?.push(.fail(workflowId: workflowId, message: message))
                     return finalExitCode
                 }
             }
         }
 
         if finalExitCode == 0 {
-            push(.finish(workflowId: workflowId, message: "全部 \(spec.steps.count) 步执行成功"))
+            let message = zh ? "全部 \(spec.steps.count) 步执行成功" : "All steps succeeded"
+            reporter?.push(.finish(workflowId: workflowId, message: message))
         } else {
-            push(.fail(workflowId: workflowId, message: "部分步骤失败（exit \(finalExitCode)）"))
+            let message = zh ? "部分步骤失败（退出码 \(finalExitCode)）" : "Some steps failed (exit \(finalExitCode))"
+            reporter?.push(.fail(workflowId: workflowId, message: message))
         }
         return finalExitCode
     }
@@ -298,12 +431,19 @@ enum WorkflowRunner {
         let exitCode: Int32
         let lastLine: String?
         let lastErrorLine: String?
+        var cancelled = false
+
+        static func interrupted(by signal: Int32) -> Self {
+            Self(exitCode: 128 + signal, lastLine: nil, lastErrorLine: nil, cancelled: true)
+        }
     }
 
     private static func runProcess(
         executable: String,
         arguments: [String],
         cwd: String?,
+        interruption: RunInterruption,
+        reporting: Bool,
         onOutputLine: @escaping @Sendable (String) -> Void
     ) -> CommandResult {
         let process = Process()
@@ -318,10 +458,10 @@ enum WorkflowRunner {
         process.standardOutput = outPipe
         process.standardError = errPipe
 
-        let capture = OutputCapture(onOutputLine: onOutputLine)
+        let capture = reporting ? OutputCapture(onOutputLine: onOutputLine) : nil
 
         do {
-            try process.run()
+            if let signal = try interruption.launch(process) { return .interrupted(by: signal) }
         } catch {
             fputs("notchflow: \(error.localizedDescription)\n", stderr)
             return CommandResult(exitCode: 127, lastLine: nil, lastErrorLine: error.localizedDescription)
@@ -333,14 +473,24 @@ enum WorkflowRunner {
         for (pipe, isError) in [(outPipe, false), (errPipe, true)] {
             let handle = pipe.fileHandleForReading
             DispatchQueue.global(qos: .userInitiated).async(group: readers) {
-                while let data = try? handle.read(upToCount: 16 * 1024), !data.isEmpty {
-                    capture.handleChunk(data, isStdErr: isError)
+                let destination = isError ? FileHandle.standardError : FileHandle.standardOutput
+                // FileHandle.read(upToCount:) may wait to fill the requested
+                // buffer on macOS. A pipe read returns as soon as bytes arrive.
+                var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+                while true {
+                    let count = Darwin.read(handle.fileDescriptor, &buffer, buffer.count)
+                    if count < 0 && errno == EINTR { continue }
+                    guard count > 0 else { break }
+                    let data = Data(buffer.prefix(count))
+                    destination.write(data)
+                    capture?.handleChunk(data, isStdErr: isError)
                 }
             }
         }
         process.waitUntilExit()
         readers.wait()
-        let (finalOut, finalErr) = capture.snapshot()
+        if let signal = interruption.completed(process) { return .interrupted(by: signal) }
+        let (finalOut, finalErr) = capture?.snapshot() ?? (nil, nil)
 
         return CommandResult(
             exitCode: process.terminationReason == .uncaughtSignal ? 128 + process.terminationStatus : process.terminationStatus,
@@ -349,58 +499,46 @@ enum WorkflowRunner {
         )
     }
 
-    private final class OutputCapture: @unchecked Sendable {
-        private let lock = NSLock()
+    private final class OutputCapture: Sendable {
+        private struct State: Sendable {
+            var lastLine: String?
+            var lastErrLine: String?
+            var nextEmission = ContinuousClock.now
+        }
+
+        private let state = OSAllocatedUnfairLock(initialState: State())
         private let onOutputLine: @Sendable (String) -> Void
-        private var lastLine: String?
-        private var lastErrLine: String?
-        private var lastEmitTime = Date.distantPast
 
         init(onOutputLine: @escaping @Sendable (String) -> Void) {
             self.onOutputLine = onOutputLine
         }
 
         func handleChunk(_ data: Data, isStdErr: Bool) {
-            if isStdErr {
-                FileHandle.standardError.write(data)
-            } else {
-                FileHandle.standardOutput.write(data)
+            // Inspect only the latest nonempty line in this chunk. The child's
+            // original stdout/stderr bytes have already been forwarded intact.
+            guard let end = data.lastIndex(where: { $0 > 0x20 }) else { return }
+            let line = data[...end]
+            let start = line.lastIndex(where: { $0 == 10 || $0 == 13 }).map { $0 + 1 } ?? line.startIndex
+            guard let newest = String(data: line[start...], encoding: .utf8) else { return }
+            let shouldEmit = state.withLock { value in
+                if isStdErr { value.lastErrLine = newest } else { value.lastLine = newest }
+                let now = ContinuousClock.now
+                guard now >= value.nextEmission else { return false }
+                value.nextEmission = now.advanced(by: .milliseconds(180))
+                return true
             }
-            guard let text = String(data: data, encoding: .utf8) else { return }
-            let lines = text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }).map(String.init)
-            guard let newest = lines.last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) else {
-                return
-            }
-            var shouldEmit = false
-            lock.lock()
-            if isStdErr {
-                lastErrLine = newest
-            } else {
-                lastLine = newest
-            }
-            let now = Date()
-            if now.timeIntervalSince(lastEmitTime) >= 0.18 {
-                lastEmitTime = now
-                shouldEmit = true
-            }
-            lock.unlock()
-
-            if shouldEmit {
-                onOutputLine(newest)
-            }
+            if shouldEmit { onOutputLine(newest) }
         }
 
         func snapshot() -> (String?, String?) {
-            lock.lock()
-            defer { lock.unlock() }
-            return (lastLine, lastErrLine)
+            state.withLock { ($0.lastLine, $0.lastErrLine) }
         }
     }
 
+    private static let percentPattern = try? NSRegularExpression(pattern: #"(?<![\d.-])(\d{1,3}(?:\.\d+)?)%"#)
+
     private static func parsePercent(from line: String) -> Double? {
-        guard let regex = try? NSRegularExpression(pattern: #"(\d{1,3}(?:\.\d+)?)%"#) else {
-            return nil
-        }
+        guard let regex = percentPattern else { return nil }
         let range = NSRange(line.startIndex..., in: line)
         guard let match = regex.firstMatch(in: line, range: range),
               let numRange = Range(match.range(at: 1), in: line),

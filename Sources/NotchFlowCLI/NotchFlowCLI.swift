@@ -80,6 +80,12 @@ struct NotchFlowCLI {
             let action = try requireOption("action", from: parsed)
             let status = parsed.options["status"].flatMap(StepStatus.init(rawValue:))
             let attention = parsed.options["attention"].flatMap(AttentionKind.init(rawValue:))
+            if parsed.options["status"] != nil && status == nil {
+                throw CLIError.invalidArgument("Invalid --status. Expected running|waitingForInput|succeeded|failed")
+            }
+            if parsed.options["attention"] != nil && attention == nil {
+                throw CLIError.invalidArgument("Invalid --attention. Expected permission|question|confirmation")
+            }
             _ = try UnixSocketClient.sendOnce(
                 .activity(
                     workflowId: workflowId,
@@ -106,8 +112,8 @@ struct NotchFlowCLI {
             }
             let progress: Double?
             if let rawProgress = parsed.options["progress"] {
-                guard let p = Double(rawProgress) else {
-                    throw CLIError.invalidArgument("Invalid --progress '\(rawProgress)'")
+                guard let p = Double(rawProgress), p.isFinite, (0...1).contains(p) else {
+                    throw CLIError.invalidArgument("Invalid --progress '\(rawProgress)'. Expected a fraction from 0 to 1")
                 }
                 progress = p
             } else {
@@ -175,9 +181,8 @@ struct NotchFlowCLI {
             }
             let stepArgs = parsed.repeated["step", default: []]
             if !stepArgs.isEmpty {
-                let title = parsed.options["title"] ?? "终端工作流"
                 let code = try WorkflowRunner.runInline(
-                    title: title,
+                    title: parsed.options["title"],
                     subtitle: parsed.options["subtitle"],
                     icon: parsed.options["icon"],
                     accentColor: parsed.options["accent"],
@@ -189,7 +194,7 @@ struct NotchFlowCLI {
             }
             let cmdTokens = parsed.positionals
             guard let executable = cmdTokens.first, !executable.isEmpty else {
-                throw CLIError.missingArgument("Usage: notchflow run --file <workflow.json> | --step \"名称:命令\" ... | -- <command>")
+                throw CLIError.missingArgument("Usage: notchflow run --file <workflow.json> | --step \"title:command\" ... | -- <command>")
             }
             let code = try WorkflowRunner.wrapSingleCommand(
                 title: parsed.options["title"],
@@ -392,7 +397,7 @@ struct NotchFlowCLI {
 
     private static func printUsage() {
         print("""
-        notchflow — Lightweight IPC CLI & Terminal Runner for NotchFlow Dynamic Island
+        notchflow — Connect AI coding agents and track requests from the MacBook notch
 
         USAGE:
           notchflow setup
@@ -400,11 +405,15 @@ struct NotchFlowCLI {
           notchflow cache <prune|clear>
           notchflow ping
           notchflow integrate <status|install|uninstall> [all|iterm2-zsh|grok|grok-desktop|deepseek|claude|pi|antigravity|codex]
-          notchflow run --file <workflow.json>
-          notchflow run --title <title> --step "Build:swift build" --step "Test:swift test"
           notchflow run [--title <title>] -- <executable> [args...]
           notchflow shell-hook zsh [--threshold <seconds>] [--agent-threshold <seconds>]
-          notchflow start --id <id> --title <title> [--subtitle <text>] [--icon <sf-symbol>] [--accent <#RRGGBB>] [--dismiss <sec>] (--step <id:title[:weight]> ... | --steps-json <json> | --file <workflow.json>)
+
+        ADVANCED — SCRIPT PROGRESS (Workflow, IPC v2)
+          notchflow run --file <commands.json>
+          notchflow run --title <title> --step "Build:swift build" --step "Test:swift test"
+          notchflow start --file <definition.json>
+          notchflow start --id <id> --title <title> --mode activity [--brand <brand>] [--action <text>]
+          notchflow start --id <id> --title <title> [--subtitle <text>] [--icon <sf-symbol>] [--accent <#RRGGBB>] [--dismiss <sec>] (--step <id:title[:weight]> ... | --steps-json <json>)
           notchflow step --id <workflowId> --step <stepId> [--status pending|running|waitingForInput|succeeded|failed|skipped] [--progress 0..1] [--detail <text>] [--title <text>]
           notchflow activity --id <workflowId> --action <text> [--detail <text>] [--status running|waitingForInput|succeeded|failed] [--attention permission|question|confirmation]
           notchflow upsert-steps --id <workflowId> (--step <id:title[:weight]> ... | --steps-json <json>)
@@ -413,6 +422,9 @@ struct NotchFlowCLI {
           notchflow cancel --id <workflowId> [--message <text>]
           notchflow dismiss --id <workflowId>
           notchflow raw < events.ndjson
+
+          run --step and run --file execute trusted shell commands.
+          start and step report state only. Omit --progress when unmeasured.
 
         OPTIONS:
           --socket <path>   Override Unix domain socket path (default: $NOTCHFLOW_SOCKET or ~/Library/Caches/NotchFlow/ipc.sock)

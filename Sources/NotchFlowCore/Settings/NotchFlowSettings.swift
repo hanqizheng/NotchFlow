@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum AppLanguage: String, Codable, CaseIterable, Sendable {
@@ -130,11 +131,24 @@ public struct ShortcutBinding: Codable, Equatable, Sendable {
     public var carbonModifiers: UInt32
     /// Human-readable display string (e.g., "⌥⇧N")
     public var displayLabel: String
+    public var isEnabled: Bool
 
-    public init(keyCode: UInt32, carbonModifiers: UInt32, displayLabel: String) {
+    public init(keyCode: UInt32, carbonModifiers: UInt32, displayLabel: String, isEnabled: Bool = true) {
         self.keyCode = keyCode
         self.carbonModifiers = carbonModifiers
         self.displayLabel = displayLabel
+        self.isEnabled = isEnabled
+    }
+
+    private enum CodingKeys: String, CodingKey { case keyCode, carbonModifiers, displayLabel, isEnabled }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        keyCode = try c.decode(UInt32.self, forKey: .keyCode)
+        carbonModifiers = try c.decode(UInt32.self, forKey: .carbonModifiers)
+        displayLabel = try c.decode(String.self, forKey: .displayLabel)
+        // A binding saved before this flag existed was actively registered.
+        isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
     }
 
     public static let defaultToggleIsland = ShortcutBinding(
@@ -166,25 +180,25 @@ public struct ShortcutBinding: Codable, Equatable, Sendable {
     public static let defaultSwitchWindowPrev = ShortcutBinding(
         keyCode: 123, // kVK_LeftArrow
         carbonModifiers: 256 | 512, // cmdKey | shiftKey (⇧⌘←)
-        displayLabel: "⇧⌘←"
+        displayLabel: "⇧⌘←", isEnabled: false
     )
 
     public static let defaultSwitchWindowNext = ShortcutBinding(
         keyCode: 124, // kVK_RightArrow
         carbonModifiers: 256 | 512, // cmdKey | shiftKey (⇧⌘→)
-        displayLabel: "⇧⌘→"
+        displayLabel: "⇧⌘→", isEnabled: false
     )
 
     public static let defaultSwitchTabPrev = ShortcutBinding(
         keyCode: 123, // kVK_LeftArrow
         carbonModifiers: 2048 | 512, // optionKey | shiftKey (⌥⇧←)
-        displayLabel: "⌥⇧←"
+        displayLabel: "⌥⇧←", isEnabled: false
     )
 
     public static let defaultSwitchTabNext = ShortcutBinding(
         keyCode: 124, // kVK_RightArrow
         carbonModifiers: 2048 | 512, // optionKey | shiftKey (⌥⇧→)
-        displayLabel: "⌥⇧→"
+        displayLabel: "⌥⇧→", isEnabled: false
     )
 }
 
@@ -346,12 +360,19 @@ public struct NotchFlowSettings: Codable, Equatable, Sendable {
         self.switchTabNextShortcut = try c.decodeIfPresent(ShortcutBinding.self, forKey: .switchTabNextShortcut) ?? .defaultSwitchTabNext
         self.retainCompletedWorkflows = try c.decodeIfPresent(Bool.self, forKey: .retainCompletedWorkflows) ?? true
         self.defaultAutoDismissSeconds = try c.decodeIfPresent(Double.self, forKey: .defaultAutoDismissSeconds) ?? 6.0
+        guard (0...WorkflowState.maximumDismissInterval).contains(defaultAutoDismissSeconds) else {
+            throw DecodingError.dataCorruptedError(forKey: .defaultAutoDismissSeconds, in: c,
+                                                   debugDescription: "Invalid auto-clear duration")
+        }
         self.autoFocusRunningWorkflow = try c.decodeIfPresent(Bool.self, forKey: .autoFocusRunningWorkflow) ?? true
         self.hoverToExpand = try c.decodeIfPresent(Bool.self, forKey: .hoverToExpand) ?? true
         self.hoverExpandDelayMs = try c.decodeIfPresent(Int.self, forKey: .hoverExpandDelayMs) ?? 160
         self.maxHistoryCount = try c.decodeIfPresent(Int.self, forKey: .maxHistoryCount) ?? 10
         self.terminalTrackingEnabled = try c.decodeIfPresent(Bool.self, forKey: .terminalTrackingEnabled) ?? true
-        self.autoConnectNativeHooks = try c.decodeIfPresent(Bool.self, forKey: .autoConnectNativeHooks) ?? true
+        // Only a brand-new installation gets the default. Missing legacy values
+        // never opt a pre-existing configuration into changing other apps.
+        self.autoConnectNativeHooks = c.contains(.autoConnectNativeHooks)
+            ? try c.decode(Bool.self, forKey: .autoConnectNativeHooks) : false
         self.syncExistingTerminalTabsOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .syncExistingTerminalTabsOnLaunch) ?? true
         self.terminalSyncMode = try c.decodeIfPresent(TerminalSyncMode.self, forKey: .terminalSyncMode) ?? .activeTasksOnly
         self.multiWindowPolicy = try c.decodeIfPresent(MultiWindowPolicy.self, forKey: .multiWindowPolicy) ?? .flattenAll
@@ -440,21 +461,125 @@ public enum SettingsRepository {
             .appendingPathComponent("Library/Application Support/NotchFlow/settings.json")
     }
 
-    public static func load() -> NotchFlowSettings {
-        guard let data = try? Data(contentsOf: configURL),
-              let decoded = try? JSONDecoder().decode(NotchFlowSettings.self, from: data) else {
-            return NotchFlowSettings()
-        }
-        return decoded
+    /// A metadata-only check for external edits, including atomic replacements.
+    public struct Revision: Equatable, Sendable {
+        fileprivate let inode: ino_t
+        fileprivate let seconds: Int
+        fileprivate let nanoseconds: Int
+        fileprivate let size: off_t
     }
 
-    public static func save(_ settings: NotchFlowSettings) {
-        let dir = configURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    public static func revision(at url: URL = configURL) -> Revision? {
+        var info = stat()
+        guard stat(url.path, &info) == 0 else { return nil }
+        return Revision(inode: info.st_ino, seconds: info.st_mtimespec.tv_sec,
+                        nanoseconds: info.st_mtimespec.tv_nsec, size: info.st_size)
+    }
+
+    public struct Snapshot: Sendable {
+        public let settings: NotchFlowSettings
+        public let revision: Revision?
+        public let issue: String?
+    }
+
+    public static func load() -> NotchFlowSettings { snapshot().settings }
+
+    public static func snapshot(at url: URL = configURL) -> Snapshot {
+        let stamp = revision(at: url)
+        var data: Data?
+        do {
+            let file = try IntegrationFile(url.path)
+            guard revision(at: url) == stamp else { throw CocoaError(.fileReadUnknown) }
+            guard let text = try file.text() else {
+                return Snapshot(settings: NotchFlowSettings(), revision: nil, issue: nil)
+            }
+            let input = Data(text.utf8)
+            data = input
+            let settings = try JSONDecoder().decode(NotchFlowSettings.self, from: input)
+            return Snapshot(settings: settings, revision: stamp, issue: nil)
+        } catch {
+            // Unreadable or incompatible files are never treated as a first launch.
+            // Recover independent values for display without rewriting the source.
+            var safe = recoverFields(from: data)
+            safe.autoConnectNativeHooks = false
+            safe.terminalTrackingEnabled = false
+            safe.enableWindowAutomation = false
+            safe.attention.privacy = .minimal
+            safe.attention.enabled = false
+            return Snapshot(settings: safe, revision: stamp, issue: error.localizedDescription)
+        }
+    }
+
+    private static func recoverFields(from data: Data?) -> NotchFlowSettings {
+        var settings = NotchFlowSettings()
+        guard let data, var fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return settings
+        }
+        // Recover independent alert opt-outs even if one nested policy is
+        // unknown. Treat an incomplete shortcut as one indivisible binding.
+        while !fields.isEmpty {
+            do {
+                let reduced = try JSONSerialization.data(withJSONObject: fields)
+                settings = try JSONDecoder().decode(NotchFlowSettings.self, from: reduced)
+                break
+            } catch {
+                let path: [CodingKey]
+                switch error {
+                case DecodingError.dataCorrupted(let c), DecodingError.typeMismatch(_, let c),
+                     DecodingError.valueNotFound(_, let c), DecodingError.keyNotFound(_, let c):
+                    path = c.codingPath
+                default: return settings
+                }
+                guard let key = path.first?.stringValue else { break }
+                if key == "attention", path.count > 1, var policy = fields[key] as? [String: Any],
+                   policy.removeValue(forKey: path[1].stringValue) != nil {
+                    fields[key] = policy
+                } else if fields.removeValue(forKey: key) == nil { break }
+            }
+        }
+        return settings
+    }
+
+    public static func save(_ settings: NotchFlowSettings, at url: URL = configURL) throws {
+        try save(settings, at: url, expected: revision(at: url))
+    }
+
+    public static func save(_ settings: NotchFlowSettings, at url: URL, expected: Revision?) throws {
+        let file = try IntegrationFile(url.path)
+        guard revision(at: url) == expected else {
+            throw CocoaError(.fileWriteFileExists, userInfo: [NSFilePathErrorKey: url.path])
+        }
+        var saved = try file.json()
+        if !saved.isEmpty {
+            // A corrupt or incompatible file needs explicit recovery, even if
+            // it changed between the last settings refresh and this write.
+            _ = try JSONDecoder().decode(NotchFlowSettings.self, from: JSONSerialization.data(withJSONObject: saved))
+        }
+        let encoded = try JSONEncoder().encode(settings)
+        guard let values = try JSONSerialization.jsonObject(with: encoded) as? [String: Any] else {
+            throw file.invalidFormat()
+        }
+        for (key, value) in values {
+            if let existing = saved[key] as? [String: Any], let update = value as? [String: Any] {
+                saved[key] = existing.merging(update) { _, new in new }
+            } else {
+                saved[key] = value
+            }
+        }
+        try file.writeJSON(saved)
+    }
+
+    /// Called only by the explicit recovery button. Preserve every byte of
+    /// the incompatible file beside the original before replacing anything.
+    @discardableResult
+    public static func repair(_ settings: NotchFlowSettings, at url: URL, expected: Revision) throws -> URL {
+        let file = try IntegrationFile(url.path)
+        guard revision(at: url) == expected else { throw CocoaError(.fileWriteFileExists) }
+        let backup = url.deletingLastPathComponent().appendingPathComponent("settings-\(UUID().uuidString).backup.json")
+        try Data(contentsOf: file.url).write(to: backup, options: .withoutOverwriting)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(settings) {
-            try? data.write(to: configURL, options: .atomic)
-        }
+        try file.write(encoder.encode(settings))
+        return backup
     }
 }

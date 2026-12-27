@@ -242,6 +242,38 @@ final class ProminentAlertTests: XCTestCase {
     }
 
     @MainActor
+    func testLeavingSuppressedTabShowsStandardFailureWithProminentAlertsOff() async throws {
+        let controller = AttentionController()
+        defer { controller.stop() }
+        var item = task(waiting: false)
+        item.hostApp = nil
+        item.terminalApp = .appleTerminal
+        item.terminalTTY = "ttys101"
+        var settings = NotchFlowSettings()
+        settings.enableWindowAutomation = true
+        settings.attention.prominentWhenUnfocused = false
+        settings.attention.suppressFrontmost = true
+        controller.focusChanged(to: "com.apple.Terminal")
+        controller.inspectTabs = { app in
+            ["ttys101": TerminalWindowTabMeta(terminalApp: app, tty: "ttys101", windowId: "1",
+                  windowIndex: 1, tabIndex: 1, isFocusedWindow: true, isActiveTab: true)]
+        }
+        controller.update([item], settings: settings, expanded: false)
+        item.complete(status: .failed, message: nil, now: Date())
+        controller.update([item], settings: settings, expanded: false)
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertTrue(controller.queue.peek.isEmpty)
+        controller.inspectTabs = { app in
+            ["ttys102": TerminalWindowTabMeta(terminalApp: app, tty: "ttys102", windowId: "1",
+                 windowIndex: 1, tabIndex: 2, isFocusedWindow: true, isActiveTab: true)]
+        }
+        controller.terminalClicked()
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(controller.queue.peek.first?.workflowID, item.id)
+        XCTAssertFalse(controller.queue.prominentPeek)
+    }
+
+    @MainActor
     func testTerminalNeedsVerifiedOtherTabToPromoteWithinSameApp() async throws {
         for focused in [true, false, nil] as [Bool?] {
             let controller = AttentionController()

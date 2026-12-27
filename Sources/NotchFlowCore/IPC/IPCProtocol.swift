@@ -216,17 +216,21 @@ public enum IPCRequest: Codable, Sendable, Equatable {
 public struct IPCResponse: Codable, Sendable, Equatable {
     public var ok: Bool
     public var error: String?
+    /// Optional v2 extension. Unknown codes can pass through older clients.
+    public var errorCode: String?
     public var protocolVersion: Int?
     public var activeCount: Int?
 
     public init(
         ok: Bool,
         error: String? = nil,
+        errorCode: String? = nil,
         protocolVersion: Int? = nil,
         activeCount: Int? = nil
     ) {
         self.ok = ok
         self.error = error
+        self.errorCode = errorCode
         self.protocolVersion = protocolVersion
         self.activeCount = activeCount
     }
@@ -235,8 +239,11 @@ public struct IPCResponse: Codable, Sendable, Equatable {
         IPCResponse(ok: true, protocolVersion: NotchFlowIPC.protocolVersion, activeCount: activeCount)
     }
 
+    static let unknownWorkflowCode = "unknownWorkflow"
+
     public static func unknownWorkflow(_ id: String) -> IPCResponse {
-        .failure("Unknown workflowId '\(id)'")
+        IPCResponse(ok: false, error: "Unknown workflowId '\(id)'", errorCode: unknownWorkflowCode,
+                    protocolVersion: NotchFlowIPC.protocolVersion)
     }
 
     public static func failure(_ message: String) -> IPCResponse {

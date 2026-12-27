@@ -11,8 +11,8 @@ Jump to the request, answer in the original app, then get back to work.
 
 <img src="assets/readme/requests-en.gif" width="800" alt="Codex asks to run a command and Claude Code asks a question. Both requests stay pending after the preview closes, then clear individually as each agent resumes." />
 
-*Development preview recorded on macOS with sample tasks and a simulated menu bar.*<br>
-*The installation instructions below cover [v0.6.0](https://github.com/hanqizheng/NotchFlow/releases/tag/v0.6.0).*
+*Recorded on macOS with sample tasks and a simulated menu bar.*<br>
+[What's new in v0.7.0](https://github.com/hanqizheng/NotchFlow/releases/tag/v0.7.0)
 
 </div>
 
@@ -31,9 +31,9 @@ The installer puts `NotchFlow.app` in `/Applications`, links `~/.local/bin/notch
 <details>
 <summary>Manual download, installation without setup, and troubleshooting</summary>
 
-- **Finder** — Download `NotchFlow-0.6.0-arm64.zip` from [Releases](https://github.com/hanqizheng/NotchFlow/releases) or the ZIP for a newer version. Extract it, drag the app into Applications and open it. The v0.6.0 app is Developer ID signed and notarized. If Gatekeeper cannot verify it, stop and check the download.
-- **Install without connecting** — Replace `| bash` above with `| NOTCHFLOW_NO_SETUP=1 NOTCHFLOW_NO_LAUNCH=1 bash`. Before launch, inspect the configuration with `/Applications/NotchFlow.app/Contents/MacOS/notchflow doctor`. An unreachable app is expected while it is closed. First launch enables automatic hook setup by default. In v0.6.0, opening Settings or choosing **Rescan** can also write hooks when auto-connect is enabled.
-- **Pin a version** — Use `| NOTCHFLOW_VERSION=0.6.0 bash` for a specific signed release. The installer checks the ZIP's SHA-256, app and CLI signatures, version and Gatekeeper assessment before replacement. If replacement or setup fails during an upgrade, it restores the previous app.
+- **Finder** — Download `NotchFlow-0.7.0-arm64.zip` from [Releases](https://github.com/hanqizheng/NotchFlow/releases) or the ZIP for a newer version. Extract it, drag the app into Applications and open it. The app is Developer ID signed and notarized. If Gatekeeper cannot verify it, stop and check the download.
+- **Install without connecting** — Replace `| bash` above with `| NOTCHFLOW_NO_SETUP=1 NOTCHFLOW_NO_LAUNCH=1 bash`. Before launch, inspect the configuration with `/Applications/NotchFlow.app/Contents/MacOS/notchflow doctor`. Expect warnings about the closed app and any missing CLI link. On a fresh install, the first launch automatically connects detected native hooks.
+- **Pin a version** — Use `| NOTCHFLOW_VERSION=0.7.0 bash` for a specific signed release. The installer checks the ZIP's SHA-256, app and CLI signatures, version and Gatekeeper assessment before replacement. If replacement or setup fails during an upgrade, it restores the previous app.
 - **Resolve a conflict** — Keep any unrelated file or link at `~/.local/bin/notchflow` and inspect the reported configuration conflict. Once resolved, rerun the installer or, on a fresh install, `/Applications/NotchFlow.app/Contents/MacOS/notchflow setup`.
 - **Install with an agent** — Ask it to follow [llms.txt](llms.txt) and run `notchflow doctor` to verify the connection.
 
@@ -41,15 +41,15 @@ The installer puts `NotchFlow.app` in `/Applications`, links `~/.local/bin/notch
 
 ## When an agent needs you
 
-Imagine Codex needs permission to run a command in **Atlas** while Claude Code has a question about **Orbit**. The notch shows the pending count. After a second, a preview appears without taking keyboard focus. Requests arriving within three seconds share that preview.
+Imagine Codex needs permission to run a command in **Atlas** while Claude Code has a question about **Orbit**. The notch shows the pending count. After a second, a preview appears without taking keyboard focus. Requests arriving within three seconds share that preview. Closing it leaves both requests unread.
 
 Press **⌥⇧E** to see both tasks. Click a row with an arrow or press **⌥⇧J** to open the selected task. **You approve or answer in the original app.** When Atlas resumes, Orbit stays at the top until you answer it. Use **⌥⇧B** to return to the app where you started.
 
 <p align="center">
-  <img src="assets/readme/overview-en.png" width="600" alt="Development preview of the overview. Atlas needs permission, Orbit needs a reply, Aurora failed, Harbor finished and Release is running step 2 of 3." />
+  <img src="assets/readme/overview-en.png" width="600" alt="Task overview. Atlas needs permission, Orbit needs a reply, Aurora failed, Harbor finished and Release is running step 2 of 3." />
 </p>
 
-**Development preview** · The screenshot shows two pending requests above a failure, a completed task and a running build. **Clear finished** removes completed, failed and cancelled tasks while keeping active work. `2/3` means the second step is running. These changes and the new icon are not in v0.6.0.
+Choose **Clear finished** to remove completed, failed and cancelled tasks. In this example, Atlas, Orbit and the Release build stay in the list. The build shows `2/3` because it's on step two of three and hasn't reported a percentage yet.
 
 | Shortcut | What it does |
 | --- | --- |
@@ -71,11 +71,9 @@ Press **⌥⇧E** to see both tasks. Click a row with an arrow or press **⌥⇧
 </details>
 
 <details>
-<summary>Other changes in the development preview</summary>
+<summary>Customize global shortcuts</summary>
 
-- Closing a grouped preview keeps the requests unread. A new request can still trigger an alert.
-- Opening Settings and choosing **Rescan** only check status. Use **Scan & Connect** to update integrations. If settings are damaged, **Back up and repair** preserves the original file before recovering readable values.
-- **⌥⇧←/→** switches tasks and **⇧⌘←/→** switches windows or hosts. The preview disables these four shortcuts on new installs and preserves existing bindings on upgrade. Each can be enabled separately under **Settings → Shortcuts**.
+In **Settings → Shortcuts**, you can turn off any shortcut and keep its binding. **⌥⇧←/→** switches tasks and **⇧⌘←/→** switches windows or host apps. These four shortcuts are off by default on new installs. Upgrades preserve existing bindings.
 
 </details>
 
@@ -95,6 +93,10 @@ Press **⌥⇧E** to see both tasks. Click a row with an arrow or press **⌥⇧
 
 <details>
 <summary>Connect a specific integration or diagnose missing events</summary>
+
+Opening **Settings → Agents & Hooks** or choosing **Rescan** only checks status. **Scan & Connect** updates supported agent and terminal configurations. **Auto-Connect Native Hooks** runs when you enable it and at launch.
+
+If the app cannot start its local connection or read or save settings, it pauses changes to integrations. Use **Retry connection**, **Reload** or **Retry save** in Settings as appropriate. For damaged settings, **Back up and repair** saves the original file before recovering readable values.
 
 ```bash
 notchflow doctor                       # Check the connection, hooks and last event

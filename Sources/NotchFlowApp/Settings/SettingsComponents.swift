@@ -55,6 +55,7 @@ struct SettingsSectionLabel: View {
             .foregroundStyle(.white.opacity(0.6))
             .padding(.leading, 4)
             .padding(.bottom, -6)
+            .id(title)
     }
 }
 
@@ -109,7 +110,7 @@ struct SelectableOptionRow: View {
                     Text(subtitle)
                         .font(.system(size: 11))
                         .foregroundStyle(.white.opacity(0.5))
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Spacer(minLength: 8)
@@ -120,6 +121,8 @@ struct SelectableOptionRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .id(title)
     }
 }
 
@@ -147,8 +150,7 @@ struct SettingsRow<Accessory: View>: View {
                 Text(subtitle)
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.5))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Spacer(minLength: 10)
@@ -157,6 +159,7 @@ struct SettingsRow<Accessory: View>: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
+        .id(title)
     }
 }
 
@@ -178,11 +181,12 @@ struct StatusChip: View {
 
 struct RaycastPillButtonStyle: ButtonStyle {
     var emphasized: Bool = false
+    @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
         let label = configuration.label
             .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(.white.opacity(configuration.isPressed ? 0.72 : 0.94))
+            .foregroundStyle(.white.opacity(isEnabled ? (configuration.isPressed ? 0.72 : 0.94) : 0.44))
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
 
@@ -225,7 +229,9 @@ struct RaycastPillButtonStyle: ButtonStyle {
 struct ShortcutRecorderButton: View {
     @Binding var binding: ShortcutBinding
     let language: AppLanguage
-    @State private var isRecording = false
+    let action: GlobalHotKeyManager.Action
+    @Binding var recording: GlobalHotKeyManager.Action?
+    private var isRecording: Bool { recording == action }
     @State private var monitor: Any?
 
     var body: some View {
@@ -247,14 +253,22 @@ struct ShortcutRecorderButton: View {
                 )
         }
         .buttonStyle(.plain)
-        .onDisappear {
-            stopRecording()
+        .onDisappear { stopRecording() }
+        .onChange(of: recording) { _, current in
+            if current != action { stopRecording() }
+        }
+        .onChange(of: binding.isEnabled) { _, enabled in
+            if !enabled { stopRecording() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            if isRecording { stopRecording() }
         }
     }
 
     private func startRecording() {
-        isRecording = true
+        recording = action
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard isRecording, binding.isEnabled else { return event }
             if event.keyCode == 53 {
                 stopRecording()
                 return nil
@@ -269,7 +283,7 @@ struct ShortcutRecorderButton: View {
     }
 
     private func stopRecording() {
-        isRecording = false
+        if isRecording { recording = nil }
         if let monitor {
             NSEvent.removeMonitor(monitor)
             self.monitor = nil

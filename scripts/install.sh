@@ -5,7 +5,7 @@ set -euo pipefail
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/hanqizheng/NotchFlow/main/scripts/install.sh | bash
 # Optional env vars:
-#   NOTCHFLOW_VERSION=0.6.0   Pin a signed release tag (default: latest release)
+#   NOTCHFLOW_VERSION=0.7.0   Pin a signed release tag (default: latest release)
 #   NOTCHFLOW_NO_SETUP=1      Skip automatic CLI/hook setup (`notchflow setup`)
 #   NOTCHFLOW_NO_LAUNCH=1     Skip launching NotchFlow.app after install
 

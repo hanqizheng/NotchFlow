@@ -19,13 +19,30 @@ public final class WorkflowStore {
 
     var onDisplayPolicyChanged: (() -> Void)?
     private(set) var focusedRowID: String?
-    private var lastPending: UInt64?
+    var lastPending: UInt64?
     var groupByProject = false
     private(set) var sessionNumbers = SessionNumbers()
     var privacy: IslandPrivacy { settingsStore.attention.privacy }
+    private struct Projection {
+        let revision: UInt64
+        let grouped: Bool
+        let language: AppLanguage
+        let privacy: IslandPrivacy
+        let overview: WorkOverview
+    }
+    @ObservationIgnored private var cachedProjection: Projection?
+
     var overview: WorkOverview {
-        WorkOverview(active: activeWorkflows, queue: attention.queue, byProject: groupByProject,
-                     language: settingsStore.language, privacy: privacy)
+        // Read the keys on cache hits as well, so Observation always tracks them.
+        let revision = attention.displayRevision, language = settingsStore.language
+        let grouped = groupByProject, mode = privacy
+        if let cached = cachedProjection, cached.revision == revision, cached.grouped == grouped,
+           cached.language == language, cached.privacy == mode { return cached.overview }
+        let value = WorkOverview(active: activeWorkflows, queue: attention.queue, byProject: grouped,
+                                 language: language, privacy: mode)
+        cachedProjection = Projection(revision: revision, grouped: grouped, language: language,
+                                      privacy: mode, overview: value)
+        return value
     }
     var compactRows: [WorkOverview.Row] {
         var rows = overview.compact
@@ -40,11 +57,11 @@ public final class WorkflowStore {
         return recap.filter { ids.contains($0.id) }
     }
     func identity(_ item: WorkflowState) -> String {
-        let name = item.glanceIdentity(privacy)
+        let name = sessionNumbers.name(item.id) ?? item.glanceIdentity(privacy, language: settingsStore.language)
         guard let number = sessionNumbers.number(item.id) else { return name }
         return name.isEmpty ? "#\(number)" : "\(name) · \(number)"
     }
-    private(set) var jumpFailedID: String?
+    var jumpFailedID: String?
     public private(set) var isExpanded = false {
         didSet {
             guard oldValue != isExpanded else { return }
@@ -57,12 +74,19 @@ public final class WorkflowStore {
             updateAttention()
         }
     }
-    public private(set) var isHovered = false
+    public private(set) var isHovered = false {
+        didSet { if isHovered != oldValue { refreshDismissals() } }
+    }
     public private(set) var isPinnedExpanded = false
     public private(set) var socketStatus: String = "未启动"
     public private(set) var lastError: String?
 
-    private var dismissTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private let dismissals = CompletionSchedule()
+    @ObservationIgnored var onTrackingChanged: (() -> Void)?
+    @ObservationIgnored var manualSync: (() async -> String)?
+    private(set) var syncInProgress = false
+    private(set) var syncFeedback: String?
+    @ObservationIgnored private var feedbackTask: Task<Void, Never>?
     private var hoverExpandTask: Task<Void, Never>?
     private var hoverCollapseTask: Task<Void, Never>?
     private var suppressHoverExpandUntil: Date?
@@ -73,6 +97,9 @@ public final class WorkflowStore {
     public init(settingsStore: SettingsStore = SettingsStore()) {
         self.settingsStore = settingsStore
         self.engine = WorkflowEngine(maxHistoryCount: settingsStore.maxHistoryCount)
+        settingsStore.onTerminalSyncSettingsChanged = { [weak self] in self?.trackingChanged() }
+        settingsStore.onRetentionChanged = { [weak self] in self?.refreshDismissals() }
+        attention.onVisibilityChanged = { [weak self] in self?.refreshDismissals() }
         attention.onProgressDeadline = { [weak self] in self?.updateAttention() }
         attention.onSuspend = { [weak self] in
             self?.workReturn.disarm()
@@ -127,15 +154,27 @@ public final class WorkflowStore {
         return compactRows.first?.item ?? engine.presentationWorkflow
     }
 
-    @ObservationIgnored private var desktopProbes: [String: Task<Void, Never>] = [:]
+    private struct ObservationTask {
+        let host: HostAppKind
+        let start: Date
+        let task: Task<Void, Never>
+    }
+    @ObservationIgnored private var desktopProbes: [String: ObservationTask] = [:]
 
     private func syncDesktopProbes() {
-        let active = activeWorkflows.compactMap { AntigravityDesktopProbe($0) }
-        for id in desktopProbes.keys where !active.contains(where: { $0.workflowID == id }) {
-            desktopProbes.removeValue(forKey: id)?.cancel()
+        let tracking = settingsStore.terminalTrackingEnabled
+        for (id, observer) in desktopProbes {
+            guard tracking, let item = workflow(id), !item.status.isTerminal,
+                  item.brand == .antigravity, item.isNativeHook == true,
+                  item.hostApp == observer.host, item.startedAt == observer.start else {
+                desktopProbes.removeValue(forKey: id)?.task.cancel()
+                continue
+            }
         }
-        for probe in active where desktopProbes[probe.workflowID] == nil {
-            desktopProbes[probe.workflowID] = Task.detached(priority: .utility) { [weak self] in
+        guard tracking else { return }
+        for item in activeWorkflows where item.brand == .antigravity && desktopProbes[item.id] == nil {
+            guard let probe = AntigravityDesktopProbe(item) else { continue }
+            let task = Task.detached(priority: .utility) { [weak self] in
                 var reader = probe
                 while !Task.isCancelled, self != nil {
                     if let change = reader.change() {
@@ -144,11 +183,12 @@ public final class WorkflowStore {
                     do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
                 }
             }
+            desktopProbes[item.id] = ObservationTask(host: probe.host, start: item.startedAt, task: task)
         }
     }
 
     private func applyDesktopStep(_ request: IPCRequest, probe: AntigravityDesktopProbe) {
-        guard !Task.isCancelled, let current = workflow(probe.workflowID),
+        guard !Task.isCancelled, settingsStore.terminalTrackingEnabled, let current = workflow(probe.workflowID),
               current.hostApp == probe.host, !current.status.isTerminal else { return }
         // A native question owns its own lifecycle. SQLite may only resolve a wait it created.
         if case .activity(_, let entry, _, _, let status, _) = request {
@@ -163,7 +203,10 @@ public final class WorkflowStore {
     }
 
     func updateAttention() {
-        sessionNumbers.update(activeWorkflows, privacy: privacy)
+        let mode = privacy, language = settingsStore.language
+        if !sessionNumbers.matches(activeWorkflows, privacy: mode, language: language) {
+            sessionNumbers.update(activeWorkflows, privacy: mode, language: language)
+        }
         syncDesktopProbes()
         attention.update(activeWorkflows, settings: settingsStore.settings, expanded: isExpanded)
         workReturn.checkResume(in: self)
@@ -171,19 +214,24 @@ public final class WorkflowStore {
         if let focusedRowID, workflow(focusedRowID) == nil { self.focusedRowID = nil }
     }
 
-    func openQueue() {
-        guard !activeWorkflows.isEmpty else { return }
+    private func openOverview(pinned: Bool) {
+        guard !activeWorkflows.isEmpty, attention.allowInteraction() else { return }
         cancelHoverTasks()
+        if !recap.isEmpty { attention.closeRecap() }
+        isPinnedExpanded = pinned
         isExpanded = true
-        isPinnedExpanded = true
+    }
+
+    func openQueue() {
+        openOverview(pinned: true)
+        guard isExpanded else { return }
         focusedRowID = nil
     }
 
     func focusRow(_ id: String) {
         guard workflow(id) != nil else { return }
-        cancelHoverTasks()
-        isExpanded = true
-        isPinnedExpanded = true
+        openOverview(pinned: true)
+        guard isExpanded else { return }
         select(workflowId: id)
     }
 
@@ -193,7 +241,7 @@ public final class WorkflowStore {
     }
 
     func visit(_ event: AttentionEvent) {
-        guard attention.queue.allEvents.contains(where: { $0.id == event.id }),
+        guard attention.allowInteraction(), attention.queue.allEvents.contains(where: { $0.id == event.id }),
               let item = workflow(event.workflowID) else { return }
         if !event.isResult { lastPending = event.id }
         attention.viewed(event.id)
@@ -206,7 +254,7 @@ public final class WorkflowStore {
     }
 
     func dismissPeek() {
-        for event in peek { attention.viewed(event.id) }
+        attention.hidePreview()
     }
 
     public var selectedWorkflowId: String? {
@@ -222,11 +270,12 @@ public final class WorkflowStore {
     }
 
     func islandSize(in metrics: NotchMetrics) -> CGSize {
-        if presentationState == .peek && attention.queue.prominentPeek { return metrics.prominentSize }
-        if presentationState == .recap {
+        let state = presentationState
+        if state == .peek && attention.queue.prominentPeek { return metrics.prominentSize }
+        if state == .recap {
             return metrics.recapSize(count: liveRecap.count)
         }
-        if presentationState == .compact {
+        if state == .compact {
             let rows = compactRows
             let wide = rows.count > 1 || rows.first?.group != .running
             let wing: CGFloat = wide ? 94 : metrics.compactWingWidth(isActivityMode: rows.first?.item.isActivityMode == true)
@@ -235,7 +284,7 @@ public final class WorkflowStore {
         }
         let height: CGFloat? = isExpanded ? metrics.topClearance + NotchMetrics.pendingHeaderHeight
             + overview.viewport(metrics) + NotchMetrics.pendingBottomInset : nil
-        return metrics.islandSize(for: presentationState, workflow: primaryWorkflow,
+        return metrics.islandSize(for: state, workflow: primaryWorkflow,
                                   workflows: activeWorkflows, measuredHeight: height)
     }
 
@@ -256,6 +305,7 @@ public final class WorkflowStore {
 
     private func missingWorkflow(_ id: String) -> IPCResponse {
         // A deliberate dismissal must not trigger the bridge's offline recovery.
+        if !settingsStore.terminalTrackingEnabled { return .failure("Tracking disabled") }
         if manuallyDismissedTerminalIds.contains(id) { return .failure("Workflow dismissed") }
         return .unknownWorkflow(id)
     }
@@ -299,8 +349,7 @@ public final class WorkflowStore {
                     }
                 }
             }
-            desktopProbes.removeValue(forKey: definition.id)?.cancel()
-            cancelDismissTimer(for: definition.id)
+            desktopProbes.removeValue(forKey: definition.id)?.task.cancel()
             manuallyDismissedTerminalIds.remove(definition.id)
             _ = engine.start(
                 definition,
@@ -360,43 +409,16 @@ public final class WorkflowStore {
             }
             return .success(activeCount: engine.activeWorkflows.count)
 
-        case .finish(let workflowId, let message):
-            guard let updated = engine.complete(
-                workflowId: workflowId,
-                status: .succeeded,
-                message: message,
-                now: now,
-                autoFocusNextRunning: settingsStore.autoFocusRunningWorkflow && !isExpanded
-            ) else {
-                return missingWorkflow(workflowId)
+        case .finish(let id, let message), .fail(let id, let message), .cancel(let id, let message):
+            let status: WorkflowStatus
+            switch request {
+            case .finish: status = .succeeded
+            case .fail: status = .failed
+            default: status = .cancelled
             }
-            scheduleAutoDismissIfConfigured(for: updated)
-            return .success(activeCount: engine.activeWorkflows.count)
-
-        case .fail(let workflowId, let message):
-            guard let updated = engine.complete(
-                workflowId: workflowId,
-                status: .failed,
-                message: message,
-                now: now,
-                autoFocusNextRunning: settingsStore.autoFocusRunningWorkflow && !isExpanded
-            ) else {
-                return missingWorkflow(workflowId)
-            }
-            scheduleAutoDismissIfConfigured(for: updated)
-            return .success(activeCount: engine.activeWorkflows.count)
-
-        case .cancel(let workflowId, let message):
-            guard let updated = engine.complete(
-                workflowId: workflowId,
-                status: .cancelled,
-                message: message,
-                now: now,
-                autoFocusNextRunning: settingsStore.autoFocusRunningWorkflow && !isExpanded
-            ) else {
-                return missingWorkflow(workflowId)
-            }
-            scheduleAutoDismissIfConfigured(for: updated)
+            guard engine.complete(workflowId: id, status: status, message: message, now: now,
+                                  autoFocusNextRunning: settingsStore.autoFocusRunningWorkflow && !isExpanded) != nil
+            else { return missingWorkflow(id) }
             return .success(activeCount: engine.activeWorkflows.count)
 
         case .dismiss(let workflowId):
@@ -417,17 +439,11 @@ public final class WorkflowStore {
 
     public func dismiss(workflowId: String) {
         defer { updateAttention() }
-        cancelDismissTimer(for: workflowId)
         if activeWorkflows.contains(where: { $0.id == workflowId && $0.isTerminalManaged }) {
             manuallyDismissedTerminalIds.insert(workflowId)
         }
         _ = engine.dismiss(workflowId: workflowId)
-        if engine.activeWorkflows.isEmpty {
-            isExpanded = false
-            isPinnedExpanded = false
-            isHovered = false
-            cancelHoverTasks()
-        }
+        resetIfEmpty()
     }
 
     func hostExited(_ host: HostAppKind) {
@@ -439,18 +455,12 @@ public final class WorkflowStore {
     public func dismissCompleted() {
         defer { updateAttention() }
         for workflow in engine.activeWorkflows where workflow.status.isTerminal {
-            cancelDismissTimer(for: workflow.id)
             if workflow.isTerminalManaged {
                 manuallyDismissedTerminalIds.insert(workflow.id)
             }
         }
         engine.dismissCompleted()
-        if engine.activeWorkflows.isEmpty {
-            isExpanded = false
-            isPinnedExpanded = false
-            isHovered = false
-            cancelHoverTasks()
-        }
+        resetIfEmpty()
     }
 
     public func clearAll() {
@@ -458,10 +468,6 @@ public final class WorkflowStore {
         for wf in engine.activeWorkflows where wf.isTerminalManaged {
             manuallyDismissedTerminalIds.insert(wf.id)
         }
-        for task in dismissTasks.values {
-            task.cancel()
-        }
-        dismissTasks.removeAll()
         engine.clearAll()
         attention.closeRecap()
         isExpanded = false
@@ -470,31 +476,72 @@ public final class WorkflowStore {
         cancelHoverTasks()
     }
 
+    private func trackingChanged() {
+        let disabled = !settingsStore.terminalTrackingEnabled
+        let removed = activeWorkflows.filter { item in
+            guard item.mode == .activity else { return false }
+            if disabled { return true }
+            if let host = item.hostApp, !settingsStore.isHostAppEnabled(host) { return true }
+            if let app = item.terminalApp, !settingsStore.isTerminalEnabled(app) { return true }
+            if let brand = item.brand {
+                if !settingsStore.isBrandEnabled(brand) { return true }
+                if settingsStore.terminalSyncMode == .agentsOnly && !brand.isAIAgent { return true }
+                if !brand.isAIAgent, settingsStore.settings.isCommandIgnored(item.currentDetail ?? item.currentAction ?? item.title) {
+                    return true
+                }
+            }
+            return false
+        }
+        if !removed.isEmpty {
+            workReturn.disarm()
+            for item in removed { engine.dismiss(workflowId: item.id) }
+            resetIfEmpty()
+        }
+        updateAttention()
+        onTrackingChanged?()
+    }
+
+    private func resetIfEmpty() {
+        guard engine.activeWorkflows.isEmpty else { return }
+        isExpanded = false
+        isPinnedExpanded = false
+        isHovered = false
+        cancelHoverTasks()
+    }
+
     @discardableResult
-    public func syncExistingITermTabs() -> Int {
-        guard settingsStore.terminalTrackingEnabled else { return 0 }
-        // Manual sync resets user-dismissed exclusions so all matching terminal tabs reappear
-        manuallyDismissedTerminalIds.removeAll()
-        let enabledTerminals = settingsStore.settings.enabledTerminalSet
-        let enabledHostApps = settingsStore.settings.enabledHostAppSet
-        let windowMeta: [String: TerminalWindowTabMeta] = settingsStore.enableWindowAutomation
-            ? TerminalWindowInspector.inspectWindows(for: enabledTerminals.filter(\.supportsWindowAutomation))
-            : [:]
-        guard let snapshot = TerminalSessionDiscovery.discoverSnapshot(
-            enabledTerminals: enabledTerminals,
-            enabledHostApps: enabledHostApps,
-            windowMetadata: windowMeta
-        ) else { return 0 }
-        let result = reconcileITermTabs(snapshot.tabs, unavailableHosts: snapshot.unavailableHosts)
-        return result.added
+    func syncNow() async -> String {
+        let zh = settingsStore.language == .zhHans
+        guard !syncInProgress else { return zh ? "正在同步…" : "Syncing…" }
+        syncInProgress = true
+        defer { syncInProgress = false }
+        let result: String
+        if lastError != nil {
+            result = zh ? "同步服务不可用，请先重试连接" : "Sync unavailable. Retry connection first."
+        } else if !settingsStore.terminalTrackingEnabled {
+            result = zh ? "实时同步已关闭" : "Live sync is off"
+        } else if let manualSync {
+            result = await manualSync()
+        } else {
+            result = zh ? "同步服务不可用" : "Sync service unavailable"
+        }
+        syncFeedback = result
+        feedbackTask?.cancel()
+        feedbackTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            self?.syncFeedback = nil
+        }
+        return result
     }
 
     @discardableResult
     public func reconcileITermTabs(
-        _ tabs: [DiscoveredTerminalTab], unavailableHosts: Set<HostAppKind> = []
+        _ tabs: [DiscoveredTerminalTab], unavailableHosts: Set<HostAppKind> = [], manual: Bool = false,
+        snapshotStartedAt: Date? = nil
     ) -> (added: Int, removed: Int) {
         guard settingsStore.terminalTrackingEnabled else { return (0, 0) }
         defer { updateAttention() }
+        if manual { manuallyDismissedTerminalIds.removeAll() }
         let liveIds = Set(tabs.map(\.workflowId))
         // Clean up dismissed memory for tabs that have actually been closed
         if unavailableHosts.isEmpty {
@@ -507,197 +554,26 @@ public final class WorkflowStore {
             policy: policy,
             ignoredWorkflowIds: manuallyDismissedTerminalIds,
             authoritativeHosts: HostAppAdapterRegistry.authoritativeHosts.subtracting(unavailableHosts),
+            snapshotStartedAt: snapshotStartedAt,
             now: Date()
         )
-        if engine.activeWorkflows.isEmpty {
-            isExpanded = false
-            isPinnedExpanded = false
-            isHovered = false
-            cancelHoverTasks()
-        }
+        resetIfEmpty()
         return result
     }
 
-    public func focusTerminalTab(for workflow: WorkflowState) {
-        guard let current = self.workflow(workflow.id), current.terminalTTY == workflow.terminalTTY,
-              current.hostApp == workflow.hostApp else { return }
-        if let event = pending.first(where: { $0.workflowID == workflow.id && !$0.seen }) {
-            lastPending = event.id
-            attention.viewed(event.id)
-        }
-        workReturn.disarm()
-        let origin = workReturn.capture()
-        let request = pending.first { $0.workflowID == workflow.id }
-        if canFocusTab(workflow), let app = workflow.terminalApp, let tty = workflow.terminalTTY {
-            if isExpanded {
-                collapse()
-            }
-            Task { [weak self] in
-                let sameApp = TerminalAppKind.from(bundleIdentifier: origin?.app.bundleIdentifier) == app
-                let (success, previous) = await Task.detached(priority: .userInitiated) {
-                    let previous = sameApp ? TerminalWindowInspector.inspectWindows(for: [app]).values.first {
-                        $0.isFocusedWindow && $0.isActiveTab
-                    } : nil
-                    return (TerminalWindowInspector.focusTab(app: app, tty: tty), previous)
-                }.value
-                if success {
-                    var target = origin
-                    target?.tab = previous
-                    self?.workReturn.arrived(from: target, at: app.bundleIdentifiers)
-                    if let self, self.settingsStore.attention.autoReturn, let request,
-                       self.pending.contains(where: { $0.id == request.id }) {
-                        self.workReturn.arm(.init(workflowID: workflow.id, request: request.id,
-                                                   turn: workflow.startedAt, app: app, tty: tty))
-                    }
-                    return
-                }
-                guard let self, !self.isExpanded,
-                      self.workflow(workflow.id)?.terminalTTY == tty else { return }
-                self.focusRow(workflow.id)
-                self.jumpFailedID = workflow.id
-            }
-            return
-        }
-
-        if let hostApp = workflow.hostApp {
-            if isExpanded {
-                collapse()
-            }
-            Task { [weak self] in
-                let success = await Self.activateHostApp(hostApp)
-                if success {
-                    self?.workReturn.arrived(from: origin, at: hostApp.bundleIdentifiers)
-                    return
-                }
-                guard let self, !self.isExpanded,
-                      self.workflow(workflow.id)?.hostApp == hostApp else { return }
-                self.focusRow(workflow.id)
-                self.jumpFailedID = workflow.id
-            }
-        }
-    }
-
-    func destinationLabel(for workflow: WorkflowState) -> String {
-        let zh = settingsStore.language == .zhHans
-        guard canFocusTerminalTab(for: workflow) else { return zh ? "定位任务" : "Locate task" }
-        if let host = workflow.hostApp, !canFocusTab(workflow) {
-            return zh ? "打开 \(host.displayName)" : "Open \(host.displayName)"
-        }
-        return zh ? "前往终端标签页" : "Go to terminal tab"
-    }
-
-    func unavailableLabel(for workflow: WorkflowState) -> String {
-        let zh = settingsStore.language == .zhHans
-        if let app = workflow.terminalApp, app.supportsWindowAutomation {
-            if !settingsStore.enableWindowAutomation {
-                return zh ? "开启窗口自动化后可跳转到 \(app.displayName) 标签页。" :
-                    "Enable Window Automation to jump to \(app.displayName) tabs."
-            }
-            return zh ? "无法定位标签页。请检查窗口自动化权限和终端会话。" :
-                "Could not locate this tab. Check Window Automation permissions and the terminal session."
-        }
-        return zh ? "当前会话无法精确跳转，请在原窗口处理。" :
-            "Direct navigation is unavailable. Respond in the original window."
-    }
-
-    public func canFocusTerminalTab(for workflow: WorkflowState?) -> Bool {
-        guard let workflow else { return false }
-        return canFocusTab(workflow) || workflow.hostApp != nil
-    }
-
-    private func canFocusTab(_ workflow: WorkflowState) -> Bool {
-        settingsStore.enableWindowAutomation && workflow.terminalApp?.supportsWindowAutomation == true
-            && workflow.terminalTTY?.isEmpty == false
-    }
-
-    private static func activateHostApp(_ hostApp: HostAppKind) async -> Bool {
-        for bundleId in hostApp.bundleIdentifiers {
-            if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).first(where: {
-                guard hostApp == .cursor || hostApp == .grokBuild else { return true }
-                return HostAppKind.fromApplicationPath($0.bundleURL?.path) == hostApp
-            }) {
-                return running.activate()
-            }
-        }
-        for appPath in hostApp.appPaths where FileManager.default.fileExists(atPath: appPath) {
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            do {
-                _ = try await NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: appPath), configuration: config)
-                return true
-            } catch { continue }
-        }
-        return false
-    }
-
-    var jumpTarget: WorkflowState? {
-        guard let primary = primaryWorkflow, canFocusTerminalTab(for: primary) else { return nil }
-        return primary
-    }
-
-    public func focusPrimaryTerminalTab() {
-        if !recap.isEmpty {
-            if let event = liveRecap.first {
-                openRecapEvent(event)
-            }
-        } else if let event = (isExpanded
-            ? attention.queue.allEvents.first(where: { $0.workflowID == primaryWorkflow?.id })
-            : alertTarget) {
-            visit(event)
-        } else if let jumpTarget {
-            focusTerminalTab(for: jumpTarget)
-        } else if let primary = primaryWorkflow {
-            focusRow(primary.id)
-            jumpFailedID = primary.id
-        }
-    }
-
-    public func cycleTabViaShortcut(step: Int) {
-        guard !activeWorkflows.isEmpty else { return }
-        if let targetId = WorkflowState.adjacentTabWorkflowId(
-            in: activeWorkflows,
-            currentId: primaryWorkflow?.id,
-            multiWindowPolicy: settingsStore.multiWindowPolicy,
-            step: step
-        ) {
-            focusRow(targetId)
-        } else {
-            openQueue()
-        }
-    }
-
-    public func cycleWindowViaShortcut(step: Int) {
-        guard !activeWorkflows.isEmpty else { return }
-        if let targetId = WorkflowState.adjacentWindowWorkflowId(
-            in: activeWorkflows,
-            currentId: primaryWorkflow?.id,
-            step: step
-        ) {
-            focusRow(targetId)
-        } else {
-            openQueue()
-        }
-    }
-
     public func toggleExpanded() {
-        guard primaryWorkflow != nil else { return }
-        cancelHoverTasks()
         if isExpanded {
             collapse()
         } else {
-            isPinnedExpanded = false
-            isExpanded = true
+            openOverview(pinned: false)
         }
     }
 
     public func toggleExpandedViaShortcut() {
-        guard primaryWorkflow != nil else { return }
-        cancelHoverTasks()
         if isExpanded {
             collapse()
         } else {
-            isPinnedExpanded = true
-            isExpanded = true
+            openOverview(pinned: true)
         }
     }
 
@@ -772,37 +648,11 @@ public final class WorkflowStore {
         hoverCollapseTask = nil
     }
 
-    private func cancelDismissTimer(for workflowId: String) {
-        dismissTasks[workflowId]?.cancel()
-        dismissTasks.removeValue(forKey: workflowId)
-    }
-
-    private func scheduleAutoDismissIfConfigured(for workflow: WorkflowState) {
-        cancelDismissTimer(for: workflow.id)
-        let configuredDelay: Double?
-        if let explicit = workflow.autoDismissSeconds, explicit > 0 {
-            configuredDelay = explicit
-        } else if !settingsStore.retainCompletedWorkflows {
-            configuredDelay = max(1.0, settingsStore.defaultAutoDismissSeconds)
-        } else {
-            configuredDelay = nil
-        }
-
-        guard let delay = configuredDelay, delay > 0 else {
-            return
-        }
-        let workflowId = workflow.id
-        dismissTasks[workflowId] = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(delay))
-            guard !Task.isCancelled else { return }
+    private func refreshDismissals() {
+        dismissals.update(items: activeWorkflows, settings: settingsStore.settings,
+                          held: isHovered && isExpanded, protected: peek + recap) { [weak self] ids in
             guard let self else { return }
-            while (self.isHovered && self.isExpanded) ||
-                    self.peek.contains(where: { $0.workflowID == workflowId }) ||
-                    self.recap.contains(where: { $0.workflowID == workflowId }) {
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
-            }
-            guard self.workflow(workflowId)?.status.isTerminal == true else { return }
-            self.dismiss(workflowId: workflowId)
+            for id in ids where self.workflow(id)?.status.isTerminal == true { self.dismiss(workflowId: id) }
         }
     }
 }

@@ -8,37 +8,54 @@ struct WorkOverviewView: View {
 
     var body: some View {
         let overview = store.overview
+        let counts = overview.counts
+        let total = zh ? "\(overview.rows.count) 个任务" : (overview.rows.count == 1 ? "1 task" : "\(overview.rows.count) tasks")
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                let waiting = overview.rows.filter { $0.group == .waiting }.count
-                let failed = overview.rows.filter { $0.group == .failure }.count
-                let running = overview.rows.filter { $0.item.status == .running }.count
-                if waiting > 0 {
-                    Text(zh ? "\(waiting) 待处理" : "\(waiting) pending").foregroundStyle(NeonPalette.waitingAmber)
-                }
-                if failed > 0 {
-                    Text(zh ? "\(failed) 失败" : "\(failed) failed").foregroundStyle(NeonPalette.failedCoral)
-                }
-                if running > 0 {
-                    Text(zh ? "\(running) 运行中" : "\(running) running").foregroundStyle(NeonPalette.runningCyan)
-                }
-                if waiting + failed + running == 0 {
-                    Text(zh ? "\(overview.rows.count) 个任务" : "\(overview.rows.count) tasks")
+            HStack(spacing: 10) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        if counts.waiting > 0 {
+                            Text(zh ? "\(counts.waiting) 待处理" : "\(counts.waiting) pending")
+                                .foregroundStyle(NeonPalette.waitingAmber)
+                        }
+                        if counts.failed > 0 {
+                            Text(zh ? "\(counts.failed) 失败" : "\(counts.failed) failed")
+                                .foregroundStyle(NeonPalette.failedCoral)
+                        }
+                        if counts.running > 0 {
+                            Text(zh ? "\(counts.running) 运行中" : "\(counts.running) running")
+                                .foregroundStyle(NeonPalette.runningCyan)
+                        }
+                        if counts.waiting + counts.failed + counts.running == 0 { Text(total) }
+                    }.fixedSize()
+                    Text(total)
                 }
                 Spacer(minLength: 0)
+                if counts.finished > 0 {
+                    Button { store.dismissCompleted() } label: {
+                        Text(zh ? "清除已结束" : "Clear finished")
+                            .font(.system(size: 12, weight: .medium))
+                            .frame(minHeight: 28).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel(zh ? "清除 \(counts.finished) 个已结束任务" :
+                        (counts.finished == 1 ? "Clear 1 finished task" : "Clear \(counts.finished) finished tasks"))
+                    .accessibilityHint(zh ? "保留待处理和运行中的任务" : "Keeps pending and running tasks")
+                    .fixedSize()
+                }
                 if store.privacy != .minimal && overview.rows.count > 1 {
                     Button { store.groupByProject.toggle() } label: {
                         Image(systemName: store.groupByProject ? "list.bullet" : "folder")
-                            .frame(width: 24, height: 24)
+                            .frame(width: 28, height: 28).contentShape(Rectangle())
                     }
                     .accessibilityLabel(store.groupByProject ? (zh ? "按状态分组" : "Group by status") : (zh ? "按项目分组" : "Group by project"))
                 }
                 Button { store.collapse() } label: {
-                    Image(systemName: "chevron.up").frame(width: 24, height: 24)
+                    Image(systemName: "chevron.up").frame(width: 28, height: 28).contentShape(Rectangle())
                 }
                 .accessibilityLabel(zh ? "收起" : "Collapse")
             }
             .font(.system(size: 13, weight: .semibold))
+            .lineLimit(1)
             .padding(.horizontal, 18)
             .frame(height: NotchMetrics.pendingHeaderHeight)
             ScrollViewReader { proxy in

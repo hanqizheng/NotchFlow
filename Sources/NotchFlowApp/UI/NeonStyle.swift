@@ -69,6 +69,7 @@ struct AnimatedStatusLogo: View {
     var enableNeon: Bool = true
 
     @State private var entranceScale: CGFloat = 1.0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var shakeOffset: CGFloat = 0
 
     var body: some View {
@@ -143,6 +144,7 @@ struct AnimatedStatusLogo: View {
     }
 
     private func triggerTerminalEntrance(for newStatus: WorkflowStatus) {
+        guard !reduceMotion else { return }
         withAnimation(.spring(response: 0.22, dampingFraction: 0.6)) {
             entranceScale = 1.16
         }

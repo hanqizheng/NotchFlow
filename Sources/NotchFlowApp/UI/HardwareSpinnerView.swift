@@ -20,7 +20,7 @@ struct HardwareSpinnerView: NSViewRepresentable {
             lineWidth: lineWidth,
             size: size,
             duration: duration,
-            isAnimating: isAnimating,
+            isAnimating: isAnimating && !context.environment.accessibilityReduceMotion,
             showCenterDot: showCenterDot
         )
         return view
@@ -32,7 +32,7 @@ struct HardwareSpinnerView: NSViewRepresentable {
             lineWidth: lineWidth,
             size: size,
             duration: duration,
-            isAnimating: isAnimating,
+            isAnimating: isAnimating && !context.environment.accessibilityReduceMotion,
             showCenterDot: showCenterDot
         )
     }

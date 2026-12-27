@@ -116,6 +116,7 @@ public struct AgentProcessObservationContext: Sendable {
 /// Complete discovery snapshot produced by an `AgentAdapter` for an open terminal tab.
 public struct AgentTabObservation: Sendable, Equatable {
     public var workflowId: String?
+    var nativeSessionID: String?
     public var title: String?
     public var summary: String?
     public var detail: String?
@@ -238,6 +239,9 @@ public protocol AgentAdapter: Sendable {
     /// Stat-only fingerprint entries emitted ONLY when at least one active process of this brand exists on the machine.
     /// Entries are automatically prefixed with `"agent:"` by `AgentAdapterRegistry`.
     func watchFingerprint(homeDir: URL) -> [String]
+    /// Use exact matches from the last full scan if available. Empty means the
+    /// caller lacks a complete mapping and the adapter must use its fallback.
+    func watchFingerprint(homeDir: URL, activeSessionIDs: Set<String>) -> [String]
 
     /// Fast heuristic on kernel `p_comm` (no `KERN_PROCARGS2` syscall) used during `quickTabFingerprint`
     /// to determine whether an active terminal process may belong to this brand.
@@ -251,6 +255,9 @@ public extension AgentAdapter {
     func knownSessionPids(homeDir: URL) -> Set<pid_t> { [] }
     func isBackgroundWorker(pid: pid_t, homeDir: URL) -> Bool { false }
     func watchFingerprint(homeDir: URL) -> [String] { [] }
+    func watchFingerprint(homeDir: URL, activeSessionIDs: Set<String>) -> [String] {
+        watchFingerprint(homeDir: homeDir)
+    }
     func matchesProcessComm(_ commLower: String) -> Bool {
         if commLower.utf8.contains(where: { "/ \t=".utf8.contains($0) }) {
             return BrandKind.detect(fromCommand: commLower) == brand
@@ -334,12 +341,13 @@ public enum AgentAdapterRegistry {
     /// avoiding linear directory-scan overhead while idle.
     public static func watchFingerprints(
         activeBrands: Set<BrandKind>,
-        homeDir: URL = FileManager.default.homeDirectoryForCurrentUser
+        homeDir: URL = FileManager.default.homeDirectoryForCurrentUser,
+        activeSessionIDs: [BrandKind: Set<String>] = [:]
     ) -> [String] {
         guard !activeBrands.isEmpty else { return [] }
         var result: [String] = []
         for adapter in allAdapters where activeBrands.contains(adapter.brand) {
-            let entries = adapter.watchFingerprint(homeDir: homeDir)
+            let entries = adapter.watchFingerprint(homeDir: homeDir, activeSessionIDs: activeSessionIDs[adapter.brand] ?? [])
             for entry in entries {
                 result.append("agent:\(adapter.brand.rawValue):\(entry)")
             }

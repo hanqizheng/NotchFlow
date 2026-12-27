@@ -64,6 +64,7 @@ public struct TerminalVisibilityPolicy: Sendable, Equatable {
         if let hostApp = tab.hostApp, !isHostAppEnabled(hostApp) {
             return false
         }
+        if tab.brand.isAIAgent, !isBrandEnabled(tab.brand) { return false }
 
         // Urgent user-attention prompts always surface regardless of window focus or duration filter.
         if existingState?.status.needsUserAttention == true || tab.attentionKind != nil {
@@ -77,13 +78,10 @@ public struct TerminalVisibilityPolicy: Sendable, Equatable {
 
         switch syncMode {
         case .agentsOnly:
-            guard tab.brand.isAIAgent else { return false }
-            return isBrandEnabled(tab.brand)
+            return tab.brand.isAIAgent
 
         case .activeTasksOnly:
-            if tab.brand.isAIAgent {
-                return isBrandEnabled(tab.brand)
-            }
+            if tab.brand.isAIAgent { return true }
             guard isBrandEnabled(tab.brand) else { return false }
             if tab.isIdleShell { return false }
             if isCommandIgnored(tab.rawCommand) { return false }
@@ -95,9 +93,7 @@ public struct TerminalVisibilityPolicy: Sendable, Equatable {
             return elapsed >= Double(minDurationSeconds)
 
         case .mirrorAllTabs:
-            if tab.brand.isAIAgent {
-                return isBrandEnabled(tab.brand)
-            }
+            if tab.brand.isAIAgent { return true }
             // Mirror mode shows every open tab (including idle shells), while still respecting brand toggles
             // for specialized non-shell runtimes and suppressing noise commands from flickering the title.
             if tab.isIdleShell {
@@ -251,7 +247,7 @@ public struct WorkflowEngine: Sendable, Equatable {
             attentionKind: attentionKind,
             now: now
         )
-        if status == .waitingForInput {
+        if status == .waitingForInput, activeWorkflows[idx].status == .waitingForInput {
             if let currentId = selectedWorkflowId,
                let current = activeWorkflows.first(where: { $0.id == currentId }),
                current.status.needsUserAttention {
@@ -352,7 +348,7 @@ public struct WorkflowEngine: Sendable, Equatable {
         state.terminalTabIndex = tab.tabIndex
         state.isInFocusedWindow = tab.isInFocusedWindow
         if !tab.recentActivities.isEmpty {
-            state.activityLog = Array(tab.recentActivities.suffix(WorkflowState.maxActivityLogEntries))
+            state.restoreActivities(tab.recentActivities, since: tab.startedAt)
         }
         if !tab.subagents.isEmpty {
             state.subagents = Array(tab.subagents.suffix(WorkflowState.maxSubagents))
@@ -365,7 +361,9 @@ public struct WorkflowEngine: Sendable, Equatable {
         } else if let attention = tab.attentionKind {
             state.status = .waitingForInput
             state.attentionKind = attention
-            if let lastIdx = state.activityLog.indices.last {
+            // An existing tool may have requested permission after a newer tool started.
+            if !state.activityLog.contains(where: { $0.status == .waitingForInput }),
+               let lastIdx = state.activityLog.indices.last, !state.activityLog[lastIdx].status.isTerminal {
                 state.activityLog[lastIdx].status = .waitingForInput
             }
         }
@@ -428,6 +426,7 @@ public struct WorkflowEngine: Sendable, Equatable {
         policy: TerminalVisibilityPolicy,
         ignoredWorkflowIds: Set<String> = [],
         authoritativeHosts: Set<HostAppKind> = [],
+        snapshotStartedAt: Date? = nil,
         now: Date = Date()
     ) -> (added: Int, removed: Int) {
         let hasWindowFocusInfo = tabs.contains(where: { $0.windowId != nil })
@@ -448,9 +447,19 @@ public struct WorkflowEngine: Sendable, Equatable {
         let reconciledADEHosts = authoritativeHosts.union(tabs.compactMap(\.hostApp))
         var removed = 0
         var nextRecheck: Date?
+        // A scan can spend seconds in window automation. An empty snapshot
+        // and a timestamp-less idle signal must not undo IPC received meanwhile.
+        func predatesUpdate(_ item: WorkflowState) -> Bool {
+            guard let snapshotStartedAt, item.updatedAt >= snapshotStartedAt else { return false }
+            let retry = now.addingTimeInterval(1.5)
+            nextRecheck = min(nextRecheck ?? retry, retry)
+            return true
+        }
         let staleIds = activeWorkflows.compactMap { wf -> String? in
             guard wf.isTerminalManaged else { return nil }
-            if liveIds.contains(wf.id) { return nil }
+            if liveIds.contains(wf.id) || predatesUpdate(wf) { return nil }
+            // A disabled agent must not be retained by the grace period for new host sessions.
+            if let brand = wf.brand, brand.isAIAgent, !policy.isBrandEnabled(brand) { return wf.id }
             // Headless ADE sessions (e.g. Orca) are reconciled against their own `HostAppAdapter`.
             // - For authoritative hosts (registered in `HostAppAdapterRegistry`), quitting the host or closing
             //   all of its tabs yields 0 tabs in the scan and evicts the host's cards cleanly.
@@ -471,15 +480,10 @@ public struct WorkflowEngine: Sendable, Equatable {
                 }
                 return wf.id
             }
-            // Never silently evict an active waitingForInput card if its process hasn't exited yet
-            // unless the TTY itself disappeared from the raw discovered list.
-            if wf.status.needsUserAttention,
-               tabs.contains(where: { $0.workflowId == wf.id }) {
-                return nil
-            }
+            // Enabled waiting tabs already bypass timing and focus filters in shouldDisplay.
             return wf.id
         }
-        nextHostRecheck = nextRecheck
+        defer { nextHostRecheck = nextRecheck }
         for staleId in staleIds {
             observedHostIds.remove(staleId)
             if let idx = activeWorkflows.firstIndex(where: { $0.id == staleId }) {
@@ -496,6 +500,7 @@ public struct WorkflowEngine: Sendable, Equatable {
         for tab in visibleTabs {
             guard !ignoredWorkflowIds.contains(tab.workflowId) else { continue }
             if let existingIdx = activeWorkflows.firstIndex(where: { $0.id == tab.workflowId }) {
+                guard !predatesUpdate(activeWorkflows[existingIdx]) else { continue }
                 // Keep terminal & ADE host topology metadata synchronized in place
                 if let hostApp = tab.hostApp {
                     activeWorkflows[existingIdx].hostApp = hostApp
@@ -529,7 +534,7 @@ public struct WorkflowEngine: Sendable, Equatable {
 
                 // Backfill sparse seeded activity details when richer transcript/hook context arrives
                 if activeWorkflows[existingIdx].activityLog.count <= 1 && tab.recentActivities.count > activeWorkflows[existingIdx].activityLog.count {
-                    activeWorkflows[existingIdx].activityLog = Array(tab.recentActivities.suffix(WorkflowState.maxActivityLogEntries))
+                    activeWorkflows[existingIdx].restoreActivities(tab.recentActivities, since: tab.startedAt)
                 }
                 if !tab.subagents.isEmpty && !activeWorkflows[existingIdx].status.isTerminal {
                     Self.mergeDiscoveredSubagents(tab.subagents, into: &activeWorkflows[existingIdx].subagents)
@@ -601,7 +606,7 @@ public struct WorkflowEngine: Sendable, Equatable {
                         activeWorkflows[existingIdx].currentDetail = tab.currentDetail
                         activeWorkflows[existingIdx].subagents = Array(tab.subagents.suffix(WorkflowState.maxSubagents))
                         if !tab.recentActivities.isEmpty {
-                            activeWorkflows[existingIdx].activityLog = Array(tab.recentActivities.suffix(WorkflowState.maxActivityLogEntries))
+                            activeWorkflows[existingIdx].restoreActivities(tab.recentActivities, since: tab.startedAt)
                         }
                     }
                 }
@@ -630,10 +635,13 @@ public struct WorkflowEngine: Sendable, Equatable {
                         let resolvedAction = signalAction?.trimmingCharacters(in: .whitespacesAndNewlines)
                         let nextAction = (resolvedAction?.isEmpty == false) ? resolvedAction! : tab.currentAction
                         let nextDetail = signalDetail ?? tab.currentDetail
+                        let pending = tab.recentActivities.last { $0.status == .waitingForInput }
+                        let current = previous.activityLog.last { $0.status == .waitingForInput }
                         if activeWorkflows[existingIdx].status != .waitingForInput
                             || activeWorkflows[existingIdx].attentionKind != attention
                             || activeWorkflows[existingIdx].currentAction != nextAction
-                            || activeWorkflows[existingIdx].currentDetail != nextDetail {
+                            || activeWorkflows[existingIdx].currentDetail != nextDetail
+                            || (pending != nil && pending?.id != current?.id) {
                             activeWorkflows[existingIdx].status = .waitingForInput
                             activeWorkflows[existingIdx].attentionKind = attention
                             activeWorkflows[existingIdx].finishedAt = nil
@@ -641,8 +649,13 @@ public struct WorkflowEngine: Sendable, Equatable {
                                 activeWorkflows[existingIdx].currentAction = nextAction
                                 activeWorkflows[existingIdx].currentDetail = nextDetail
                             }
-                            if let lastIdx = activeWorkflows[existingIdx].activityLog.indices.last,
-                               !activeWorkflows[existingIdx].activityLog[lastIdx].status.isTerminal {
+                            if let pending {
+                                activeWorkflows[existingIdx].recordActivity(
+                                    entryId: pending.id, action: nextAction, detail: nextDetail,
+                                    status: .waitingForInput, attentionKind: attention, now: tab.signalAt ?? now
+                                )
+                            } else if let lastIdx = activeWorkflows[existingIdx].activityLog.indices.last,
+                                      !activeWorkflows[existingIdx].activityLog[lastIdx].status.isTerminal {
                                 activeWorkflows[existingIdx].activityLog[lastIdx].status = .waitingForInput
                             }
                             activeWorkflows[existingIdx].updatedAt = tab.signalAt ?? now
@@ -660,9 +673,8 @@ public struct WorkflowEngine: Sendable, Equatable {
                        activeWorkflows[existingIdx].status == .waitingForInput {
                         activeWorkflows[existingIdx].status = .running
                         activeWorkflows[existingIdx].attentionKind = nil
-                        if let lastIdx = activeWorkflows[existingIdx].activityLog.indices.last,
-                           activeWorkflows[existingIdx].activityLog[lastIdx].status == .waitingForInput {
-                            activeWorkflows[existingIdx].activityLog[lastIdx].status = .running
+                        if let waiting = activeWorkflows[existingIdx].activityLog.lastIndex(where: { $0.status == .waitingForInput }) {
+                            activeWorkflows[existingIdx].activityLog[waiting].status = .running
                         }
                         activeWorkflows[existingIdx].updatedAt = tab.signalAt ?? now
                     }

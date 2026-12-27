@@ -12,6 +12,7 @@ public struct HookBridgeSessionState: Codable, Sendable, Equatable {
     public var retiredSubagentIds: [String]?
     public var attentionKind: AttentionKind?
     public var pendingEntryID: String?
+    var turnToolIDs: [Data]?
     public var lastEventAt: Double?
     public var nativeSessionId: String?
     public var lastTurnStartedAt: Double?
@@ -258,6 +259,7 @@ public enum HookBridgeProcessor {
 
         let prior = state
         var emitted: [IPCRequest] = []
+        var cacheOnly = false
         func push(_ req: IPCRequest) {
             emitted.append(req)
         }
@@ -266,34 +268,12 @@ public enum HookBridgeProcessor {
             state.lastStatus = status == .waitingForInput ? .waitingForInput : .running
             state.attentionKind = kind
             state.pendingEntryID = status == .waitingForInput ? id : nil
-            let now = context.now
             state.lastAction = action
             state.lastDetail = detail
-            var list = state.recentActivities ?? []
-            if status.isTerminal {
-                for idx in list.indices where list[idx].status == .waitingForInput && list[idx].id != id {
-                    list[idx].status = .succeeded
-                }
-            }
-            if status == .running || status == .waitingForInput {
-                for idx in list.indices where (list[idx].status == .running || list[idx].status == .waitingForInput) && list[idx].id != id {
-                    list[idx].status = .succeeded
-                }
-            }
-            if let existing = list.firstIndex(where: { $0.id == id }) {
-                list[existing].label = action
-                if let detail {
-                    list[existing].detail = detail
-                }
-                list[existing].status = status
-                list[existing].timestamp = now
-            } else {
-                list.append(ActivityEntry(id: id, label: action, detail: detail, status: status, timestamp: now))
-                if list.count > WorkflowState.maxActivityLogEntries {
-                    list.removeFirst(list.count - WorkflowState.maxActivityLogEntries)
-                }
-            }
-            state.recentActivities = list
+            if state.recentActivities == nil { state.recentActivities = [] }
+            state.recentActivities?.record(ActivityEntry(
+                id: id, label: action, detail: detail, status: status, timestamp: context.now
+            ))
         }
 
         func recordSubagent(
@@ -361,6 +341,7 @@ public enum HookBridgeProcessor {
             state.lastStatus = status
             state.attentionKind = nil
             state.pendingEntryID = nil
+            state.turnToolIDs = nil
             state.lastMessage = message
             if let message, !message.isEmpty {
                 state.lastAction = message
@@ -398,6 +379,7 @@ public enum HookBridgeProcessor {
             setPrompt(promptId)
             state.turn += 1
             state.stepSeq = 0
+            state.turnToolIDs = nil
             if let previous = state.subagents {
                 let finished = previous.filter { $0.status.isTerminal }.map(\.id)
                 state.retiredSubagentIds = Array(((state.retiredSubagentIds ?? []) + finished).suffix(32))
@@ -452,6 +434,7 @@ public enum HookBridgeProcessor {
 
         switch normalized.event {
         case .sessionStarted(let prompt):
+            cacheOnly = true
             if state.initialTitle == nil, let prompt, !prompt.isEmpty {
                 state.initialTitle = AgentParsingHelpers.shortText(prompt, limit: 36)
             }
@@ -465,6 +448,7 @@ public enum HookBridgeProcessor {
 
         case .toolStarted(let id, let action, let detail, let prompt):
             let wid = ensureStarted(prompt: prompt)
+            TurnTools.remember(id, in: &state.turnToolIDs)
             state.stepSeq += 1
             let entryId = (id?.isEmpty == false) ? id! : "tool-\(state.stepSeq)"
             push(.activity(
@@ -476,10 +460,20 @@ public enum HookBridgeProcessor {
             ))
             recordRecent(id: entryId, action: action, detail: detail, status: .running)
 
-        case .attentionRequested(let entryId, let action, let detail, let kind, let prompt):
+        case .attentionRequested(let normalizedID, let action, let detail, let kind, let prompt):
+            // Claude can announce an existing tool prompt again as a Notification.
+            // Keep the original tool ID and wait time so a parallel tool's result
+            // cannot answer it. A separate tool or a change of kind is a new request.
+            let isClaudeNotice = brand == .claude
+                && (rawEvent["hook_event_name"] as? String)?.lowercased() == "notification"
+            let entryId = normalizedID ?? (isClaudeNotice ? rawEvent["tool_use_id"] as? String : nil)
+            if isClaudeNotice, state.started, state.lastStatus == .waitingForInput, state.attentionKind == kind,
+               let pending = state.pendingEntryID, pending != "attn-\(state.stepSeq)",
+               (entryId ?? "").isEmpty || entryId == pending { return ignored }
             if let entryId, state.lastStatus == .waitingForInput, state.pendingEntryID == entryId,
                state.attentionKind == kind, state.lastAction == action, state.lastDetail == detail { return ignored }
             let wid = ensureStarted(prompt: prompt)
+            TurnTools.remember(entryId, in: &state.turnToolIDs)
             state.stepSeq += 1
             let resolvedId = (entryId?.isEmpty == false) ? entryId! : "attn-\(state.stepSeq)"
             push(.activity(
@@ -500,7 +494,7 @@ public enum HookBridgeProcessor {
                 state.lastTurnFinishedAt = context.now.timeIntervalSince1970
                 settleRecent(status: .succeeded, message: nil)
             } else {
-                let resolvedId = (entryId?.isEmpty == false) ? entryId! : "attn-\(state.stepSeq)"
+                let resolvedId = (entryId?.isEmpty == false) ? entryId! : state.pendingEntryID ?? "attn-\(state.stepSeq)"
                 push(.activity(
                     workflowId: state.workflowId,
                     entryId: resolvedId,
@@ -513,8 +507,18 @@ public enum HookBridgeProcessor {
 
         case .toolFinished(let id, let action, let detail, let failed):
             guard state.started else { break }
-            let entryId = (id?.isEmpty == false) ? id! : "tool-\(state.stepSeq)"
+            let entryId = (id?.isEmpty == false) ? id! : state.pendingEntryID ?? "tool-\(state.stepSeq)"
             let stepStatus: StepStatus = failed ? .failed : .succeeded
+            if state.lastStatus == .waitingForInput,
+               TurnTools.isEarlierResult(id, pending: state.pendingEntryID, known: state.turnToolIDs) {
+                // An older listener or one that missed the start would interpret
+                // a normal activity as an answer. Preserve the prompt and its time.
+                state.recentActivities?.record(ActivityEntry(
+                    id: entryId, label: action, detail: detail, status: stepStatus, timestamp: context.now
+                ), historyOnly: true)
+                cacheOnly = true
+                break
+            }
             push(.activity(
                 workflowId: state.workflowId,
                 entryId: entryId,
@@ -634,8 +638,8 @@ public enum HookBridgeProcessor {
             persist()
             do {
                 try deliver(emitted)
-            } catch UnixSocketError.serverError(let message) where
-                prior.started && emitted.count == 1 && message == IPCResponse.unknownWorkflow(prior.workflowId).error {
+            } catch let error as UnixSocketError where
+                prior.started && emitted.count == 1 && error.isUnknownWorkflow(prior.workflowId) {
                 // Only an explicit rejection proves the event wasn't applied. Never
                 // replay a timed-out request or restart a turn in the local reducer.
                 let title = prior.initialTitle ?? projectDirName ?? brand.displayName
@@ -647,7 +651,8 @@ public enum HookBridgeProcessor {
                 var recovery: [IPCRequest] = [.start(workflow: definition)]
                 if prior.lastStatus == .waitingForInput {
                     recovery.append(.activity(
-                        workflowId: prior.workflowId, entryId: prior.recentActivities?.last(where: { $0.status == .waitingForInput })?.id,
+                        workflowId: prior.workflowId,
+                        entryId: prior.pendingEntryID ?? prior.recentActivities?.last(where: { $0.status == .waitingForInput })?.id,
                         action: prior.lastAction ?? title, detail: prior.lastDetail, status: .waitingForInput,
                         attentionKind: prior.attentionKind
                     ))
@@ -662,7 +667,7 @@ public enum HookBridgeProcessor {
             } catch {
                 // Hooks are best effort. Keep the local snapshot even while the app is offline.
             }
-        } else if case .sessionStarted = normalized.event {
+        } else if cacheOnly {
             persist()
         }
         return HookBridgeOutcome(requests: emitted, stdoutText: stdoutText, host: state.hostApp)

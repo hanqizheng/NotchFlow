@@ -26,6 +26,10 @@ final class GlobalHotKeyManager {
 
     func register(action: Action, binding: ShortcutBinding, onTrigger: @escaping () -> Void) {
         unregister(action: action)
+        guard binding.isEnabled else {
+            onRegistrationResult?(action, nil)
+            return
+        }
         let ref = registerSystemHotKey(action: action, binding: binding)
         handleRegistration(action: action, binding: binding, ref: ref, onTrigger: onTrigger)
     }

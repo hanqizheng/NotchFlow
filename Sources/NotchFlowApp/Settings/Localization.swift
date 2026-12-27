@@ -271,11 +271,11 @@ enum L10n {
     }
 
     static func retainCompletedDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "保留直到手动关闭，关闭后将自动收起" : "Stay visible until dismissed, or auto-hide"
+        lang == .zhHans ? "在总览中保留结果，直到手动清除。任务指定的自动清除时间优先。" : "Keep results in the overview until you clear them. Task-specific timeouts take priority."
     }
 
     static func autoDismissDelayTitle(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "自动收起延迟" : "Auto-Hide Delay"
+        lang == .zhHans ? "自动清除延迟" : "Auto-Clear Delay"
     }
 
     static func historyLimitTitle(_ lang: AppLanguage) -> String {
@@ -472,7 +472,7 @@ enum L10n {
     }
 
     static func integrationsBannerDesc(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "自动检测已安装的 AI CLI 与终端，写入非破坏性 Hook" : "Detect installed AI CLIs and terminals, wire non-destructive hooks"
+        lang == .zhHans ? "重新扫描仅检查状态。检测并接入会更新支持的 AI CLI 与终端配置。" : "Rescan checks status only. Scan & Connect updates supported agent and terminal configurations."
     }
 
     static func installAll(_ lang: AppLanguage) -> String {
@@ -567,7 +567,7 @@ enum L10n {
     }
 
     static func protocolHeader(_ lang: AppLanguage) -> String {
-        lang == .zhHans ? "CLI 与本地协议" : "CLI & Local Protocol"
+        lang == .zhHans ? "高级 · CLI 与本地协议" : "Advanced · CLI & Local Protocol"
     }
 
     static func socketStatusTitle(_ lang: AppLanguage) -> String {

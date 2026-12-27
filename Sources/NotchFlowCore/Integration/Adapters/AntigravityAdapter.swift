@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SQLite3
 
@@ -145,6 +146,7 @@ public struct AntigravityAdapter: AgentAdapter {
         }
 
         obs.workflowId = match.state.workflowId
+        obs.nativeSessionID = match.sessionId
         obs.applyHookState(match.state, now: context.now)
 
         // Antigravity CLI does not emit a PermissionRequest hook when pausing for user approval
@@ -177,23 +179,42 @@ public struct AntigravityAdapter: AgentAdapter {
     }
 
     public func watchFingerprint(homeDir: URL) -> [String] {
-        let dir = homeDir.appendingPathComponent(".gemini/antigravity-cli/conversations")
-        guard let urls = try? FileManager.default.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
+        watchFingerprint(homeDir: homeDir, activeSessionIDs: [])
+    }
+
+    public func watchFingerprint(homeDir: URL, activeSessionIDs: Set<String>) -> [String] {
+        let dir = homeDir.appendingPathComponent(".gemini/antigravity-cli/conversations").path
+        var entries: [String] = []
+        func observe(_ path: String, name: String, directory: Bool = false) {
+            var info = stat()
+            guard lstat(path, &info) == 0,
+                  info.st_mode & S_IFMT == (directory ? S_IFDIR : S_IFREG) else { return }
+            let time = info.st_mtimespec
+            entries.append("\(name):\(info.st_ino):\(time.tv_sec):\(time.tv_nsec):\(info.st_size)")
         }
-        return urls
-            .filter { $0.pathExtension == "db" || $0.lastPathComponent.hasSuffix(".db-wal") }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
-            .map { url in
-                let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-                let mtime = vals?.contentModificationDate?.timeIntervalSince1970 ?? 0
-                let size = vals?.fileSize ?? 0
-                return "\(url.lastPathComponent):\(Int(mtime * 10)):\(size)"
+
+        // An atomic hook-state update can attach an existing conversation to a tab
+        // without creating any new DB files. The next full scan resolves its ID.
+        observe(homeDir.appendingPathComponent("Library/Caches/NotchFlow/agent-sessions").path,
+                name: "hooks", directory: true)
+        if !activeSessionIDs.isEmpty, activeSessionIDs.allSatisfy(Self.isValidConversationID) {
+            observe(dir, name: "conversations", directory: true)
+            for id in activeSessionIDs.sorted() {
+                observe("\(dir)/\(id).db", name: "\(id).db")
+                observe("\(dir)/\(id).db-wal", name: "\(id).db-wal")
             }
+        } else {
+            // Legacy or partially matched tabs must still see in-place WAL writes.
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
+            for name in names.sorted() where !name.hasPrefix(".") && (name.hasSuffix(".db") || name.hasSuffix(".db-wal")) {
+                observe("\(dir)/\(name)", name: name)
+            }
+        }
+        return entries
+    }
+
+    private static func isValidConversationID(_ id: String) -> Bool {
+        !id.isEmpty && !id.contains("/") && !id.contains("..") && !id.utf8.contains(0)
     }
 
     // MARK: - Antigravity Payload & SQLite Waiting Step Inspection
@@ -230,9 +251,7 @@ public struct AntigravityAdapter: AgentAdapter {
         conversationId: String,
         conversationsDir: URL? = nil
     ) -> StepObservation {
-        guard !conversationId.isEmpty,
-              !conversationId.contains("/"),
-              !conversationId.contains("..") else {
+        guard isValidConversationID(conversationId) else {
             return .unavailable
         }
         let baseDir = conversationsDir ?? FileManager.default.homeDirectoryForCurrentUser

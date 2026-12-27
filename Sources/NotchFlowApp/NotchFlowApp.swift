@@ -26,7 +26,14 @@ final class AppCoordinator {
     }
 
     func start() {
+        guard socketServer == nil else { return }
         NSApp.setActivationPolicy(.accessory)
+        settingsStore.retryConnection = { [weak self] in self?.start() }
+        // Only the instance owning the socket may register global shortcuts,
+        // install hooks or write integration files.
+        guard startIPCServer() else { return }
+        settingsStore.reloadIfChanged()
+        settingsStore.integrationWritesAllowed = true
         settingsStore.openAttentionSettings = { [weak self] in
             self?.store.collapse()
             self?.settingsStore.selectedSection = .attention
@@ -42,7 +49,6 @@ final class AppCoordinator {
         store.attention.loadStatistics(.standard)
         store.attention.start()
         panelController.show()
-        startIPCServer()
         let maintenance = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
         maintenance.schedule(deadline: .now(), repeating: .seconds(86400), leeway: .seconds(600))
         maintenance.setEventHandler { @Sendable in
@@ -65,15 +71,14 @@ final class AppCoordinator {
                 self?.store.hostExited(host)
             }
         }
-        if settingsStore.autoConnectNativeHooks {
-            _ = try? IntegrationManager.autoConnectDetectedNativeHooks(cliBinaryPath: BundledCLI.path)
-        }
+        settingsStore.refreshIntegrations(cliBinaryPath: BundledCLI.path, autoConnect: settingsStore.autoConnectNativeHooks)
         if settingsStore.terminalTrackingEnabled && settingsStore.syncExistingTerminalTabsOnLaunch {
             tabSyncMonitor.start()
         }
     }
 
     func stop() {
+        settingsStore.integrationWritesAllowed = false
         if let hostExitObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(hostExitObserver)
             self.hostExitObserver = nil
@@ -94,17 +99,11 @@ final class AppCoordinator {
     }
 
     private func bindTerminalSyncSettings() {
-        settingsStore.onTerminalSyncSettingsChanged = { [weak self] in
+        store.onTrackingChanged = { [weak self] in
             guard let self else { return }
-            for host in HostAppKind.allCases where !self.settingsStore.isHostAppEnabled(host) {
-                self.store.hostExited(host)
-            }
-            self.store.updateAttention()
+            self.tabSyncMonitor.stop()
             if self.settingsStore.terminalTrackingEnabled && self.settingsStore.syncExistingTerminalTabsOnLaunch {
                 self.tabSyncMonitor.start()
-                self.tabSyncMonitor.triggerReconcile(forceApply: true)
-            } else {
-                self.tabSyncMonitor.stop()
             }
         }
     }
@@ -208,7 +207,7 @@ final class AppCoordinator {
         settingsStore.onReturnShortcutChanged?(settingsStore.returnShortcut)
     }
 
-    private func startIPCServer() {
+    private func startIPCServer() -> Bool {
         let socketPath = NotchFlowIPC.defaultSocketPath
         let store = self.store
         let server = UnixSocketServer(socketPath: socketPath) { request in
@@ -221,8 +220,10 @@ final class AppCoordinator {
             try server.start()
             self.socketServer = server
             store.setSocketStatus(socketPath)
+            return true
         } catch {
             store.setSocketStatus("Error", error: error.localizedDescription)
+            return false
         }
     }
 }
@@ -393,6 +394,9 @@ private struct MenuBarContentView: View {
     let onOpenSettings: () -> Void
 
     private var lang: AppLanguage { settingsStore.language }
+    private func hint(_ binding: ShortcutBinding) -> String {
+        binding.isEnabled ? "  " + binding.displayLabel : ""
+    }
 
     var body: some View {
         Group {
@@ -404,7 +408,12 @@ private struct MenuBarContentView: View {
 
             Divider()
 
-            Button("\(L10n.menuToggleIsland(visible: settingsStore.islandEnabled, lang: lang))  (\(settingsStore.toggleShortcut.displayLabel))") {
+            if let error = store.lastError {
+                Text(error)
+                Button(lang == .zhHans ? "重试连接" : "Retry connection") { settingsStore.retryConnection?() }
+            }
+            if let issue = settingsStore.configurationIssue { Text(issue) }
+            Button(L10n.menuToggleIsland(visible: settingsStore.islandEnabled, lang: lang) + hint(settingsStore.toggleShortcut)) {
                 settingsStore.toggleIslandEnabled()
             }
 
@@ -415,17 +424,17 @@ private struct MenuBarContentView: View {
             }
 
             if !store.activeWorkflows.isEmpty {
-                Button((lang == .zhHans ? "任务总览  " : "Overview  ") + settingsStore.expandShortcut.displayLabel) {
+                Button((lang == .zhHans ? "任务总览" : "Overview") + hint(settingsStore.expandShortcut)) {
                     store.openQueue()
                 }
             }
             if let name = store.workReturn.name {
-                Button((lang == .zhHans ? "返回 \(name)  " : "Back to \(name)  ") + settingsStore.returnShortcut.displayLabel) {
+                Button((lang == .zhHans ? "返回 \(name)" : "Back to \(name)") + hint(settingsStore.returnShortcut)) {
                     store.returnToWork()
                 }
             }
             if store.attention.queue.next(after: nil) != nil {
-                Button((lang == .zhHans ? "下一个待办  " : "Next request  ") + settingsStore.nextPendingShortcut.displayLabel) {
+                Button((lang == .zhHans ? "下一个待办" : "Next request") + hint(settingsStore.nextPendingShortcut)) {
                     store.nextPending()
                 }
             }
@@ -445,10 +454,11 @@ private struct MenuBarContentView: View {
                 WaitSummary(store: store)
             }
 
-            Button(L10n.menuSyncTabs(lang)) {
-                settingsStore.islandEnabled = true
-                _ = store.syncExistingITermTabs()
+            Button(store.syncInProgress ? (lang == .zhHans ? "同步中…" : "Syncing…") : L10n.menuSyncTabs(lang)) {
+                Task { await store.syncNow() }
             }
+            .disabled(store.syncInProgress || store.lastError != nil || !settingsStore.terminalTrackingEnabled)
+            if let feedback = store.syncFeedback { Text(feedback) }
 
             Divider()
 

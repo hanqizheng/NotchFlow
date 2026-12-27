@@ -19,6 +19,25 @@ final class SocketOwnershipTests: XCTestCase {
         UnixSocketServer(socketPath: path) { _ in .success(activeCount: count) }
     }
 
+    func testUnknownWorkflowCodeSurvivesTransportAndLegacyRepliesDecode() throws {
+        let legacy = try NDJSONCodec.decodeLine(IPCResponse.self, from: Data(
+            #"{"ok":false,"protocolVersion":2,"error":"Unknown workflowId 'job'"}"#.utf8))
+        XCTAssertNil(legacy.errorCode)
+        let server = UnixSocketServer(socketPath: path) { _ in
+            var reply = IPCResponse.unknownWorkflow("job")
+            reply.error = "任务不存在"
+            return reply
+        }
+        try server.start()
+        defer { server.stop() }
+        XCTAssertThrowsError(try UnixSocketClient.sendOnce(.finish(workflowId: "job", message: nil),
+                                                            socketPath: path)) { error in
+            guard case UnixSocketError.serverError(let message, let code) = error else { return XCTFail() }
+            XCTAssertEqual(message, "任务不存在")
+            XCTAssertEqual(code, "unknownWorkflow")
+        }
+    }
+
     func testStopBeforeStartAndFailedStartPreserveRegularFile() throws {
         let file = URL(fileURLWithPath: path)
         try Data("keep".utf8).write(to: file)

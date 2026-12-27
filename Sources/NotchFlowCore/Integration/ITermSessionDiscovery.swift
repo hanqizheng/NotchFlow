@@ -3,6 +3,9 @@ import Foundation
 
 public struct DiscoveredTerminalTab: Sendable, Equatable {
     public let workflowId: String
+    /// A workflow ID may be truncated in old hook caches. Always watch the
+    /// native conversation filename obtained by the adapter's full scan.
+    public let antigravityConversationID: String?
     public let tty: String
     /// Process ID of the tab's root shell (or foreground process) for lifecycle exit monitoring.
     public let shellPid: pid_t
@@ -86,9 +89,11 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
         isInFocusedWindow: Bool = true,
         hostIdleAt: Date? = nil,
         startedAt: Date,
-        finishedAt: Date? = nil
+        finishedAt: Date? = nil,
+        antigravityConversationID: String? = nil
     ) {
         self.workflowId = workflowId
+        self.antigravityConversationID = brand == .antigravity && terminalApp != nil ? antigravityConversationID : nil
         self.tty = tty
         self.shellPid = shellPid > 0 ? shellPid : pid
         self.pid = pid
@@ -154,7 +159,8 @@ public struct DiscoveredTerminalTab: Sendable, Equatable {
             tabIndex: meta.tabIndex,
             isInFocusedWindow: meta.isFocusedWindow,
             startedAt: startedAt,
-            finishedAt: finishedAt
+            finishedAt: finishedAt,
+            antigravityConversationID: antigravityConversationID
         )
     }
 }
@@ -247,24 +253,32 @@ public enum TerminalSessionDiscovery {
     public static func quickTabFingerprint(
         enabledTerminals: Set<TerminalAppKind> = Set(TerminalAppKind.allCases),
         enabledHostApps: Set<HostAppKind> = Set(HostAppKind.allCases),
-        resolvedAgents: [pid_t: BrandKind] = [:]
+        resolvedAgents: [pid_t: BrandKind] = [:],
+        activeAntigravityIDs: Set<String> = []
     ) -> [String] {
+        guard !enabledTerminals.isEmpty || !enabledHostApps.isEmpty else { return [] }
         let procs = listAllUserProcesses()
         guard !procs.isEmpty else { return [] }
-        let byPid = Dictionary(uniqueKeysWithValues: procs.map { ($0.pid, $0) })
 
         var ttyEntries: [String] = []
         var activeComms: [String] = []
         var nodePids: [pid_t] = []
+        var activeBrands = Set<BrandKind>()
+        var antigravityTabs = 0
 
         if !enabledTerminals.isEmpty {
             let roots = terminalRootPids(from: procs, enabledTerminals: enabledTerminals)
             if !roots.isEmpty {
+                let byPid = Dictionary(uniqueKeysWithValues: procs.map { ($0.pid, $0) })
                 var byTTY: [dev_t: (TerminalAppKind, [ProcRecord])] = [:]
-                for p in procs where p.ttyDev != 0 && p.ttyDev != -1 {
+                for p in procs where p.ttyDev != 0 && p.ttyDev != -1 && p.comm != "login" {
                     if let app = ancestorTerminal(pid: p.pid, ttyDev: p.ttyDev, roots: roots, byPid: byPid) {
                         byTTY[p.ttyDev, default: (app, [])].1.append(p)
                         activeComms.append(p.comm)
+                        if let brand = resolvedAgents[p.pid] {
+                            activeBrands.insert(brand)
+                            if brand == .antigravity { antigravityTabs += 1 }
+                        }
                         if p.comm.lowercased() == "node" { nodePids.append(p.pid) }
                     }
                 }
@@ -280,17 +294,21 @@ public enum TerminalSessionDiscovery {
             }
         }
 
-        var activeBrands = AgentAdapterRegistry.activeBrands(forProcessComms: activeComms)
+        activeBrands.formUnion(AgentAdapterRegistry.activeBrands(forProcessComms: activeComms))
         // A generic node process is insufficient evidence to scan every agent.
         // A newly registered Claude PID is detectable even before the next full scan.
         for pid in nodePids {
-            if let brand = resolvedAgents[pid] { activeBrands.insert(brand) }
             if !activeBrands.contains(.claude) {
                 let file = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/sessions/\(pid).json")
                 if FileManager.default.fileExists(atPath: file.path) { activeBrands.insert(.claude) }
             }
         }
-        let adapterEntries = AgentAdapterRegistry.watchFingerprints(activeBrands: activeBrands)
+        // Keep full coverage if a second live tab has no matched hook state yet.
+        let ids = antigravityTabs > activeAntigravityIDs.count ? [] : activeAntigravityIDs
+        let adapterEntries = AgentAdapterRegistry.watchFingerprints(
+            activeBrands: activeBrands, activeSessionIDs: [.antigravity: ids]
+        )
+        guard !enabledHostApps.isEmpty else { return ttyEntries + adapterEntries }
         let hostSnapshots = procs.map { HostProcessSnapshot(pid: $0.pid, ppid: $0.ppid, comm: $0.comm) }
         let adeEntries = HostAppAdapterRegistry.watchFingerprints(in: hostSnapshots, enabledHostApps: enabledHostApps)
         return ttyEntries + adapterEntries + adeEntries
@@ -325,7 +343,7 @@ public enum TerminalSessionDiscovery {
             let roots = terminalRootPids(from: procs, enabledTerminals: enabledTerminals)
             if !roots.isEmpty {
                 var byTTY: [dev_t: (TerminalAppKind, [ProcRecord])] = [:]
-                for p in procs where p.ttyDev != 0 && p.ttyDev != -1 {
+                for p in procs where p.ttyDev != 0 && p.ttyDev != -1 && p.comm != "login" {
                     if let app = ancestorTerminal(pid: p.pid, ttyDev: p.ttyDev, roots: roots, byPid: byPid) {
                         byTTY[p.ttyDev, default: (app, [])].1.append(p)
                     }
@@ -397,6 +415,7 @@ public enum TerminalSessionDiscovery {
                         var sessionSubagents: [SubagentState] = []
                         var sessionTerminalStatus: WorkflowStatus? = nil
                         var sessionStatusMessage: String? = nil
+                        var conversationID: String?
 
                         if let adapter = adapters[brand] {
                             let ctx = AgentProcessObservationContext(
@@ -430,6 +449,7 @@ public enum TerminalSessionDiscovery {
                             sessionSubagents = obs.subagents
                             sessionTerminalStatus = obs.terminalStatus
                             sessionStatusMessage = obs.statusMessage
+                            conversationID = obs.nativeSessionID
                         } else if !isShell {
                             isExecuting = true
                             taskStartedAt = foreground.startTime
@@ -497,7 +517,8 @@ public enum TerminalSessionDiscovery {
                             tabIndex: winMeta?.tabIndex,
                             isInFocusedWindow: winMeta?.isFocusedWindow ?? true,
                             startedAt: taskStartedAt,
-                            finishedAt: taskFinishedAt
+                            finishedAt: taskFinishedAt,
+                            antigravityConversationID: conversationID
                         )
                         claimedWorkflowIds.insert(tab.workflowId)
                         discovered.append(tab)
@@ -594,7 +615,11 @@ public enum TerminalSessionDiscovery {
     }
 
     private static func listAllUserProcesses() -> [ProcRecord] {
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
+        // Terminal and iTerm2 launch shells through a setuid login process.
+        // Its real uid belongs to the user, but its effective uid is root.
+        // Keep login for ancestry only, never as a command to inspect.
+        let uid = getuid()
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_RUID, Int32(bitPattern: uid)]
         var size: Int = 0
         guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0, size > 0 else {
             return []
@@ -627,6 +652,7 @@ public enum TerminalSessionDiscovery {
                     String(cString: $0)
                 }
             }
+            guard kp.kp_eproc.e_ucred.cr_uid == uid || comm == "login" else { continue }
             result.append(ProcRecord(
                 pid: pid,
                 ppid: ppid,

@@ -17,14 +17,10 @@ The expanded island has one scrollable overview. Each row summarizes current pro
 
 Alerts follow the working display. ⌥⇧N hides routine status while active requests can still appear as a persistent row. Pause alerts from the menu bar. Settings → Alerts & Privacy controls display following, previews, completion alerts, optional sound and system notifications, and a return summary after lock, sleep or two minutes of inactivity. System notifications omit task text and cover progress warnings, escalations and results. If reminders are disabled, requests notify immediately.
 
-### Development preview only
-
-The README shows an unreleased build. Do not rely on the following features when setting up v0.6.0.
+### Overview and shortcuts in v0.7.0
 
 - Dismissing a grouped preview keeps requests unread. **Clear finished** removes completed, failed and cancelled tasks while preserving pending and running work.
-- **⌥⇧←/→** switches tasks and **⇧⌘←/→** switches windows or hosts. In the preview, each can be disabled separately in Settings → Shortcuts. New installs disable these four bindings by default. Upgrades preserve existing bindings.
-- Opening Settings or choosing **Rescan** checks status only. **Scan & Connect** updates integrations. Automatic connection at launch remains available. On connection or settings errors, integration writes pause. Use **Retry connection**, **Reload** or **Retry save** as appropriate. **Back up and repair** preserves the original file before recovering readable settings.
-- The preview shows a step position such as `2/3` when an active step lacks a measurement. With measurements for all active steps, it shows weighted progress.
+- **⌥⇧←/→** switches tasks and **⇧⌘←/→** switches windows or host apps. New installs disable these four shortcuts by default. Upgrades preserve existing bindings. In Settings → Shortcuts, any shortcut can be disabled without losing its binding.
 
 ### Desktop agents and harnesses
 
@@ -40,23 +36,23 @@ Use `notchflow doctor` for a read-only check of configuration and the last event
 Use `notchflow integrate install grok-desktop` for Agents Window. For DeepSeek, run `notchflow integrate install deepseek` to prepare the plugin, then run `dsh plugin --profile <name> add ~/.local/share/notchflow/dsh` with your profile name and restart that profile. To disconnect, run `dsh plugin --profile <name> remove dsh-notchflow` and `notchflow integrate uninstall deepseek`. NotchFlow leaves profile selection to you.
 
 ## 1. One-Line Install & Auto-Connect (Recommended for Humans & AI Agents)
-Run this command to download the latest release ZIP, install `/Applications/NotchFlow.app`, link `~/.local/bin/notchflow`, connect eligible detected hooks, and launch the app.
+Run this command to download the latest release ZIP, install `/Applications/NotchFlow.app`, link `~/.local/bin/notchflow`, connect eligible detected hooks, and launch the app. Setup can edit agent hook files and `~/.zshrc`.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hanqizheng/NotchFlow/main/scripts/install.sh | bash
 ```
 
-To pin a signed release (v0.6.0 or later), replace `| bash` above with `| NOTCHFLOW_VERSION=0.6.0 bash`, substituting the requested version.
+To pin a signed release, replace `| bash` above with `| NOTCHFLOW_VERSION=0.7.0 bash`, substituting the requested version.
 
 The installer checks the ZIP against its matching `.zip.sha256` file, verifies the Developer ID signatures of the app and CLI, and requires macOS Gatekeeper to accept the app before replacement. If replacement or setup fails during an upgrade, the installer restores the previous app. Resolve any configuration conflict before retrying.
 
-For manual installation, download `NotchFlow-0.6.0-arm64.zip` or the corresponding ZIP for a later version under Assets on [GitHub Releases](https://github.com/hanqizheng/NotchFlow/releases). Double-click it in Finder to extract NotchFlow.app, drag the app into Applications, then open it from there. The app carries a Developer ID signature and a stapled Apple notarization ticket. DMGs from v0.2.0 and earlier lack Developer ID signing and Apple notarization.
+For manual installation, download `NotchFlow-0.7.0-arm64.zip` or the corresponding ZIP for a later version under Assets on [GitHub Releases](https://github.com/hanqizheng/NotchFlow/releases). Double-click it in Finder to extract NotchFlow.app, drag the app into Applications, then open it from there. The app carries a Developer ID signature and a stapled Apple notarization ticket. DMGs from v0.2.0 and earlier lack Developer ID signing and Apple notarization.
 
 Leave the [first-launch confirmation](https://support.apple.com/en-us/102445) to the user. If verification fails or macOS cannot verify the developer or check for malware, stop and report the version and error. Do not clear quarantine or bypass Gatekeeper.
 
 For installation without setup or launch, replace `| bash` with `| NOTCHFLOW_NO_SETUP=1 NOTCHFLOW_NO_LAUNCH=1 bash`. Check configuration before launch with `/Applications/NotchFlow.app/Contents/MacOS/notchflow doctor`. Expect connection and CLI link warnings if the app is closed and the link has yet to be created.
 
-On v0.6.0, launching the app, opening Settings or choosing **Rescan** can write hooks when **Auto-Connect Native Hooks** is enabled (the default on first launch). Startup and `notchflow setup` respect disconnected native hooks. Reconnect in Settings or run `notchflow integrate install <target>`.
+**Auto-Connect Native Hooks** runs at launch by default on new installs. Turning it on also connects eligible hooks immediately. Startup and `notchflow setup` respect disconnected native hooks. Reconnect in Settings or run `notchflow integrate install <target>`.
 
 Open a new shell once after upgrading the Zsh hook. Later duration changes apply to the next tracked command. Explicit `--threshold` and `--agent-threshold` values override the corresponding settings.
 
@@ -66,11 +62,16 @@ If setup stops on a conflicting file or symlink at `~/.local/bin/notchflow` or a
 ```bash
 ~/.local/bin/notchflow doctor
 ```
-Expected output shows:
+Check the following entries in the output.
+
 - `[OK] App IPC socket reachable` (`~/Library/Caches/NotchFlow/ipc.sock`)
 - `[OK] CLI symlink ready` (`~/.local/bin/notchflow`)
 - `[ON]` for each configured hook (`grok`, `grok-desktop`, `claude`, `pi`, `antigravity`, `codex`, `iterm2-zsh`)
 - `BUNDLE READY` for the prepared DeepSeek plugin. Confirm the selected profile has loaded the plugin by checking the last event after a local turn.
+
+In v0.7.0, opening **Settings → Agents & Hooks** or choosing **Rescan** checks status only. **Scan & Connect** updates supported agent and terminal configurations. Some hosts require approval before events arrive. Start a local turn and check the last event with `notchflow doctor`.
+
+If the app cannot start its local connection or read or save settings, it pauses changes to integrations. In Settings, use **Retry connection**, **Reload** or **Retry save** as appropriate. **Back up and repair** preserves a damaged settings file before recovering readable values.
 
 If `~/.local/bin` is not in `PATH`, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc`.
 
@@ -105,7 +106,7 @@ The CLI uses local IPC v2 at `~/Library/Caches/NotchFlow/ipc.sock`. Override the
 
 ### Run a sequence of trusted commands
 
-`notchflow run --step` and `notchflow run --file examples/sample-workflow.json` execute shell commands. The sample assumes the repository root and an existing `dist/notchflow`. The runner samples percentages from output. In v0.6.0, progress for an active step can be an estimate when no measurement is available.
+`notchflow run --step` and `notchflow run --file examples/sample-workflow.json` execute shell commands. The sample assumes the repository root and an existing `dist/notchflow`. The runner samples percentages from output. When an active step lacks a measurement, the island shows its position, such as `2/3`. Once every active step has reported a measurement, the island shows weighted progress.
 
 ```bash
 notchflow run --title "Release Pipeline" \

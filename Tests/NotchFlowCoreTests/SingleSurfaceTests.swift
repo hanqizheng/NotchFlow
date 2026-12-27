@@ -51,7 +51,11 @@ final class SingleSurfaceTests: XCTestCase {
             let agent = try XCTUnwrap(rows.first { $0.id == "agent" })
             XCTAssertTrue(agent.summary(.standard, language: language).contains("1"))
             let build = try XCTUnwrap(rows.first { $0.id == "build" })
-            XCTAssertEqual(build.progress, 60) // Half completed plus the engine’s 20% running-step estimate.
+            XCTAssertNil(build.progress)
+            XCTAssertEqual(build.item.overallProgress, 0.5)
+            XCTAssertEqual(build.compactText(count: 1, at: build.since, language: language), "2/2")
+            XCTAssertEqual(build.summary(.minimal, language: language), "2/2")
+            XCTAssertEqual(build.summary(.standard, language: language), "2/2")
             XCTAssertEqual(build.summary(.detailed, language: language), "2/2 · Test")
             for id in ["agent", "build"] {
                 store.focusRow(id)
@@ -66,5 +70,76 @@ final class SingleSurfaceTests: XCTestCase {
             store.collapse()
             XCTAssertNil(store.focusedRowID)
         }
+    }
+
+    func testWorkflowProgressRequiresMeasurementsFromEveryActiveStep() throws {
+        var engine = WorkflowEngine()
+        engine.start(.init(id: "job", title: "Build", steps: [
+            .init(id: "a", title: "Compile", weight: 1, status: .succeeded),
+            .init(id: "b", title: "Tests", weight: 2, status: .running, progress: 0.5),
+            .init(id: "c", title: "Permission", weight: 1, status: .waitingForInput)
+        ]))
+        func current() throws -> WorkOverview.Row {
+            try XCTUnwrap(WorkOverview(active: engine.activeWorkflows, queue: .init(), byProject: false, language: .en).first)
+        }
+        let waiting = try current()
+        XCTAssertEqual(waiting.stepPosition, "3/3")
+        XCTAssertNil(waiting.progress)
+        XCTAssertEqual(waiting.summary(.minimal, language: .en), "3/3")
+        _ = engine.updateStep(workflowId: "job", stepId: "c", status: .running, progress: 0)
+        let measured = try current()
+        XCTAssertEqual(measured.progress, 50)
+        XCTAssertEqual(measured.compactText(count: 1, at: measured.since, language: .en), "50%")
+        _ = engine.complete(workflowId: "job", status: .succeeded)
+        XCTAssertNil(try current().progress)
+        XCTAssertNil(try current().stepPosition)
+    }
+
+    @MainActor
+    func testOutputCannotReorderRunningRowsAndVoiceOverOmitsTaskText() async throws {
+        let time = Date(timeIntervalSince1970: 1_700_000_000)
+        var engine = WorkflowEngine()
+        for id in ["a", "c", "b"] {
+            let start = id == "a" ? time : time.addingTimeInterval(1)
+            engine.start(.init(id: id, title: "Private title", subtitle: "Private project", brand: .codex), now: start)
+        }
+        let overview = { (items: [WorkflowState]) in
+            WorkOverview(active: items, queue: .init(), byProject: false, language: .en)
+        }
+        XCTAssertEqual(overview(engine.activeWorkflows).rows.map(\.id), ["b", "c", "a"])
+        _ = engine.recordActivity(workflowId: "a", action: "Private command", now: time.addingTimeInterval(2))
+        let current = overview(engine.activeWorkflows)
+        XCTAssertEqual(current.rows.map(\.id), ["b", "c", "a"])
+        let label = CompactIslandView(rows: current.compact, notchWidth: 180, wingWidth: 94, language: .en).accessibilitySummary
+        XCTAssertTrue(label.contains("3 running"))
+        XCTAssertTrue(label.contains(BrandKind.codex.displayName))
+        XCTAssertFalse(label.contains("Private"))
+    }
+
+    @MainActor
+    func testClearFinishedPreservesSnoozedRequestsAndRunningWork() async throws {
+        let store = WorkflowStore(settingsStore: SettingsStore(settings: NotchFlowSettings()) { _ in })
+        defer { store.attention.stop() }
+        for id in ["running", "waiting", "done", "failure", "cancelled"] {
+            _ = store.handle(.start(workflow: .init(id: id, title: id, brand: .codex, mode: .activity)))
+        }
+        _ = store.handle(.activity(workflowId: "waiting", entryId: "p", action: "Ask", detail: nil,
+                                   status: .waitingForInput, attentionKind: .question))
+        let request = try XCTUnwrap(store.pending.first?.id)
+        store.attention.snooze(request, minutes: 5)
+        _ = store.handle(.finish(workflowId: "done", message: nil))
+        _ = store.handle(.fail(workflowId: "failure", message: nil))
+        _ = store.handle(.cancel(workflowId: "cancelled", message: nil))
+        store.openQueue()
+        let counts = store.overview.counts
+        XCTAssertEqual(counts.waiting, 1)
+        XCTAssertEqual(counts.running, 1)
+        XCTAssertEqual(counts.failed, 1)
+        XCTAssertEqual(counts.finished, 3)
+        store.dismissCompleted()
+        XCTAssertEqual(store.overview.counts.finished, 0)
+        XCTAssertEqual(Set(store.overview.rows.map(\.id)), ["running", "waiting"])
+        XCTAssertNotNil(store.overview.rows.first(where: { $0.id == "waiting" })?.event?.snoozedUntil)
+        XCTAssertTrue(store.isExpanded)
     }
 }

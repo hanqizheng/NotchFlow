@@ -89,15 +89,19 @@ private struct AlertRows: View {
             }
             VStack(spacing: 8) {
                 Button { store.dismissPeek() } label: {
-                    Image(systemName: "xmark").frame(width: 26, height: 26).contentShape(Rectangle())
+                    Image(systemName: "xmark").frame(width: 28, height: 28).contentShape(Rectangle())
                 }
                 .accessibilityLabel(zh ? "收起提示" : "Dismiss preview")
                 let remaining = batch.count - (prominent ? 2 : 1)
                 if remaining > 0 {
                     Button { store.openQueue() } label: {
-                        Text("+\(remaining)").font(.caption.bold()).frame(minWidth: 26, minHeight: 24)
+                        Text(zh ? "另 \(remaining) 项" : "\(remaining) more")
+                            .font(.caption.bold()).monospacedDigit().fixedSize()
+                            .frame(minWidth: 28, minHeight: 28).contentShape(Rectangle())
                     }
-                    .accessibilityLabel(zh ? "全部任务" : "All tasks")
+                    .accessibilityLabel(zh ? "另有 \(remaining) 条提示" :
+                        (remaining == 1 ? "1 more alert" : "\(remaining) more alerts"))
+                    .accessibilityHint(zh ? "打开任务总览" : "Open task overview")
                 }
             }
         }

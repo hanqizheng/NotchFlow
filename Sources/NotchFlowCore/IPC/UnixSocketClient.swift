@@ -7,7 +7,7 @@ public enum UnixSocketError: Error, LocalizedError, Sendable {
     case connectFailed(path: String, errno: Int32)
     case writeFailed(Int32)
     case readFailed(Int32)
-    case serverError(String)
+    case serverError(String, code: String? = nil)
     case emptyResponse
     case lineTooLong
 
@@ -23,13 +23,20 @@ public enum UnixSocketError: Error, LocalizedError, Sendable {
             return "Failed to write to socket: \(String(cString: strerror(code)))"
         case .readFailed(let code):
             return "Failed to read from socket: \(String(cString: strerror(code)))"
-        case .serverError(let message):
+        case .serverError(let message, _):
             return "NotchFlow rejected request: \(message)"
         case .lineTooLong:
             return "IPC line exceeds \(NotchFlowIPC.maxLineBytes) bytes"
         case .emptyResponse:
             return "NotchFlow closed the connection without responding"
         }
+    }
+
+    func isUnknownWorkflow(_ id: String) -> Bool {
+        guard case .serverError(let message, let code) = self else { return false }
+        if let code { return code == IPCResponse.unknownWorkflowCode }
+        // Original v2 listeners sent only a message. Match the precise ID, never a prefix.
+        return message == IPCResponse.unknownWorkflow(id).error
     }
 }
 
@@ -141,7 +148,9 @@ public final class UnixSocketClient: @unchecked Sendable {
                 disconnectLocked()
                 throw error
             }
-            guard response.ok else { throw UnixSocketError.serverError(response.error ?? "unknown error") }
+            guard response.ok else {
+                throw UnixSocketError.serverError(response.error ?? "unknown error", code: response.errorCode)
+            }
             return response
         }
     }

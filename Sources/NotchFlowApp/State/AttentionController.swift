@@ -7,6 +7,9 @@ import Observation
 @Observable
 final class AttentionController {
     private(set) var queue = AttentionQueue()
+    // Advances on model changes and one-shot deadlines (including result expiry).
+    private(set) var displayRevision: UInt64 = 0
+    @ObservationIgnored var onVisibilityChanged: (() -> Void)?
     private(set) var suspended = false
     private(set) var reminders: [AttentionEvent] = []
     private(set) var statistics = WaitStatistics()
@@ -115,6 +118,7 @@ final class AttentionController {
         queue.dismissRecap()
         watchingIdle = false
         reminders = []
+        displayRevision &+= 1
     }
 
     func interrupt(_ key: String, active: Bool) {
@@ -186,6 +190,13 @@ final class AttentionController {
         if interruptions.contains("idle") { interrupt("idle", active: false) }
     }
 
+    /// A keyboard shortcut may arrive before the idle timer notices a return.
+    /// Delayed actions must never reopen the panel through a lock or sleep.
+    func allowInteraction() -> Bool {
+        if interruptions == ["idle"], idleDuration() < 120 { userReturned() }
+        return !suspended
+    }
+
     func closeRecap() {
         queue.dismissRecap()
         refresh()
@@ -211,12 +222,13 @@ final class AttentionController {
     /// A click can change the active tab without changing the foreground process.
     /// Inspect only when there is a matching, unresolved request, after the click settles.
     func terminalClicked() {
-        guard preferences.prominentWhenUnfocused, !suspended, !checking, !paused,
+        guard preferences.prominentWhenUnfocused || preferences.suppressFrontmost,
+              !suspended, !paused,
               let app = frontApp, context.values.contains(where: { $0.app == app }) else { return }
         tabChange?.cancel()
         tabChange = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
-            guard let self, self.frontApp == app, !self.checking else { return }
+            guard let self, self.frontApp == app, !self.suspended, !self.paused else { return }
             self.inspectForeground()
         }
     }
@@ -283,6 +295,11 @@ final class AttentionController {
         }
     }
 
+    func hidePreview() {
+        queue.hide()
+        refresh()
+    }
+
     func viewed(_ id: UInt64) {
         queue.acknowledge(id)
         context = context.filter { $0.value.event != id }
@@ -317,6 +334,8 @@ final class AttentionController {
             queue.permits($0, at: now) && preferences.allows($0) && ($0.wasShown || $0.seen) && !suppressed.contains($0.workflowID)
         } : []
         if waiting != reminders { reminders = waiting }
+        displayRevision &+= 1
+        onVisibilityChanged?()
         if let deliver {
             let valid = queue.allEvents.filter {
                 queue.permits($0, at: now) && !$0.seen && preferences.allows($0) && !suspended && !suppressed.contains($0.workflowID)

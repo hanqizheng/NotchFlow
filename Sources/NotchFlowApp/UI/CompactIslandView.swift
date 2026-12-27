@@ -32,6 +32,7 @@ extension WorkOverview.Row {
         case .running:
             if count > 1 { return zh ? "\(count) 运行中" : "\(count) running" }
             if let progress { return "\(progress)%" }
+            if let stepPosition { return stepPosition }
             return age(at: now, language: language)
         default: return status(language)
         }
@@ -45,6 +46,17 @@ struct GlanceTimeLabel: View {
 
     var body: some View {
         let waiting = row.item.status == .waitingForInput
+        // A group count or a step measurement changes with model events, not time.
+        if let count = compactCount, count > 1 || (row.group == .running && row.stepIndex != nil) {
+            Text(row.compactText(count: count, at: row.since, language: language))
+                .monospacedDigit().fontWeight(.medium).foregroundStyle(row.accent)
+                .lineLimit(1).minimumScaleFactor(0.8)
+        } else {
+            clock(waiting: waiting)
+        }
+    }
+
+    private func clock(waiting: Bool) -> some View {
         TimelineView(GlanceSchedule(since: row.since, waiting: waiting)) { tick in
             let elapsed = waiting ? tick.date.timeIntervalSince(row.since) : 0
             let text = compactCount.map { row.compactText(count: $0, at: tick.date, language: language) }
@@ -65,6 +77,15 @@ struct CompactIslandView: View {
     let wingWidth: CGFloat
     let language: AppLanguage
 
+    var accessibilitySummary: String {
+        guard let first = rows.first else { return "" }
+        let names = rows.prefix(3).compactMap { $0.item.brand?.displayName ?? $0.item.sourceName }
+        let state = rows.count > 1
+            ? first.compactText(count: rows.count, at: first.since, language: language)
+            : first.status(language)
+        return (names + [state]).joined(separator: language == .zhHans ? "，" : ", ")
+    }
+
     var body: some View {
         if let first = rows.first {
             HStack(spacing: 0) {
@@ -82,6 +103,11 @@ struct CompactIslandView: View {
                     .padding(.trailing, 8)
                     .frame(width: wingWidth, alignment: .trailing)
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(accessibilitySummary)
+            .accessibilityValue(first.group == .running && rows.count == 1
+                                ? (first.progress.map { "\($0)%" } ?? first.stepPosition ?? "") : "")
+            .accessibilityHint(language == .zhHans ? "展开任务总览" : "Expand task overview")
         }
     }
 }

@@ -59,6 +59,185 @@ final class HookBridgeFixtureTests: XCTestCase {
         XCTAssertEqual(definition.subtitle, "demo-project")
     }
 
+    func testAntigravityFingerprintTracksOnlyActiveDBAndWALButDetectsNewSessions() throws {
+        let manager = FileManager.default
+        let dir = homeDir.appendingPathComponent(".gemini/antigravity-cli/conversations")
+        try manager.createDirectory(at: dir, withIntermediateDirectories: true)
+        let db = dir.appendingPathComponent("active.db")
+        let idle = dir.appendingPathComponent("archived.db")
+        let wal = dir.appendingPathComponent("active.db-wal")
+        for file in [db, idle, wal] { try Data([1]).write(to: file) }
+        func fingerprint(_ ids: Set<String> = ["active"]) -> [String] {
+            AgentAdapterRegistry.watchFingerprints(
+                activeBrands: [.antigravity], homeDir: homeDir, activeSessionIDs: [.antigravity: ids]
+            )
+        }
+        func touch(_ file: URL) throws {
+            try manager.setAttributes([.modificationDate: Date(timeIntervalSince1970: 500)], ofItemAtPath: file.path)
+        }
+        let initial = fingerprint()
+        XCTAssertEqual(initial.count, 3)
+        XCTAssertFalse(initial.contains { $0.contains("archived.db") })
+        let unknown = fingerprint([])
+        XCTAssertTrue(unknown.contains { $0.contains("archived.db") })
+        try touch(idle)
+        XCTAssertEqual(fingerprint(), initial)
+        XCTAssertNotEqual(fingerprint([]), unknown)
+        try touch(db)
+        let changedDB = fingerprint()
+        XCTAssertNotEqual(changedDB, initial)
+        try touch(wal)
+        let changedWAL = fingerprint()
+        XCTAssertNotEqual(changedWAL, changedDB)
+        try touch(dir)
+        XCTAssertNotEqual(fingerprint(), changedWAL)
+        let hooks = homeDir.appendingPathComponent("Library/Caches/NotchFlow/agent-sessions")
+        let beforeHook = fingerprint()
+        try manager.createDirectory(at: hooks, withIntermediateDirectories: true)
+        XCTAssertNotEqual(fingerprint(), beforeHook)
+        XCTAssertEqual(fingerprint(["../other"]), fingerprint([]))
+    }
+
+    func testAntigravityUsesFullNativeConversationIDAcrossWindowRefreshAndLegacyCaches() {
+        let id = "0123456789abcdef-full"
+        let workflowID = "antigravity-\(id.prefix(16))"
+        let ctx = AgentProcessObservationContext(pid: 12, startTime: .distantPast, cwd: nil, terminalTTY: "tty1",
+                                                 homeDir: homeDir, stateDir: stateDir, now: makeContext().now)
+        for native in [nil, id] as [String?] {
+            var state = HookBridgeSessionState(workflowId: workflowID, terminalTTY: "tty1")
+            state.nativeSessionId = native
+            HookBridgeProcessor.saveState(state, for: "antigravity-\(id)", in: stateDir)
+            let observed = AntigravityAdapter().observeTab(context: ctx)
+            XCTAssertEqual(observed.nativeSessionID, id)
+            let tab = DiscoveredTerminalTab(
+                workflowId: workflowID, tty: "tty1", pid: 12, brand: .antigravity, title: "Session",
+                subtitle: nil, currentAction: "Read", currentDetail: nil, isActivelyExecuting: false,
+                startedAt: ctx.now, antigravityConversationID: observed.nativeSessionID)
+            let refreshed = tab.withWindowMeta(.init(terminalApp: .iterm2, tty: "tty1", windowId: "1",
+                                                      windowIndex: 0, tabIndex: 0, isFocusedWindow: true))
+            XCTAssertEqual(refreshed.antigravityConversationID, id)
+        }
+    }
+
+    func testParallelToolCompletionDoesNotAnswerAnotherToolsPermission() throws {
+        for brand in [BrandKind.claude, .codex] {
+            for privacy in [false, true] {
+                let sid = privacy ? "private" : "plain"
+                let key = "\(brand.rawValue)-\(sid)"
+                func send(_ name: String, _ id: String? = nil) throws -> HookBridgeOutcome {
+                    var event: [String: Any] = [
+                        "hook_event_name": name, "session_id": sid, "turn_id": "round",
+                        "tool_name": id == "B" ? "Write" : "Read"
+                    ]
+                    event["tool_use_id"] = id
+                    return try feed(brand: brand, event, env: privacy ? ["NOTCHFLOW_PRIVATE": "1"] : [:])
+                }
+                func state() throws -> HookBridgeSessionState {
+                    try XCTUnwrap(HookBridgeProcessor.cachedState(for: key, in: stateDir))
+                }
+                _ = try send("UserPromptSubmit")
+                _ = try send("PreToolUse", "A")
+                _ = try send("PermissionRequest", "B")
+                let waiting = try state()
+                if brand == .claude {
+                    // The delayed reminder lacks tool_use_id and uses different copy.
+                    let reminder = try feed(brand: .claude, [
+                        "session_id": sid, "hook_event_name": "Notification",
+                        "notification_type": "permission_prompt", "message": "Claude needs your permission"
+                    ], env: privacy ? ["NOTCHFLOW_PRIVATE": "1"] : [:], now: makeContext().now.addingTimeInterval(5))
+                    XCTAssertTrue(reminder.requests.isEmpty)
+                    XCTAssertEqual(try state(), waiting)
+                }
+                for name in ["PostToolUseFailure", "PostToolUse"] {
+                    // Never send a plain completion to an older listener or one that missed A's start.
+                    XCTAssertTrue(try send(name, "A").requests.isEmpty)
+                    let current = try state()
+                    XCTAssertEqual(current.pendingEntryID, "B")
+                    XCTAssertEqual(current.lastStatus, .waitingForInput)
+                    XCTAssertEqual(current.attentionKind, .permission)
+                    XCTAssertEqual(current.lastAction, waiting.lastAction)
+                    if privacy {
+                        XCTAssertNil(current.recentActivities)
+                    } else {
+                        XCTAssertEqual(current.recentActivities?.first { $0.id == "A" }?.status,
+                                       name == "PostToolUseFailure" ? .failed : .succeeded)
+                    }
+                    var restored = AgentTabObservation()
+                    restored.applyHookState(current, now: makeContext().now)
+                    guard case .waiting(.permission, _, _) = restored.liveSignal else { return XCTFail() }
+                }
+                XCTAssertFalse(try send("PostToolUse", "B").requests.isEmpty)
+                XCTAssertEqual(try state().lastStatus, .running)
+                XCTAssertNil(try state().pendingEntryID)
+                _ = try send("PermissionRequest", "C")
+                XCTAssertFalse(try send("PostToolUse").requests.isEmpty)
+                XCTAssertEqual(try state().lastStatus, .running)
+                _ = try send("PermissionRequest", "D")
+                _ = try send("StopCancelled")
+                XCTAssertEqual(try state().lastStatus, .cancelled)
+                XCTAssertNil(try state().pendingEntryID)
+            }
+        }
+    }
+
+    func testClaudeNotificationsPreserveDistinctRequestsAndAnonymousFallback() throws {
+        let sid = "notices"
+        func notice(_ type: String, tool: String? = nil) throws -> HookBridgeOutcome {
+            var data: [String: Any] = [
+                "session_id": sid, "hook_event_name": "Notification", "notification_type": type
+            ]
+            data["tool_use_id"] = tool
+            return try feed(brand: .claude, data)
+        }
+        func state() throws -> HookBridgeSessionState {
+            try XCTUnwrap(HookBridgeProcessor.cachedState(for: "claude-\(sid)", in: stateDir))
+        }
+
+        _ = try feed(brand: .claude, [
+            "session_id": sid, "hook_event_name": "PreToolUse",
+            "tool_name": "AskUserQuestion", "tool_use_id": "question"
+        ])
+        XCTAssertTrue(try notice("elicitation_dialog").requests.isEmpty)
+        XCTAssertEqual(try state().pendingEntryID, "question")
+
+        // A different kind still replaces the question, even without a tool ID.
+        XCTAssertEqual(try notice("permission_prompt").requests.count, 1)
+        XCTAssertEqual(try state().attentionKind, .permission)
+        XCTAssertTrue(try XCTUnwrap(state().pendingEntryID).hasPrefix("attn-"))
+
+        for id in ["first", "second"] {
+            let request = try feed(brand: .claude, [
+                "session_id": sid, "hook_event_name": "PermissionRequest",
+                "tool_name": "Bash", "tool_use_id": id
+            ])
+            XCTAssertEqual(request.requests.count, 1)
+            XCTAssertEqual(try state().pendingEntryID, id)
+            XCTAssertTrue(try notice("permission_prompt", tool: id).requests.isEmpty)
+        }
+        XCTAssertEqual(try notice("permission_prompt", tool: "third").requests.count, 1)
+        XCTAssertEqual(try state().pendingEntryID, "third")
+        XCTAssertEqual(try state().lastStatus, .waitingForInput)
+    }
+
+    func testKnownToolOrderSurvivesLogTrimmingButResetsForANewTurn() throws {
+        func send(_ event: String, _ id: String, _ turn: String = "one") throws -> HookBridgeOutcome {
+            try feed(brand: .claude, ["session_id": "parallel", "turn_id": turn, "tool_name": "Read",
+                                      "hook_event_name": event, "tool_use_id": id])
+        }
+        for index in 0...WorkflowState.maxActivityLogEntries {
+            _ = try send("PreToolUse", "tool-\(index)")
+        }
+        _ = try send("PermissionRequest", "prompt")
+        XCTAssertTrue(try send("PostToolUse", "tool-0").requests.isEmpty)
+        _ = try send("PreToolUse", "next")
+        XCTAssertEqual(HookBridgeProcessor.cachedState(for: "claude-parallel", in: stateDir)?.lastStatus, .running)
+        _ = try send("UserPromptSubmit", "", "two")
+        _ = try send("PermissionRequest", "new", "two")
+        XCTAssertTrue(try send("PostToolUse", "tool-0", "one").requests.isEmpty)
+        XCTAssertFalse(try send("PostToolUse", "tool-0", "two").requests.isEmpty)
+        XCTAssertEqual(HookBridgeProcessor.cachedState(for: "claude-parallel", in: stateDir)?.lastStatus, .running)
+    }
+
     func testOfflineStartRecoversWaitingParentBeforeRetryingChild() throws {
         let ctx = makeContext(env: ["__CFBundleIdentifier": "com.stablyai.orca"])
         func data(_ name: String) throws -> Data {
@@ -92,6 +271,9 @@ final class HookBridgeFixtureTests: XCTestCase {
 
     func testHookOnlyRetriesAnExplicitUnknownWorkflowOnce() throws {
         for (index, error) in [UnixSocketError.serverError("Unknown workflowId 'pi-case0'"),
+                              .serverError("任务不存在", code: "unknownWorkflow"),
+                              .serverError("Unknown workflowId 'pi-case2'", code: "dismissed"),
+                              .serverError("Unknown workflowId 'pi-other'"),
                               .serverError("unavailable"), .readFailed(ETIMEDOUT)].enumerated() {
             let sid = "case\(index)"
             _ = try feed(brand: .pi, ["session_id": sid, "hook_event_name": "UserPromptSubmit"])
@@ -101,7 +283,7 @@ final class HookBridgeFixtureTests: XCTestCase {
                 batches.append($0)
                 throw error
             }
-            XCTAssertEqual(batches.count, index == 0 ? 2 : 1)
+            XCTAssertEqual(batches.count, index < 2 ? 2 : 1)
             XCTAssertEqual(batches.last?.last, result.requests.last)
             XCTAssertEqual(HookBridgeProcessor.cachedState(for: "pi-\(sid)", in: stateDir)?.started, false)
         }

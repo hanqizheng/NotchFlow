@@ -117,6 +117,42 @@ final class AttentionStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testLateOpenWhileIdleAndAsleepCannotLeaveTheOverviewPinned() async throws {
+        let store = makeStore()
+        defer { store.attention.stop() }
+        request(store, id: "a")
+        store.attention.idleDuration = { 180 }
+        store.attention.interrupt("idle", active: true)
+        store.openQueue()
+        XCTAssertFalse(store.isExpanded)
+        XCTAssertFalse(store.isPinnedExpanded)
+        store.attention.interrupt("sleep", active: true)
+        store.attention.interrupt("lock", active: true)
+        store.attention.idleDuration = { 0 }
+        store.focusRow("a")
+        store.toggleExpanded()
+        store.toggleExpandedViaShortcut()
+        store.visit(try XCTUnwrap(store.pending.first))
+        XCTAssertFalse(try XCTUnwrap(store.pending.first).seen)
+        XCTAssertFalse(store.isExpanded)
+        XCTAssertFalse(store.isPinnedExpanded)
+        store.attention.interrupt("sleep", active: false)
+        store.attention.interrupt("lock", active: false)
+        store.toggleExpandedViaShortcut()
+        XCTAssertEqual(store.presentationState, .expanded)
+        XCTAssertTrue(store.isPinnedExpanded)
+        store.attention.interrupt("sleep", active: true)
+        XCTAssertFalse(store.isPinnedExpanded)
+        XCTAssertFalse(store.isExpanded)
+        _ = store.handle(.finish(workflowId: "a", message: nil))
+        store.attention.interrupt("sleep", active: false)
+        XCTAssertEqual(store.presentationState, .recap)
+        store.openQueue()
+        XCTAssertEqual(store.presentationState, .expanded)
+        XCTAssertTrue(store.recap.isEmpty)
+    }
+
+    @MainActor
     func testForegroundRequiresBothSelectedSessionAndFrontWindow() async {
         func matches(_ focused: Bool, _ selected: Bool, _ tty: String = "ttys001") -> Bool {
             let meta = TerminalWindowTabMeta(terminalApp: .iterm2, tty: "ttys001", windowId: "window",

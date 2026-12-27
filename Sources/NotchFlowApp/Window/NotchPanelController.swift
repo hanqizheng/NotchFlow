@@ -35,8 +35,6 @@ enum DisplayRouting {
 }
 
 public final class NotchOverlayPanel: NSPanel {
-    public var activeHitRectProvider: (() -> CGRect)?
-
     public init(contentRect: NSRect) {
         super.init(
             contentRect: contentRect,
@@ -85,6 +83,7 @@ public final class NotchPanelController {
     private var localMouseMonitor: Any?
     private var lastHitState = false
     private var lastPointerCheckTime: TimeInterval = 0
+    private var pendingPointerCheck: Task<Void, Never>?
     private var lastPointerLocation: NSPoint?
 
     public init(store: WorkflowStore) {
@@ -240,9 +239,7 @@ public final class NotchPanelController {
             globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
                 matching: [.mouseMoved, .leftMouseDragged]
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.updatePointerHitState(throttled: true)
-                }
+                self?.pointerMoved()
             }
         }
 
@@ -263,15 +260,16 @@ public final class NotchPanelController {
                 matching: [.mouseMoved, .leftMouseDown]
             ) { [weak self] event in
                 let isClick = event.type == .leftMouseDown
-                Task { @MainActor [weak self] in
-                    self?.updatePointerHitState(throttled: !isClick)
-                }
+                if isClick { self?.syncPointerStateImmediately() }
+                else { self?.pointerMoved() }
                 return event
             }
         }
     }
 
     private func removeObservers() {
+        pendingPointerCheck?.cancel()
+        pendingPointerCheck = nil
         routingTask?.cancel()
         for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         workspaceObservers.removeAll()
@@ -294,7 +292,9 @@ public final class NotchPanelController {
     }
 
     public func syncPointerStateImmediately() {
-        updatePointerHitState(throttled: false)
+        pendingPointerCheck?.cancel()
+        pendingPointerCheck = nil
+        updatePointerHitState()
     }
 
     private func handleOutsideClickIfPinned() {
@@ -317,13 +317,35 @@ public final class NotchPanelController {
         metrics.hitRect(for: store.islandSize(in: metrics), expanded: store.presentationState != .compact)
     }
 
-    private func updatePointerHitState(throttled: Bool = false) {
-        guard let panel else { return }
-        if throttled && ProcessInfo.processInfo.systemUptime - lastPointerCheckTime < 0.045 { return }
-        if throttled {
-            lastPointerCheckTime = ProcessInfo.processInfo.systemUptime
-            routePointer(click: false)
+    // Mouse monitors run on the main thread. Read the latest position once at
+    // the trailing edge so a final enter or exit cannot be dropped.
+    private func pointerMoved() {
+        guard let panel, pendingPointerCheck == nil else { return }
+        let point = NSEvent.mouseLocation
+        if !lastHitState, !panel.frame.contains(point), lastPointerScreen?.contains(point) == true {
+            store.attention.userReturned()
+            return
         }
+        let delay = 1.0 / 60 - (ProcessInfo.processInfo.systemUptime - lastPointerCheckTime)
+        if delay <= 0 {
+            checkLatestPointer()
+            return
+        }
+        pendingPointerCheck = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            self?.pendingPointerCheck = nil
+            self?.checkLatestPointer()
+        }
+    }
+
+    private func checkLatestPointer() {
+        lastPointerCheckTime = ProcessInfo.processInfo.systemUptime
+        routePointer(click: false)
+        updatePointerHitState()
+    }
+
+    private func updatePointerHitState() {
+        guard let panel else { return }
         guard store.presentationState != .idle else {
             if !panel.ignoresMouseEvents {
                 panel.ignoresMouseEvents = true

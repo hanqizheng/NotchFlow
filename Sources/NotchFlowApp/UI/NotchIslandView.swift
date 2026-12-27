@@ -50,6 +50,8 @@ struct NotchIslandView: View {
                         )
                         .frame(height: metrics.compactHeight)
                         .padding(.horizontal, topEarRadius)
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAction { store.toggleExpanded() }
                         .transition(.opacity)
                     case .peek:
                         if let event = store.peek.first {
@@ -88,7 +90,7 @@ struct NotchIslandView: View {
             .contentShape(shape)
             .onTapGesture {
                 if state == .compact {
-                    withAnimation(stateSpring) {
+                    withAnimation(reduceMotion ? nil : stateSpring) {
                         store.toggleExpanded()
                     }
                 }
@@ -99,6 +101,12 @@ struct NotchIslandView: View {
             .animation(reduceMotion ? nil : sizeSpring, value: islandSize.height)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .transaction { transaction in
+            if reduceMotion {
+                transaction.animation = nil
+                transaction.disablesAnimations = true
+            }
+        }
         .onExitCommand {
             if state == .peek { store.dismissPeek() }
             if state == .recap { store.attention.closeRecap() }
