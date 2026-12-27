@@ -1,6 +1,6 @@
 # NotchFlow — Agent & CLI Quick Install Guide (llms.txt)
 
-> NotchFlow is a native macOS Dynamic Island anchored to the MacBook Pro notch for live AI Coding CLI, ADE host & multi-terminal tracking (Grok Build, Claude Code, Pi Agent, Antigravity, Codex, Orca, Cursor, VS Code, Windsurf, Zed, iTerm2, Terminal, Ghostty, WezTerm, Kitty, Warp) and structured multi-step workflow progress via local Unix Domain Socket IPC.
+> NotchFlow tracks local AI coding agents on the MacBook notch. It surfaces pending approvals, questions and confirmations and can return you to the relevant app or terminal tab. Native hooks work without any Workflow configuration.
 
 ## Requirements
 - macOS 14.0+ (Apple Silicon `arm64` for the release ZIP). Source builds require Xcode 16+ and Swift 6.
@@ -9,17 +9,26 @@
 
 Use ⌥⇧K to visit pending requests in order, ⌥⇧J to open the current request, and ⌥⇧E to expand the island. Opening a request does not approve or resolve it. On resume, cancellation or completion, the request is removed. Settings → Alerts & Privacy controls previews, the one-minute reminder and optional task text. Window Automation is opt-in for precise iTerm2 and Terminal navigation and foreground suppression. When the target is unknown, use the host app or locate the row in the overview.
 
-In 0.4.1, Settings → Alerts & Privacy → Prominent background alerts defaults on. Input requests, failures and repeated failures expand for 12 seconds when the host loses focus or the working display moves away. Orca uses app focus. Authorized iTerm2 and Terminal can also check tab focus. Unknown focus, success and inactivity keep ordinary previews. No permission or sound is enabled by this setting.
+Settings → Alerts & Privacy → Prominent background alerts defaults on. Input requests, failures and repeated failures expand for 12 seconds when the host loses focus or the working display moves away. Orca uses app focus. Authorized iTerm2 and Terminal can also check tab focus. Unknown focus, success and inactivity keep ordinary previews. No permission or sound is enabled by this setting.
 
-In v0.6.0 the compact island prioritizes waiting requests, failures, fresh completions, progress warnings and running work. Wait age starts with the current request. Results leave compact status after 15 seconds. Settings → Alerts & Privacy → Island content controls all island surfaces. Private hides projects and task text. Standard adds project and action categories for new installs. Detailed permits excerpts. Upgrades preserve prior privacy choices.
+The compact island prioritizes waiting requests, failures, fresh completions, progress warnings and running work. Wait age starts with the current request. Results leave compact status after 15 seconds. Settings → Alerts & Privacy → Island content controls all island surfaces. Private hides projects and task text. Standard adds project and action categories for new installs. Detailed permits excerpts. Upgrades preserve prior privacy choices.
 
 The expanded island has one scrollable overview. Each row summarizes current progress or subagents. Archived results contribute only to return summary totals. Keep popovers, hidden controls and detail pages out of the island. Use the menu bar for today's local wait totals. Only aggregated closed intervals persist. ⌥⇧K prioritizes pinned requests and skips muted, results-only and snoozed tasks. Snooze for five minutes directly on a row. Session alerts in the menu bar offers pin, mute, results only and 5, 15 or 30 minute snoozes. ⌥⇧B returns to the original app after consecutive jumps, restoring the window when Accessibility permission is available. Automatic return is opt-in for a verified foreground terminal tab after the last pending request resumes. Agent progress alerts are advisory after five minutes of silence (15 for builds and tests) or three matching consecutive failures within two minutes.
 
 Alerts follow the working display. ⌥⇧N hides routine status while active requests can still appear as a persistent row. Pause alerts from the menu bar. Settings → Alerts & Privacy controls display following, previews, completion alerts, optional sound and system notifications, and a return summary after lock, sleep or two minutes of inactivity. System notifications omit task text and cover progress warnings, escalations and results. If reminders are disabled, requests notify immediately.
 
-### Desktop agents and harnesses in v0.5.0
+### Development preview only
 
-Run `notchflow doctor` or open Settings to check both configuration and the last event received. Each receipt stores only the integration, host and timestamp under `~/Library/Caches/NotchFlow/receipts`. An installed hook can still be waiting for host approval. Focus and jump use the host application, with no automatic approvals.
+The README shows an unreleased build. Do not rely on the following features when setting up v0.6.0.
+
+- Dismissing a grouped preview keeps requests unread. **Clear finished** removes completed, failed and cancelled tasks while preserving pending and running work.
+- **⌥⇧←/→** switches tasks and **⇧⌘←/→** switches windows or hosts. In the preview, each can be disabled separately in Settings → Shortcuts. New installs disable these four bindings by default. Upgrades preserve existing bindings.
+- Opening Settings or choosing **Rescan** checks status only. **Scan & Connect** updates integrations. Automatic connection at launch remains available. On connection or settings errors, integration writes pause. Use **Retry connection**, **Reload** or **Retry save** as appropriate. **Back up and repair** preserves the original file before recovering readable settings.
+- The preview shows a step position such as `2/3` when an active step lacks a measurement. With measurements for all active steps, it shows weighted progress.
+
+### Desktop agents and harnesses
+
+Use `notchflow doctor` for a read-only check of configuration and the last event received. Each receipt stores only the integration, host and timestamp under `~/Library/Caches/NotchFlow/receipts`. An installed hook can still be waiting for host approval. Focus and jump use the host application, with no automatic approvals.
 
 | Source | What appears on the island |
 | --- | --- |
@@ -45,7 +54,9 @@ For manual installation, download `NotchFlow-0.6.0-arm64.zip` or the correspondi
 
 Leave the [first-launch confirmation](https://support.apple.com/en-us/102445) to the user. If verification fails or macOS cannot verify the developer or check for malware, stop and report the version and error. Do not clear quarantine or bypass Gatekeeper.
 
-Startup, rescans and `notchflow setup` respect native hooks you disconnected. Reconnect in Settings or run `notchflow integrate install <target>`. `notchflow doctor` checks each required event and its handler.
+For installation without setup or launch, replace `| bash` with `| NOTCHFLOW_NO_SETUP=1 NOTCHFLOW_NO_LAUNCH=1 bash`. Check configuration before launch with `/Applications/NotchFlow.app/Contents/MacOS/notchflow doctor`. Expect connection and CLI link warnings if the app is closed and the link has yet to be created.
+
+On v0.6.0, launching the app, opening Settings or choosing **Rescan** can write hooks when **Auto-Connect Native Hooks** is enabled (the default on first launch). Startup and `notchflow setup` respect disconnected native hooks. Reconnect in Settings or run `notchflow integrate install <target>`.
 
 Open a new shell once after upgrading the Zsh hook. Later duration changes apply to the next tracked command. Explicit `--threshold` and `--agent-threshold` values override the corresponding settings.
 
@@ -59,6 +70,7 @@ Expected output shows:
 - `[OK] App IPC socket reachable` (`~/Library/Caches/NotchFlow/ipc.sock`)
 - `[OK] CLI symlink ready` (`~/.local/bin/notchflow`)
 - `[ON]` for each configured hook (`grok`, `grok-desktop`, `claude`, `pi`, `antigravity`, `codex`, `iterm2-zsh`)
+- `BUNDLE READY` for the prepared DeepSeek plugin. Confirm the selected profile has loaded the plugin by checking the last event after a local turn.
 
 If `~/.local/bin` is not in `PATH`, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc`.
 
@@ -79,23 +91,32 @@ notchflow integrate uninstall <target>       # Cleanly remove hook without touch
 - **Multi-Terminal Zsh**: appends a guarded `eval "$(notchflow shell-hook zsh)"` block to `~/.zshrc` scoped to enabled terminals and user-configured command filters
 - **ADE & Editor Hosts**: automatically discovers native sessions from **Orca** (`~/Library/Application Support/orca/agent-session-domain.db`) and groups hook events from **Cursor**, **VS Code**, **Windsurf**, and **Zed** (all individually toggleable in Settings → Sources & Sync)
 
-## 4. Push Structured Workflows from Any Script or Agent
-Socket path: `~/Library/Caches/NotchFlow/ipc.sock` (override via `NOTCHFLOW_SOCKET` or `--socket`).
-
 ### Hook session cache
 
 At launch and daily, the app removes inactive Hook session records older than 30 days and keeps at most 500 inactive records. `notchflow cache prune` applies the same policy immediately. `notchflow cache clear` removes all inactive entries. Both skip running, waiting, locked and unrecognized files. Set `NOTCHFLOW_PRIVATE=1` in the agent environment to omit titles, working directories, messages and activity text from subsequent Hook cache writes. IDs, state and timestamps remain. This does not change live IPC or the agent’s own files.
 
-### Option A: Wrap commands directly
+### Track a single command
 
-`notchflow run -- printf '%s\n' "A B"` passes arguments literally. Put wrapper options before the executable. For pipelines or expansion use an explicit shell, `--step` or a workflow file.
+`notchflow run -- printf '%s\n' "A B"` passes arguments literally. Put wrapper options before the executable. Use an explicit shell for pipelines or expansion.
+
+## 4. Advanced script reporting with Workflow
+
+The CLI uses local IPC v2 at `~/Library/Caches/NotchFlow/ipc.sock`. Override the path with `NOTCHFLOW_SOCKET` or `--socket`. If a script reports its own events, use a unique ID per run and send either `finish`, `fail` or `cancel` when done.
+
+### Run a sequence of trusted commands
+
+`notchflow run --step` and `notchflow run --file examples/sample-workflow.json` execute shell commands. The sample assumes the repository root and an existing `dist/notchflow`. The runner samples percentages from output. In v0.6.0, progress for an active step can be an estimate when no measurement is available.
+
 ```bash
 notchflow run --title "Release Pipeline" \
   --step "Build:swift build -c release" \
   --step "Test:swift test"
 ```
 
-### Option B: Push granular step states & progress (`0.0` .. `1.0`)
+### Report steps from your own script
+
+`start` and `step` only report state. `start --file` takes a WorkflowDefinition with an ID, title and step definitions. Omit `--progress` until measured, then supply a fraction from 0 to 1.
+
 ```bash
 notchflow start --id deploy-1 --title "Production Deploy" --subtitle "v1.2.0" \
   --step build:"Build Artifacts":1.0 \
@@ -105,10 +126,14 @@ notchflow start --id deploy-1 --title "Production Deploy" --subtitle "v1.2.0" \
 notchflow step --id deploy-1 --step build --status running --progress 0.5 --detail "Compiling arm64..."
 notchflow step --id deploy-1 --step build --status succeeded --progress 1.0
 notchflow step --id deploy-1 --step test --status running --progress 0.4 --detail "26/64 passed"
+notchflow step --id deploy-1 --step test --status succeeded
+notchflow step --id deploy-1 --step rollout --status running
+notchflow step --id deploy-1 --step rollout --status succeeded
 notchflow finish --id deploy-1 --message "v1.2.0 live"
 ```
 
-### Option C: Push live activity / waiting-for-user-input states
+### Report live activity and requests for input
+
 ```bash
 notchflow start --id job-1 --title "Refactor API" --mode activity --brand claude --action "Editing router.ts"
 notchflow activity --id job-1 --action "Permission" --detail "Run db migration?" --status waitingForInput --attention permission
